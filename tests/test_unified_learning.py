@@ -374,10 +374,10 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.lm.concept_trainer import apply_growth_options
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['concetti'], concept_max_dim=16))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual(kinds, ("com'è", 'concetti'))
+        self.assertEqual(kinds, ("com'è", 'concetti', 'concetti'))            # the concepts of each layer
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['teste']))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual((kinds, layer), (("com'è", 'teste'), None))
+        self.assertEqual((kinds, layer), (("com'è", 'teste'), (None, None)))
         apply_growth_options(only_width, dict(concept_network_growth=False))
         self.assertFalse(only_width.growth)
 
@@ -536,11 +536,11 @@ class GradualTabularEMTest(unittest.TestCase):
                           limits=dict(max_dim=64, max_layers=0, max_heads=0, max_concepts=0))
         start_net = Network(dict(growing.network, vocabulary=32))
         kinds0, _ = growing._allowed_kinds(start_net)
-        self.assertNotIn('strato', kinds0)  # waits until Level 1 forms >= 4 abstractions
+        self.assertIn('strato', kinds0)     # one more layer races from the start: it does not wait for the concepts
         mid_net = Network(dict(growing.network, vocabulary=32, layers=2, concepts=[4, 4]))
-        kinds_mid, target_layer = growing._allowed_kinds(mid_net)
+        kinds_mid, split = growing._allowed_kinds(mid_net)
         self.assertIn('strato', kinds_mid)
-        self.assertEqual(target_layer, 1)   # refines Level 2 into [4, 8] sub-concepts before splitting Level 1
+        self.assertEqual([layer for kind, layer in zip(kinds_mid, split) if kind == 'concetti'], [0, 1])   # every layer races
 
         # 4. Semantic lexical concepts cluster words by distributional context, and graph exposes multi-parent links.
         fam_a = np.column_stack([np.full(300, 1), rng.integers(4, 10, 300), np.full(300, 2), np.full(300, 20)]).ravel()

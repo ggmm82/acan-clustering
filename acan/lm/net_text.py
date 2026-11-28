@@ -129,41 +129,29 @@ class NetText:
         self._decide_docs = None
 
     def _allowed_kinds(self, network):
-        """Growth candidates within the configured ceilings, prioritizing pyramidal sub-concept refinement."""
+        """Growth candidates within the configured ceilings, all in the same race: the network as it is, the width, one
+        more layer (with as many concepts as the last one), the concepts of every layer split in two (one candidate per
+        layer) and the heads. No order among layers is imposed: a pyramid, if it helps, comes out of the races.
+        Returns the kinds and, aligned with them, the layer each concept candidate splits (None for the others)."""
         limits = getattr(self, 'limits', None) or {}
-        max_dim = int(limits.get('max_dim') or 0)
-        capped = bool(max_dim or limits.get('max_layers') or limits.get('max_heads') or limits.get('max_concepts'))
-        # Only the configured ceilings (0: none), no hidden ones.
+        max_dim = int(limits.get('max_dim') or 0)               # only the configured ceilings (0: none), no hidden ones
         max_layers = int(limits.get('max_layers') or 0)
         max_heads = int(limits.get('max_heads') or 0)
         max_concepts = int(limits.get('max_concepts') or 0)
-        dim = int(network.config['dim'])
-        n_layers = len(network.layers)
-        heads = int(network.config['heads'])
+        dim, n_layers, heads = int(network.config['dim']), len(network.layers), int(network.config['heads'])
         concepts_now = network.config['concepts']
-        eligible_layers = [i for i in range(n_layers) if not max_concepts or 2 * int(concepts_now[i]) <= max_concepts]
-
-        def _layer_priority(i):
-            if concepts_now[i] <= 1:
-                return (0, float(i), 0)
-            return (1, concepts_now[i] / (2 ** i), (i - len(self.races)) % n_layers)
-
-        next_layer = min(eligible_layers, key=_layer_priority) if eligible_layers else None
-        kinds = ["com'è"]
-        if (not max_dim or 2 * dim <= max_dim) and (not capped or max(concepts_now) >= 4 or next_layer is None):
-            kinds.append('larghezza')
-        if (not max_layers or n_layers + 1 <= max_layers) and (not capped or min(concepts_now) >= 4 or next_layer is None):
-            kinds.append('strato')
-        if next_layer is not None:
-            kinds.append('concetti')
+        candidates = [("com'è", None)]
+        if not max_dim or 2 * dim <= max_dim:
+            candidates.append(('larghezza', None))
+        if not max_layers or n_layers + 1 <= max_layers:
+            candidates.append(('strato', None))
+        candidates += [('concetti', i) for i in range(n_layers) if not max_concepts or 2 * int(concepts_now[i]) <= max_concepts]
         if not max_heads or 2 * heads <= max_heads:
-            kinds.append('teste')
+            candidates.append(('teste', None))
         allowed = getattr(self, 'kinds_allowed', None)
         if allowed is not None:                                 # the growths switched off do not race
-            kinds = [kind for kind in kinds if kind == "com'è" or kind in allowed]
-            if 'concetti' not in kinds:
-                next_layer = None
-        return tuple(kinds), next_layer
+            candidates = [(kind, layer) for kind, layer in candidates if kind == "com'è" or kind in allowed]
+        return tuple(kind for kind, _ in candidates), tuple(layer for _, layer in candidates)
 
     # ---- learning ------------------------------------------------------------------------------------
     def _held(self, pieces, longest=1 << 30):
@@ -391,7 +379,7 @@ class NetText:
         docs = documents(ids, self.eos, base.longest, begin=True) if docs is None else docs
         if not docs:
             return base.network.export(), False
-        kinds, next_layer = self._allowed_kinds(base.network)
+        kinds, layers = self._allowed_kinds(base.network)
         if len(kinds) <= 1:
             return base.network.export(), False
         size = sum(map(len, docs))
@@ -400,9 +388,10 @@ class NetText:
         else:
             batch = min(grower.batch, max(1, size // 64) if size >= 16384 else max(1, math.isqrt(size)))
         warmup = base.warmup if grower.learned else min(base.warmup, max(1, -(-size // batch)))
-        if next_layer is not None and base.network.layers[next_layer].g.shape[1] == 1:
-            base.network.concepts_to_split(next_layer, docs)
-        labels = [f'concetti · strato {next_layer + 1}' if kind == 'concetti' else kind for kind in kinds]
+        for layer in layers:                                     # a layer of a single concept: where to split it, from the text
+            if layer is not None and base.network.layers[layer].g.shape[1] == 1:
+                base.network.concepts_to_split(layer, docs)
+        labels = [f'concetti · strato {layer + 1}' if kind == 'concetti' else kind for kind, layer in zip(kinds, layers)]
         results, trials = [], []
         w = getattr(self, 'weight', None)
         eval_held = (lambda net, d: held_out(net, d)) if w is None else (lambda net, d: held_out(net, d, weight=w))
@@ -432,7 +421,7 @@ class NetText:
         report(0, 0)
         offset = getattr(self, '_race_offset', 0)
         for number, (kind, label) in enumerate(zip(kinds, labels)):
-            layer = next_layer if kind == 'concetti' else None
+            layer = layers[number]
             if kind == "com'è":
                 learner = copy.deepcopy(base)
             else:
@@ -474,8 +463,8 @@ class NetText:
                                heads=int(learner.network.config['heads']), concepts=list(learner.network.config['concepts']),
                                held_out=float(-scores.mean()), parameters=count))
             winner, retained = self._race_choice(results, previous, round_number)
-            choice, _, choice_scores, _, _ = winner
-            projection = dict(candidate=labels[kinds.index(choice)], held_out=float(-choice_scores.mean()),
+            choice, _, choice_scores, _, choice_layer = winner
+            projection = dict(candidate=labels[list(zip(kinds, layers)).index((choice, choice_layer))], held_out=float(-choice_scores.mean()),
                               grows=choice != "com'è" and not retained, retained=retained)
             if retained:
                 projection = dict(candidate="com'è", held_out=reference_nll, grows=False, retained=True)
