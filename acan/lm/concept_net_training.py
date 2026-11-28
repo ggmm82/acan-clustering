@@ -1347,6 +1347,8 @@ class Learner:
     def _concept_em_step(self, lr):
         """Apply the shared Fisher natural-gradient / online-EM update to the Gaussian concepts of every layer."""
         if self.anchor is not None or self.em_scale <= 0.:
+            for layer in self.network.layers:                  # not applied: the statistics of the batch still go away,
+                layer._em_stats = None                         # or a copy of the network would carry the graph of the batch
             return
         rate = min(.01, lr * self.em_scale)
         with torch.no_grad():
