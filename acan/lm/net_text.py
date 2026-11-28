@@ -197,7 +197,9 @@ class NetText:
             if restoring and self.tokens > 0:
                 batch_ref = max(self._learner.learner.tokens, 1)
                 saved_steps = int(getattr(self, '_saved_steps', 0)) or max(1, self.tokens // batch_ref)
-                saved_lr = float(getattr(self, '_saved_lr', 0.) or self._learner.learner.lr)
+                # The step follows only the schedule of the steps learned (Robbins-Monro): a step halved by an older
+                # version, at every race without growth and never raised again, would leave the network nearly still.
+                saved_lr = self._learner.learner.lr
                 self._learner.learned = int(self.tokens)
                 self._learner.learner.seen = int(self.tokens)
                 self._learner.learner.steps = saved_steps
@@ -288,8 +290,6 @@ class NetText:
                     best, grew = self._race(ids, held, check, shown, round_number, docs=trial_docs)
             rest_docs = all_docs[cursor:] if has_rest else []
             self._race_offset = 0
-            if round_number == 1 and self.races[-1]['retained'] and not rest_docs:
-                self._learner.learner.lr = max(1e-4, self._learner.learner.lr * .5)
             if rest_docs:
                 saved_learner = _copy.deepcopy(self._learner.learner)
                 saved_best, saved_scores = best, self._learner.best_scores
@@ -306,7 +306,6 @@ class NetText:
                     self._learner.learner = saved_learner
                     best, self._learner.best_scores = saved_best, saved_scores
                     self._learner.best = best
-                    self._learner.learner.lr = max(1e-4, self._learner.learner.lr * .5)
                 else:
                     best = self._learner.learner.network.export()
                     self._learner.learned += rest_size

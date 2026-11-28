@@ -442,6 +442,8 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(restored.limits['max_dim'], 32)
         restored.add(stream[300:600], stream[300:900], held, lambda: None)
         self.assertGreaterEqual(restored._learner.learner.steps, 12_345)
+        # a step halved by an older version (1.5e-3 saved) is not inherited: the schedule of the steps decides it
+        self.assertEqual(restored._learner.learner.lr, 3e-3)
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
     def test_hierarchical_abstraction_subconcept_graph_and_pure_concept_share(self):
