@@ -508,18 +508,23 @@ class StructureProgressTest(unittest.TestCase):
         # Perplexity and the concepts each level really uses, out of those it has.
         measured = dict(graft=dict(vocabulary=8), step=20, validation_nll=4.95, validation_perplexity=141.2, baseline_nll=10.37,
                         network=dict(dim=64, layers=3, groups=[[8, 32], [8, 64], [8, 64]], parameters=2318542, bytes=9_000_000),
-                        concepts_used=[19.3, 44.1, 25.0])
+                        concepts_used=[19.3, 44.1, 25.0], layer_gates=[1.5, 0.84, 0.42])
         text = str(concept_summary(measured, dict(total_steps=45), status='running'))
         self.assertIn('Perplessità', text)
         self.assertIn('141', text)
         self.assertIn('19 di 32 · 44 di 64 · 25 di 64', text)
+        self.assertIn('1.50 · 0.84 · 0.42', text)                                 # the gates of the layers
+        self.assertIn("l'ultimo è al 36% della media degli altri", text)
+        gated = str(concept_summary(measured, dict(total_steps=45, concept_split_usage=65, concept_layer_usage=50), status='running'))
+        self.assertIn('ora in gara strato 2', gated)                             # 44 of 64 is above 65%, the others are not
+        self.assertIn('strato in più non in gara (soglia 50%)', gated)
         measured['nll_by_kind'] = {'testo': dict(nll=3.4, share=.6), 'segni del dialogo': dict(nll=.3, share=.02),
                                    'audio': dict(nll=1.9, share=.38)}                # the error of each kind of token
         self.assertIn('per tipo: testo 3.40 (60% dei token), audio 1.90 (38% dei token)',
                       str(concept_summary(measured, dict(total_steps=45), status='running')))
-        del measured['concepts_used']                     # a job saved before: read from its description of the concepts
-        measured['network_concepts'] = [dict(layer=1, active=[18., 20.], tied=None, concepts=[]),
-                                        dict(layer=2, active=[40., 48.], tied=None, concepts=[])]
+        del measured['concepts_used'], measured['layer_gates']   # saved before: read from its description of the concepts
+        measured['network_concepts'] = [dict(layer=1, active=[9., 10.], in_use=[18., 20.], tied=None, concepts=[]),
+                                        dict(layer=2, active=[20., 24.], in_use=[40., 48.], tied=None, concepts=[])]
         self.assertIn('19 di 32 · 44 di 64', str(concept_summary(measured, dict(total_steps=45), status='paused')))
 
     def test_growth_panel_shows_completed_scores_and_what_would_happen(self):

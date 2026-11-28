@@ -345,8 +345,10 @@ def run_training(root, identifier, stop_event=None):
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
             # Concepts each level really uses (effective number, mean over its heads): kept step by step.
-            target['concepts_used'] = [round(sum(layer['active']) / max(len(layer['active']), 1), 1)
+            # Concepts each layer has in use (as the race of the concepts counts them), mean over its heads
+            target['concepts_used'] = [round(sum(layer['in_use']) / max(len(layer['in_use']), 1), 1)
                                        for layer in target['network_concepts']]
+            target['layer_gates'] = [round(float(np.abs(net.p[f'layers.{i}.gate']).mean()), 3) for i in range(net.layers)]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
 
         model.device = state['device'] = device

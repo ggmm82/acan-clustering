@@ -332,15 +332,34 @@ def _by_kind(by_kind):
     return ' · per tipo: ' + ', '.join(f"{kind} {value['nll']:.2f} ({value['share']:.0%} dei token)" for kind, value in shown.items())
 
 
-def _concepts_used_tile(used, shape):
-    """How many concepts each level really uses (effective number, mean over its heads) out of those it has:
-    near the total, the level could use more; far below, it already has enough."""
+def _concepts_used_tile(used, shape, threshold=0):
+    """How many of its concepts each layer has in use (a concept counts when it holds at least a tenth of the share
+    of a fair split, as the race of the concepts counts them), mean over the heads."""
     if not used:
-        return _tile('Concetti usati', '—', 'si misura sul testo di validazione')
+        return _tile('Concetti usati', '—', 'si misura sul testo di validazione, al prossimo salvataggio')
     have = [concepts for _, concepts in (shape or {}).get('groups', [])]
     parts = [f'{u:.0f} di {have[i]}' if i < len(have) else f'{u:.0f}' for i, u in enumerate(used)]
-    return _tile('Concetti usati', ' · '.join(parts),
-                 'per testa in ogni strato: vicino al totale ne servirebbero di più, molto sotto ne ha già abbastanza')
+    note = 'concetti in uso per testa, strato per strato'
+    if threshold and have:
+        racing = [i + 1 for i, u in enumerate(used) if i < len(have) and u >= threshold / 100 * have[i]]
+        note += (f' · la gara dei concetti parte dal {threshold}%: '
+                 + (f"ora in gara {', '.join(f'strato {i}' for i in racing)}" if racing else 'ora nessuno strato in gara'))
+    return _tile('Concetti usati', ' · '.join(parts), note)
+
+
+def _layers_tile(gates, threshold=0):
+    """How open the gate of every layer is (the gradient opens the gate of a layer that helps), and whether the last
+    one works enough for the race of one more layer."""
+    if not gates:
+        return _tile('Strati', '—', 'le porte degli strati, al prossimo salvataggio')
+    note = 'porta di ogni strato: aperta = lo strato lavora'
+    if len(gates) > 1:
+        before = sum(gates[:-1]) / len(gates[:-1])
+        share = 100 * gates[-1] / before if before > 0 else 100.
+        note += f" · l'ultimo è al {share:.0f}% della media degli altri"
+        if threshold:
+            note += f": strato in più {'in gara' if share >= threshold else 'non in gara'} (soglia {threshold}%)"
+    return _tile('Strati', ' · '.join(f'{g:.2f}' for g in gates), note)
 
 
 def _network_details(shape):
@@ -457,8 +476,10 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
         _tile('Perplessità', '—' if not perplexity else f'{perplexity:,.0f}',
               'fra quanti token il modello esita in media, sul testo mai visto'
               + (f' · prima di leggere {math.exp(before):,.0f}' if before is not None and before < 700 else '')),
-        _concepts_used_tile(progress.get('concepts_used') or [sum(layer['active']) / max(len(layer['active']), 1)
-                                                             for layer in progress.get('network_concepts') or []], shape),
+        _concepts_used_tile(progress.get('concepts_used') if progress.get('layer_gates') is not None else
+                            [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in progress.get('network_concepts') or []
+                             if 'in_use' in layer], shape, int(config.get('concept_split_usage') or 0)),
+        _layers_tile(progress.get('layer_gates'), int(config.get('concept_layer_usage') or 0)),
         _tile('Dimensione del modello', _bytes(size) if size else '—',
               'i parametri della rete' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
         _tile('Rete corrente', f"{shape['layers']} {'strato' if shape['layers'] == 1 else 'strati'}" if shape else '—',

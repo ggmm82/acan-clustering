@@ -610,10 +610,11 @@ class ConceptNet:
         out = []
         for i in range(self.layers):
             t = np.concatenate(found[i])                                       # positions x H x K
-            active, tied = [], []
+            active, in_use, tied = [], [], []
             for head in range(t.shape[1]):
                 share = t[:, head].sum(0) / t[:, head].sum()
                 active.append(float(np.exp(-(share * np.log(share + 1e-12)).sum())))
+                in_use.append(float((share >= .1 / len(share)).sum()))   # holding a tenth of the share of a fair split
                 hard = t[:, head].argmax(1)
                 for k in np.unique(hard):
                     sel = hard == k
@@ -625,7 +626,7 @@ class ConceptNet:
                 best = np.argsort(-t[:, 0, k])[:examples]
                 shown.append(dict(concept=int(k), mass=float(mass[k] / mass.sum()),
                                   examples=[show(*where[j]).replace('\n', '⏎') for j in best]))
-            out.append(dict(layer=i + 1, active=[round(a, 1) for a in active],
+            out.append(dict(layer=i + 1, active=[round(a, 1) for a in active], in_use=[round(a, 1) for a in in_use],
                             tied=float(np.mean(tied)) if tied else None, concepts=shown))
         return out
 
