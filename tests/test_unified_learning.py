@@ -396,6 +396,20 @@ class GradualTabularEMTest(unittest.TestCase):
         apply_growth_options(gated, dict(concept_split_usage=95))
         self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [])
 
+        # One more layer races when the last layer works: its gate open at least a share of the mean of those before it.
+        import torch
+        deep = _Net(dict(vocabulary=31, dim=16, layers=3, heads=2, concepts=[4, 4, 4], window=1))
+        with torch.no_grad():
+            for layer, value in zip(deep.layers, (1.5, 1.3, .1)):          # the last layer nearly closed, as on the site
+                layer.gate.fill_(value)
+        gated.layer_usage = gated.split_usage = 0
+        self.assertIn('strato', gated._allowed_kinds(deep)[0])              # 0: always, as before
+        apply_growth_options(gated, dict(concept_layer_usage=50))
+        self.assertNotIn('strato', gated._allowed_kinds(deep)[0])           # 0.1 is less than half of 1.4
+        with torch.no_grad():
+            deep.layers[-1].gate.fill_(1.)
+        self.assertIn('strato', gated._allowed_kinds(deep)[0])              # open: the network may get deeper
+
         # The width it starts from, chosen apart from the ceiling: it starts there and can still widen.
         narrow = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64), start_dim=16)
         self.assertEqual(narrow.network['dim'], 16)
@@ -426,7 +440,7 @@ class GradualTabularEMTest(unittest.TestCase):
                                                concept_max_layers=500, concept_max_heads=0))['concept_max_layers'], 500)
         self.assertEqual(validate_options(dict(queue, concept_start_layers=3, concept_start_heads=2,
                                                concept_start_concepts=8))['concept_start_heads'], 2)
-        for bad in (dict(concept_split_usage=101), dict(concept_split_usage=-1),
+        for bad in (dict(concept_split_usage=101), dict(concept_split_usage=-1), dict(concept_layer_usage=150),
                     dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
                     dict(concept_start_heads=8, concept_max_heads=4)):
             with self.assertRaises(ValueError):

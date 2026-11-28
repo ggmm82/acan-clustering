@@ -69,6 +69,7 @@ class NetText:
         self.limits = self._clean_limits(limits)
         self.kinds_allowed = None                              # growths that may race (None: all); can change while it learns
         self.split_usage = 0                                   # % of its concepts a layer must use before they race (0: always)
+        self.layer_usage = 0                                   # % of the gates before it the last layer's must reach (0: always)
         self.weight = None if weight is None else np.asarray(weight, np.float32)
         if self.growth and network is None and self.vocabulary >= 2048:
             base = dict(self.LANGUAGE_GROWING, concepts=list(self.LANGUAGE_GROWING['concepts']))
@@ -144,7 +145,9 @@ class NetText:
         candidates = [("com'è", None)]
         if not max_dim or 2 * dim <= max_dim:
             candidates.append(('larghezza', None))
-        if not max_layers or n_layers + 1 <= max_layers:
+        # one more layer races when the last one works: its gate open at least a share (chosen on the page; 0: always)
+        # of the mean of the layers before it
+        if (not max_layers or n_layers + 1 <= max_layers) and self._last_layer_open(network):
             candidates.append(('strato', None))
         # the concepts of a layer race when the layer uses enough of those it has (a share chosen on the page; 0: always)
         usage = self._concept_usage(network) if getattr(self, 'split_usage', 0) else None
@@ -156,6 +159,18 @@ class NetText:
         if allowed is not None:                                 # the growths switched off do not race
             candidates = [(kind, layer) for kind, layer in candidates if kind == "com'è" or kind in allowed]
         return tuple(kind for kind, _ in candidates), tuple(layer for _, layer in candidates)
+
+    def _gates(self, network):
+        """How open the gate of every layer is (mean absolute value): the gradient opens the gate of a layer that helps."""
+        return [float(layer.gate.detach().abs().mean()) for layer in network.layers]
+
+    def _last_layer_open(self, network):
+        share = getattr(self, 'layer_usage', 0)
+        if not share or len(network.layers) < 2:
+            return True
+        gates = self._gates(network)
+        before = sum(gates[:-1]) / len(gates[:-1])
+        return before <= 0 or gates[-1] * 100 >= share * before
 
     def _concept_usage(self, network):
         """The share of its concepts every layer really uses on the decision text: the effective number of concepts
@@ -516,6 +531,7 @@ class NetText:
                                reference_nll=reference_nll,
                                layer=layer+1 if layer is not None else None,
                                usage=[round(u, 3) for u in self._usage] if self.split_usage and getattr(self, '_usage', None) else None,
+                               gates=[round(g, 3) for g in self._gates(base.network)] if self.layer_usage else None,
                                dim=int(c['dim']), layers=int(c['layers']), heads=int(c['heads']),
                                concepts=[int(k) for k in c['concepts']], held_out=float(-scores.mean()),
                                candidates=trials))
