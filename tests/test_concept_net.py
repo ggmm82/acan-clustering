@@ -447,7 +447,7 @@ class NetTextGrowthTest(unittest.TestCase):
         self.assertEqual(restored.model.net.shape(0)[0], 2)
         np.testing.assert_allclose(restored.logp(ids[0]), model.logp(ids[0]), atol=1e-6)
 
-    def test_growth_starts_with_one_concept_and_tests_layers_in_turn(self):
+    def test_growth_starts_with_one_concept_and_races_every_layer_together(self):
         from unittest.mock import patch
         from acan.lm.concept_lm import from_checkpoint_arrays
         from acan.lm.net_text import NetText
@@ -475,7 +475,8 @@ class NetTextGrowthTest(unittest.TestCase):
         validating = next(entry for entry in reported if entry['race_round'] == 1 and entry['race'] == 4
                           and entry['race_evaluating'])
         self.assertEqual(validating['race_scores'], [4., 4., 3.])
-        self.assertEqual(validating['race_candidates'][3:], ['concetti · strato 1', 'teste'])
+        # one more layer and the concepts of every layer split, all in the same race (no order imposed among layers)
+        self.assertEqual(validating['race_candidates'][2:], ['strato', 'concetti · strato 1', 'concetti · strato 2', 'teste'])
         self.assertEqual(validating['network']['groups'], [[1, 1], [1, 1]])
         self.assertEqual(validating['candidate_network']['groups'], [[1, 2], [1, 1]])
         second_round = next(entry for entry in reported if entry['race_round'] == 2)
@@ -483,7 +484,7 @@ class NetTextGrowthTest(unittest.TestCase):
         third_round = next(entry for entry in reported if entry['race_round'] == 3)
         self.assertEqual(third_round['network'], model.model.net.footprint())
         for race in model.races:
-            final = next(entry for entry in reported if entry['race_round'] == race['round'] and len(entry['race_scores']) == 5)
+            final = next(entry for entry in reported if entry['race_round'] == race['round'] and len(entry['race_scores']) == 6)
             self.assertEqual(final['race_projection']['held_out'], race['held_out'])
             self.assertEqual(final['race_projection']['grows'], race['choice'] != "com'è")
             self.assertEqual(final['race_projection']['retained'], race['retained'])
@@ -557,7 +558,8 @@ class NetTextGrowthTest(unittest.TestCase):
             expected = previous.copy()
             expected[split['layer']-1] *= 2
             self.assertEqual(split['concepts'], expected)
-        self.assertTrue(all(entry['race_total'] == 5 for entry in reported if 'race' in entry))
+        # as it is, width, one more layer, heads, and one split per layer of the network that races
+        self.assertTrue(all(entry['race_total'] == 4 + len(entry['network']['groups']) for entry in reported if 'race' in entry))
         doc = ids[:ids.tolist().index(eos) + 1]
         q = model.logp(doc)
         cursor = model.prediction_cursor(())
