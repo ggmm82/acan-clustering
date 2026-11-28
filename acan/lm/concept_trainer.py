@@ -307,7 +307,7 @@ def run_training(root, identifier, stop_event=None):
                     if limits['max_concepts'] > 0:
                         n_lvl = fixed_net.get('layers', NetText.NETWORK['layers'])
                         k_max = limits['max_concepts']
-                        fixed_net['concepts'] = ([max(2, k_max // (2 ** (n_lvl - 1 - i))) for i in range(n_lvl)]
+                        fixed_net['concepts'] = ([k_max] * n_lvl                 # every layer alike, as when it grows
                                                  if n_lvl > 1 and k_max >= 4 else k_max)
                     fixed_net = fixed_net or None
                 # the model of a text is the concept network alone: its concepts learned along the gradient

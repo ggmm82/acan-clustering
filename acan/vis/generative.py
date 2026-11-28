@@ -1382,7 +1382,11 @@ def register(app):
                     continue
                 q=report['records'][key]['quality']
                 rows.append(html.Tr([html.Td(label),html.Td(f"{q['nll']:.4f}"),html.Td(f"{q['perplexity']:.2f}" if q['perplexity'] is not None else 'non finita'),
-                    html.Td(f"{q['token_accuracy']:.1%}"),html.Td(q['tokens'])]))
+                    html.Td(f"{q['token_accuracy']:.1%}" if q.get('token_accuracy') is not None else '—'),html.Td(q['tokens'])]))
+                for kind,value in (q.get('by_kind') or {}).items():  # the error of text, images and videos, audio apart
+                    rows.append(html.Tr([html.Td(f'   di cui {kind} ({value["share"]:.0%} dei token)',className='small'),
+                        html.Td(f"{value['nll']:.4f}",className='small'),html.Td(f"{math.exp(value['nll']):.2f}" if value['nll']<700 else '—',className='small'),
+                        html.Td(''),html.Td('')]))
             table=dbc.Table([html.Thead(html.Tr([html.Th(x) for x in ['Modello','Errore (NLL) ↓','Perplessità ↓','Parola successiva indovinata ↑','Token di verifica']])),html.Tbody(rows)],responsive=True)
             details=[]
             for item in report['comparison']:

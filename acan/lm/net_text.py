@@ -46,7 +46,7 @@ class NetCursor:
 
 
 class NetText:
-    NETWORK = dict(dim=32, layers=3, heads=4, concepts=[16, 64, 256], window=1, view_window=16, cache=16,
+    NETWORK = dict(dim=32, layers=3, heads=4, concepts=[16, 16, 16], window=1, view_window=16, cache=16,
                    grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
     # With growth: small synthetic vocabularies start minimal; full language vocabularies start with a multi-view pyramid
     GROWING = dict(dim=32, layers=1, heads=1, concepts=1, window=2,
