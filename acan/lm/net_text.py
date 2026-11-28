@@ -51,7 +51,7 @@ class NetText:
     # With growth: small synthetic vocabularies start minimal; full language vocabularies start with a multi-view pyramid
     GROWING = dict(dim=32, layers=1, heads=1, concepts=1, window=2,
                    grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
-    LANGUAGE_GROWING = dict(dim=32, layers=2, heads=4, concepts=[16, 64], window=1, view_window=16, cache=16,
+    LANGUAGE_GROWING = dict(dim=32, layers=2, heads=4, concepts=[16, 16], window=1, view_window=16, cache=16,
                             grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
     KINDS = ("com'è", 'larghezza', 'strato', 'concetti', 'teste')
     MAX_ROUNDS = 4
@@ -82,8 +82,8 @@ class NetText:
             if int(start.get('layers') or 0) > 0 or int(start.get('concepts') or 0) > 0:
                 layers = int(start.get('layers') or 0) or base['layers']
                 first = int(start.get('concepts') or 0) or base['concepts'][0]
-                base['layers'] = layers                          # the pyramid: every layer twice the one above
-                base['concepts'] = [first * 2 ** i for i in range(layers)]   # (the ceiling of concepts, if chosen, below)
+                base['layers'] = layers                          # every layer starts alike: a pyramid only if the races want one
+                base['concepts'] = [first] * layers
             if 0 < self.limits['max_dim'] < base['dim']:
                 base['dim'] = self.limits['max_dim']
             if 0 < self.limits['max_heads'] < base['heads']:

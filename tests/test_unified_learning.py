@@ -390,13 +390,14 @@ class GradualTabularEMTest(unittest.TestCase):
         small = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64),
                         start=dict(dim=16, layers=3, heads=2, concepts=8))     # every starting size chosen
         self.assertEqual({k: small.network[k] for k in ('dim', 'layers', 'heads', 'concepts')},
-                         dict(dim=16, layers=3, heads=2, concepts=[8, 16, 32]))
+                         dict(dim=16, layers=3, heads=2, concepts=[8, 8, 8]))
         capped = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=16), start=dict(concepts=8))
-        self.assertEqual(capped.network['concepts'], [8, 16])                    # the ceiling still holds
+        self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=4),
+                                 start=dict(layers=2)).network['concepts'], [4, 4])               # the ceiling still holds
         pyramid = NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=16)).network['concepts']
-        self.assertEqual(pyramid, [16, 32, 64])                                  # every layer twice the one above
+        self.assertEqual(pyramid, [16, 16, 16])                                  # all alike: no pyramid forced
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=1024)).network['concepts'],
-                         [1024, 2048, 4096])                                     # no hidden ceiling: 0 means none
+                         [1024, 1024, 1024])                                     # no hidden ceiling: 0 means none
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=1024),
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
         from acan.lm.research_options import validate_options
@@ -531,7 +532,7 @@ class GradualTabularEMTest(unittest.TestCase):
         # 3. Automatic growth priorities and multi-view 320-concept pyramid start on real language vocabularies.
         lang_growing = NetText(4096, 0, 1 << 22, growth=True)
         self.assertEqual((lang_growing.network['layers'], lang_growing.network['heads'], lang_growing.network['concepts']),
-                         (2, 4, [16, 64]))
+                         (2, 4, [16, 16]))
         growing = NetText(32, 31, 1 << 22, growth=True,
                           limits=dict(max_dim=64, max_layers=0, max_heads=0, max_concepts=0))
         start_net = Network(dict(growing.network, vocabulary=32))

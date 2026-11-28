@@ -960,7 +960,7 @@ layout = html.Div([
              ], className='mb-1'),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
                         "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
-                        "i concetti iniziali sono quelli del primo strato e raddoppiano a ogni strato. "
+                        "i concetti iniziali sono quelli di ogni strato: tutti gli strati partono uguali e le gare decidono dove servono più concetti. "
                         "Da lì la rete cresce se vince le gare, fino ai massimi. "
                         "Massimi: fin dove la rete può crescere; i valori proposti tengono il modello leggero, «0» = nessun limite. "
                         "Non ci sono altri limiti oltre a questi (con la crescita spenta, i massimi fissano la rete).",
