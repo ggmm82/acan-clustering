@@ -374,10 +374,10 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.lm.concept_trainer import apply_growth_options
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['concetti'], concept_max_dim=16))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual(kinds, ("com'è", 'concetti'))
+        self.assertEqual(kinds, ("com'è", 'concetti', 'concetti'))            # the concepts of each layer
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['teste']))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual((kinds, layer), (("com'è", 'teste'), None))
+        self.assertEqual((kinds, layer), (("com'è", 'teste'), (None, None)))
         apply_growth_options(only_width, dict(concept_network_growth=False))
         self.assertFalse(only_width.growth)
 
@@ -390,13 +390,14 @@ class GradualTabularEMTest(unittest.TestCase):
         small = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64),
                         start=dict(dim=16, layers=3, heads=2, concepts=8))     # every starting size chosen
         self.assertEqual({k: small.network[k] for k in ('dim', 'layers', 'heads', 'concepts')},
-                         dict(dim=16, layers=3, heads=2, concepts=[8, 16, 32]))
+                         dict(dim=16, layers=3, heads=2, concepts=[8, 8, 8]))
         capped = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=16), start=dict(concepts=8))
-        self.assertEqual(capped.network['concepts'], [8, 16])                    # the ceiling still holds
+        self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=4),
+                                 start=dict(layers=2)).network['concepts'], [4, 4])               # the ceiling still holds
         pyramid = NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=16)).network['concepts']
-        self.assertEqual(pyramid, [16, 32, 64])                                  # every layer twice the one above
+        self.assertEqual(pyramid, [16, 16, 16])                                  # all alike: no pyramid forced
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=1024)).network['concepts'],
-                         [1024, 2048, 4096])                                     # no hidden ceiling: 0 means none
+                         [1024, 1024, 1024])                                     # no hidden ceiling: 0 means none
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=1024),
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
         from acan.lm.research_options import validate_options
@@ -441,6 +442,8 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(restored.limits['max_dim'], 32)
         restored.add(stream[300:600], stream[300:900], held, lambda: None)
         self.assertGreaterEqual(restored._learner.learner.steps, 12_345)
+        # a step halved by an older version (1.5e-3 saved) is not inherited: the schedule of the steps decides it
+        self.assertEqual(restored._learner.learner.lr, 3e-3)
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
     def test_hierarchical_abstraction_subconcept_graph_and_pure_concept_share(self):
@@ -531,16 +534,16 @@ class GradualTabularEMTest(unittest.TestCase):
         # 3. Automatic growth priorities and multi-view 320-concept pyramid start on real language vocabularies.
         lang_growing = NetText(4096, 0, 1 << 22, growth=True)
         self.assertEqual((lang_growing.network['layers'], lang_growing.network['heads'], lang_growing.network['concepts']),
-                         (2, 4, [16, 64]))
+                         (2, 4, [16, 16]))
         growing = NetText(32, 31, 1 << 22, growth=True,
                           limits=dict(max_dim=64, max_layers=0, max_heads=0, max_concepts=0))
         start_net = Network(dict(growing.network, vocabulary=32))
         kinds0, _ = growing._allowed_kinds(start_net)
-        self.assertNotIn('strato', kinds0)  # waits until Level 1 forms >= 4 abstractions
+        self.assertIn('strato', kinds0)     # one more layer races from the start: it does not wait for the concepts
         mid_net = Network(dict(growing.network, vocabulary=32, layers=2, concepts=[4, 4]))
-        kinds_mid, target_layer = growing._allowed_kinds(mid_net)
+        kinds_mid, split = growing._allowed_kinds(mid_net)
         self.assertIn('strato', kinds_mid)
-        self.assertEqual(target_layer, 1)   # refines Level 2 into [4, 8] sub-concepts before splitting Level 1
+        self.assertEqual([layer for kind, layer in zip(kinds_mid, split) if kind == 'concetti'], [0, 1])   # every layer races
 
         # 4. Semantic lexical concepts cluster words by distributional context, and graph exposes multi-parent links.
         fam_a = np.column_stack([np.full(300, 1), rng.integers(4, 10, 300), np.full(300, 2), np.full(300, 20)]).ravel()
