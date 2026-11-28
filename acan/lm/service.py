@@ -299,7 +299,7 @@ def create_app(root=None, token=None):
         if not members:
             raise KeyError(queue)
         keys = ('concept_network_growth', 'concept_growth_kinds', 'concept_max_dim', 'concept_max_layers',
-                'concept_max_heads', 'concept_max_concepts')
+                'concept_max_heads', 'concept_max_concepts', 'concept_split_usage')
         changed = []
         for job in members:
             if job['status'] == 'completed':
@@ -540,9 +540,11 @@ def create_app(root=None, token=None):
 
     @app.get('/jobs/<identifier>/export')
     def export_model(identifier):
-        from .exporting import export_bundle
+        from .exporting import export_bundle, export_huggingface
         job = store.job(identifier, request.workspace)
-        path = export_bundle(store, job, request.args.get('checkpoint', ''))
+        checkpoint = request.args.get('checkpoint', '')
+        path = (export_huggingface(store, job, checkpoint) if request.args.get('format') == 'huggingface'
+                else export_bundle(store, job, checkpoint))
         response = send_file(path, mimetype='application/zip', as_attachment=True,
                              download_name='acan-model-'+path.name)
         response.headers['Cache-Control'] = 'no-store'
