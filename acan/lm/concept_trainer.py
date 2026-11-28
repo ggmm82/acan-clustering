@@ -187,6 +187,7 @@ def apply_growth_options(model, config):
     model.growth = bool(config.get('concept_network_growth', True))
     kinds = config.get('concept_growth_kinds')
     model.kinds_allowed = None if kinds is None else set(kinds)
+    model.split_usage = max(0, min(100, int(config.get('concept_split_usage') or 0)))
     model.limits = model._clean_limits(dict(max_dim=config.get('concept_max_dim'), max_layers=config.get('concept_max_layers'),
                                             max_heads=config.get('concept_max_heads'), max_concepts=config.get('concept_max_concepts')))
 

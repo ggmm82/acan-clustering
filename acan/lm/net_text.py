@@ -68,6 +68,7 @@ class NetText:
         self.growth = bool(growth)
         self.limits = self._clean_limits(limits)
         self.kinds_allowed = None                              # growths that may race (None: all); can change while it learns
+        self.split_usage = 0                                   # % of its concepts a layer must use before they race (0: always)
         self.weight = None if weight is None else np.asarray(weight, np.float32)
         if self.growth and network is None and self.vocabulary >= 2048:
             base = dict(self.LANGUAGE_GROWING, concepts=list(self.LANGUAGE_GROWING['concepts']))
@@ -145,13 +146,43 @@ class NetText:
             candidates.append(('larghezza', None))
         if not max_layers or n_layers + 1 <= max_layers:
             candidates.append(('strato', None))
-        candidates += [('concetti', i) for i in range(n_layers) if not max_concepts or 2 * int(concepts_now[i]) <= max_concepts]
+        # the concepts of a layer race when the layer uses enough of those it has (a share chosen on the page; 0: always)
+        usage = self._concept_usage(network) if getattr(self, 'split_usage', 0) else None
+        candidates += [('concetti', i) for i in range(n_layers) if (not max_concepts or 2 * int(concepts_now[i]) <= max_concepts)
+                       and (usage is None or usage[i] * 100 >= self.split_usage)]
         if not max_heads or 2 * heads <= max_heads:
             candidates.append(('teste', None))
         allowed = getattr(self, 'kinds_allowed', None)
         if allowed is not None:                                 # the growths switched off do not race
             candidates = [(kind, layer) for kind, layer in candidates if kind == "com'è" or kind in allowed]
         return tuple(kind for kind, _ in candidates), tuple(layer for _, layer in candidates)
+
+    def _concept_usage(self, network):
+        """The share of its concepts every layer really uses on the decision text: the effective number of concepts
+        (exp of the entropy of their masses, as on the page), mean over the heads, over the concepts of a head. None
+        without decision text."""
+        docs = [np.asarray(doc[:512], np.int64) for doc in (getattr(self, '_decide_docs', None) or [])[:8] if len(doc) >= 2]
+        if not docs:
+            return None
+        key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
+        if getattr(self, '_usage_key', None) == key:
+            return self._usage
+        net = network.export()
+        found = None
+        for doc in docs:
+            layers = []
+            net.states(doc, layers)
+            found = [[] for _ in layers] if found is None else found
+            for i, t in enumerate(layers):
+                found[i].append(t)
+        usage = []
+        for ts in found:
+            t = np.concatenate(ts)                              # positions x heads x concepts
+            share = t.sum(0) / np.maximum(t.sum((0, 2))[:, None], 1e-12)
+            active = np.exp(-(share * np.log(share + 1e-12)).sum(-1))
+            usage.append(float(active.mean() / t.shape[2]))
+        self._usage_key, self._usage = key, usage
+        return usage
 
     # ---- learning ------------------------------------------------------------------------------------
     def _held(self, pieces, longest=1 << 30):
@@ -484,6 +515,7 @@ class NetText:
         self.races.append(dict(tokens=int(self.tokens + len(ids)), choice=kind, round=round_number, retained=retained,
                                reference_nll=reference_nll,
                                layer=layer+1 if layer is not None else None,
+                               usage=[round(u, 3) for u in self._usage] if self.split_usage and getattr(self, '_usage', None) else None,
                                dim=int(c['dim']), layers=int(c['layers']), heads=int(c['heads']),
                                concepts=[int(k) for k in c['concepts']], held_out=float(-scores.mean()),
                                candidates=trials))

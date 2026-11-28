@@ -381,6 +381,21 @@ class GradualTabularEMTest(unittest.TestCase):
         apply_growth_options(only_width, dict(concept_network_growth=False))
         self.assertFalse(only_width.growth)
 
+        # The concepts of a layer race only when the layer uses enough of those it has (a share chosen on the page).
+        from acan.lm.concept_net_training import Network as _Net
+        gated = NetText(31, eos, 1 << 22, max_context=32, growth=True)
+        two = _Net(dict(vocabulary=31, dim=16, layers=2, heads=2, concepts=[4, 8], window=1))
+        gated._decide_docs = [stream[:40], stream[40:90]]
+        usage = gated._concept_usage(two)
+        self.assertTrue(len(usage) == 2 and all(0 < u <= 1 for u in usage))
+        gated.split_usage = 0                                                   # 0: every layer races, as before
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [0, 1])
+        gated._concept_usage = lambda network: [.9, .2]                         # the first layer is full, the second is not
+        gated.split_usage = 80
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [0])
+        apply_growth_options(gated, dict(concept_split_usage=95))
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [])
+
         # The width it starts from, chosen apart from the ceiling: it starts there and can still widen.
         narrow = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64), start_dim=16)
         self.assertEqual(narrow.network['dim'], 16)
@@ -411,7 +426,8 @@ class GradualTabularEMTest(unittest.TestCase):
                                                concept_max_layers=500, concept_max_heads=0))['concept_max_layers'], 500)
         self.assertEqual(validate_options(dict(queue, concept_start_layers=3, concept_start_heads=2,
                                                concept_start_concepts=8))['concept_start_heads'], 2)
-        for bad in (dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
+        for bad in (dict(concept_split_usage=101), dict(concept_split_usage=-1),
+                    dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
                     dict(concept_start_heads=8, concept_max_heads=4)):
             with self.assertRaises(ValueError):
                 validate_options(dict(queue, **bad))

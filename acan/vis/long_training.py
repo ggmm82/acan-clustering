@@ -32,7 +32,7 @@ def profile(cuda, size=None):
                 distillation_weight=0., early_stop_patience=0, validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=64, concept_max_layers=32, concept_max_heads=64, concept_max_concepts=1024, concept_start_dim=32,
-                concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16)
+                concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16, concept_split_usage=80)
 
 
 def queues(jobs):
@@ -478,6 +478,8 @@ def _race_summary(race):
         winner += ' · conservata la rete di partenza'
     if race.get('reference_nll') is not None:
         winner += f" · NLL di partenza {race['reference_nll']:.3f}"
+    if race.get('usage'):
+        winner += ' · concetti usati per strato ' + ', '.join(f'{u:.0%}' for u in race['usage'])
     tested = race.get('candidates')
     if not tested:
         return winner
@@ -958,6 +960,9 @@ layout = html.Div([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=64, min=0, step=1)]), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=1024, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
+             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
+                                              dbc.Input(id='lm-long-split-usage', type='number', value=80, min=0, max=100, step=1),
+                                              dbc.InputGroupText('%')]), md=6, className='mb-1')], className='mb-1'),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
                         "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
                         "i concetti iniziali sono quelli di ogni strato: tutti gli strati partono uguali e le gare decidono dove servono più concetti. "
@@ -996,6 +1001,9 @@ layout = html.Div([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-growth-max-heads', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-growth-max-concepts', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
              ], className='mb-2'),
+             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
+                                              dbc.Input(id='lm-growth-split-usage', type='number', min=0, max=100, step=1),
+                                              dbc.InputGroupText('%')], size='sm'), md=6, className='mb-2')]),
              dbc.Button('Applica alla coda', id='lm-growth-apply', size='sm', color='primary'),
              html.Div(id='lm-growth-status', role='status', className='small mt-1'), dcc.Store(id='lm-growth-queue'),
          ], title='Crescita della coda (si cambia mentre impara)')], start_collapsed=True, className='my-2'),
@@ -1217,9 +1225,10 @@ def register(app):
                   State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
                   State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
                   State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  prevent_initial_call=True)
+                  State('lm-long-split-usage', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
-              max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0):
+              max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
+              split_usage=80):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
@@ -1234,6 +1243,7 @@ def register(app):
                         concept_start_layers=max(0, int(start_layers or 0)),
                         concept_start_heads=max(0, int(start_heads or 0)),
                         concept_start_concepts=max(0, int(start_concepts or 0)),
+                        concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None else 80))),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)
@@ -1285,36 +1295,38 @@ def register(app):
 
     @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
                   Output('lm-growth-max-layers', 'value'), Output('lm-growth-max-heads', 'value'), Output('lm-growth-max-concepts', 'value'),
-                  Output('lm-growth-queue', 'data'),
+                  Output('lm-growth-split-usage', 'value'), Output('lm-growth-queue', 'data'),
                   Input('lm-long-queue', 'value'), Input('lm-growth-status', 'children'), State('lm-state', 'data'),
                   State('lm-growth-queue', 'data'))
     def growth_options(queue, applied, state, filled):
         # The options as the queue has them, when another queue is chosen or after applying: not at every refresh of
         # the page, which would undo what is being edited.
         if queue == filled and dash.ctx.triggered_id == 'lm-long-queue':
-            return (dash.no_update,) * 7
+            return (dash.no_update,) * 8
         items = queues((state or {}).get('jobs', [])).get(queue) or []
         if not items:
-            return (dash.no_update,) * 7
+            return (dash.no_update,) * 8
         config = current_item(items)['config']
         if dash.ctx.triggered_id == 'lm-growth-status':          # just applied: the state of the page may be a refresh behind
-            return (dash.no_update,) * 6 + (queue,)
+            return (dash.no_update,) * 7 + (queue,)
         return (bool(config.get('concept_network_growth', True)),
                 list(config.get('concept_growth_kinds') or ['larghezza', 'strato', 'concetti', 'teste']),
                 *[int(config.get(key) or 0) for key in ('concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts')],
-                queue)
+                int(config.get('concept_split_usage') or 0), queue)
 
     @app.callback(Output('lm-growth-status', 'children'), Input('lm-growth-apply', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-growth-on', 'value'),
                   State('lm-growth-kinds', 'value'), State('lm-growth-max-dim', 'value'), State('lm-growth-max-layers', 'value'),
-                  State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), prevent_initial_call=True)
-    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts):
+                  State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), State('lm-growth-split-usage', 'value'),
+                  prevent_initial_call=True)
+    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0):
         try:
             if not queue:
                 raise ValueError('Scegli prima una coda.')
             payload = dict(concept_network_growth=bool(grows), concept_growth_kinds=list(kinds or []),
                            concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
-                           concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)))
+                           concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
+                           concept_split_usage=max(0, min(100, int(split_usage or 0))))
             result = backend(workspace, f'/queues/{queue}/growth', 'POST', payload)
             texts = '1 testo' if result['changed'] == 1 else f"{result['changed']} testi"
             return (f"Applicato a {texts} della coda: vale dal prossimo pezzo." if result['changed']
