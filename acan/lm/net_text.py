@@ -172,16 +172,15 @@ class NetText:
         before = sum(gates[:-1]) / len(gates[:-1])
         return before <= 0 or gates[-1] * 100 >= share * before
 
-    def _concept_usage(self, network):
-        """The share of its concepts every layer really uses on the decision text: the effective number of concepts
-        (exp of the entropy of their masses, as on the page), mean over the heads, over the concepts of a head. None
-        without decision text."""
+    def _concept_shares(self, network):
+        """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1).
+        None without decision text."""
         docs = [np.asarray(doc[:512], np.int64) for doc in (getattr(self, '_decide_docs', None) or [])[:8] if len(doc) >= 2]
         if not docs:
             return None
         key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
-        if getattr(self, '_usage_key', None) == key:
-            return self._usage
+        if getattr(self, '_shares_key', None) == key:
+            return self._shares
         net = network.export()
         found = None
         for doc in docs:
@@ -190,14 +189,22 @@ class NetText:
             found = [[] for _ in layers] if found is None else found
             for i, t in enumerate(layers):
                 found[i].append(t)
-        usage = []
+        shares = []
         for ts in found:
-            t = np.concatenate(ts)                              # positions x heads x concepts
-            share = t.sum(0) / np.maximum(t.sum((0, 2))[:, None], 1e-12)
-            active = np.exp(-(share * np.log(share + 1e-12)).sum(-1))
-            usage.append(float(active.mean() / t.shape[2]))
-        self._usage_key, self._usage = key, usage
-        return usage
+            t = np.concatenate(ts).sum(0)                       # heads x concepts
+            shares.append(t / np.maximum(t.sum(-1, keepdims=True), 1e-12))
+        self._shares_key, self._shares = key, shares
+        return shares
+
+    def _concept_usage(self, network):
+        """The share of its concepts every layer really uses on the decision text: a concept counts when it holds at
+        least a tenth of the share it would have if all were alike (language uses its concepts unevenly, as its words:
+        a measure of evenness would stay low with every concept in use). Mean over the heads; None without text."""
+        shares = self._concept_shares(network)
+        if shares is None:
+            return None
+        self._usage = [float((share >= .1 / share.shape[1]).mean()) for share in shares]
+        return self._usage
 
     # ---- learning ------------------------------------------------------------------------------------
     def _held(self, pieces, longest=1 << 30):

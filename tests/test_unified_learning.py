@@ -410,6 +410,14 @@ class GradualTabularEMTest(unittest.TestCase):
             deep.layers[-1].gate.fill_(1.)
         self.assertIn('strato', gated._allowed_kinds(deep)[0])              # open: the network may get deeper
 
+        # Concepts in use: those holding at least a tenth of the share they would have if all were alike.
+        import torch
+        sparse = _Net(dict(vocabulary=31, dim=16, layers=1, heads=2, concepts=[8], window=1))
+        with torch.no_grad():
+            sparse.layers[0].log_c[:, 4:] = -30.                         # four concepts of every head hold nothing
+        gated._decide_docs = [stream[:200], stream[200:400]]
+        self.assertEqual(NetText._concept_usage(gated, sparse), [.5])    # (the instance one is replaced above)
+
         # The width it starts from, chosen apart from the ceiling: it starts there and can still widen.
         narrow = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64), start_dim=16)
         self.assertEqual(narrow.network['dim'], 16)
