@@ -32,7 +32,7 @@ def profile(cuda, size=None):
                 distillation_weight=0., early_stop_patience=0, validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=64, concept_max_layers=32, concept_max_heads=64, concept_max_concepts=1024, concept_start_dim=32,
-                concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16)
+                concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16, concept_split_usage=80, concept_layer_usage=50)
 
 
 def queues(jobs):
@@ -324,15 +324,42 @@ def _candidate_label(kind):
             'strato': 'uno strato in più', "com'è": "la rete com'è"}.get(kind, kind)
 
 
-def _concepts_used_tile(used, shape):
-    """How many concepts each level really uses (effective number, mean over its heads) out of those it has:
-    near the total, the level could use more; far below, it already has enough."""
+def _by_kind(by_kind):
+    """The error of each kind of token, when there is more than one: text apart from images, videos and audio."""
+    shown = {kind: value for kind, value in (by_kind or {}).items() if kind != 'segni del dialogo'}
+    if len(shown) < 2:
+        return ''
+    return ' · per tipo: ' + ', '.join(f"{kind} {value['nll']:.2f} ({value['share']:.0%} dei token)" for kind, value in shown.items())
+
+
+def _concepts_used_tile(used, shape, threshold=0):
+    """How many of its concepts each layer has in use (a concept counts when it holds at least a tenth of the share
+    of a fair split, as the race of the concepts counts them), mean over the heads."""
     if not used:
-        return _tile('Concetti usati', '—', 'si misura sul testo di validazione')
+        return _tile('Concetti usati', '—', 'si misura sul testo di validazione, al prossimo salvataggio')
     have = [concepts for _, concepts in (shape or {}).get('groups', [])]
     parts = [f'{u:.0f} di {have[i]}' if i < len(have) else f'{u:.0f}' for i, u in enumerate(used)]
-    return _tile('Concetti usati', ' · '.join(parts),
-                 'per testa in ogni strato: vicino al totale ne servirebbero di più, molto sotto ne ha già abbastanza')
+    note = 'concetti in uso per testa, strato per strato'
+    if threshold and have:
+        racing = [i + 1 for i, u in enumerate(used) if i < len(have) and u >= threshold / 100 * have[i]]
+        note += (f' · la gara dei concetti parte dal {threshold}%: '
+                 + (f"ora in gara {', '.join(f'strato {i}' for i in racing)}" if racing else 'ora nessuno strato in gara'))
+    return _tile('Concetti usati', ' · '.join(parts), note)
+
+
+def _layers_tile(gates, threshold=0):
+    """How open the gate of every layer is (the gradient opens the gate of a layer that helps), and whether the last
+    one works enough for the race of one more layer."""
+    if not gates:
+        return _tile('Strati', '—', 'le porte degli strati, al prossimo salvataggio')
+    note = 'porta di ogni strato: aperta = lo strato lavora'
+    if len(gates) > 1:
+        before = sum(gates[:-1]) / len(gates[:-1])
+        share = 100 * gates[-1] / before if before > 0 else 100.
+        note += f" · l'ultimo è al {share:.0f}% della media degli altri"
+        if threshold:
+            note += f": strato in più {'in gara' if share >= threshold else 'non in gara'} (soglia {threshold}%)"
+    return _tile('Strati', ' · '.join(f'{g:.2f}' for g in gates), note)
 
 
 def _network_details(shape):
@@ -444,12 +471,15 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
               f'un passo è {piece:,} token' + ('' if speed else ' · nel passo in corso' if network and network.get('speed')
                                                   else ' · si misura mentre la rete impara')),
         _tile('Errore su testo mai visto', '—' if error is None else f'{error:.3f}',
-              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),
+              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')
+              + _by_kind(progress.get('nll_by_kind'))),
         _tile('Perplessità', '—' if not perplexity else f'{perplexity:,.0f}',
               'fra quanti token il modello esita in media, sul testo mai visto'
               + (f' · prima di leggere {math.exp(before):,.0f}' if before is not None and before < 700 else '')),
-        _concepts_used_tile(progress.get('concepts_used') or [sum(layer['active']) / max(len(layer['active']), 1)
-                                                             for layer in progress.get('network_concepts') or []], shape),
+        _concepts_used_tile(progress.get('concepts_used') if progress.get('layer_gates') is not None else
+                            [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in progress.get('network_concepts') or []
+                             if 'in_use' in layer], shape, int(config.get('concept_split_usage') or 0)),
+        _layers_tile(progress.get('layer_gates'), int(config.get('concept_layer_usage') or 0)),
         _tile('Dimensione del modello', _bytes(size) if size else '—',
               'i parametri della rete' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
         _tile('Rete corrente', f"{shape['layers']} {'strato' if shape['layers'] == 1 else 'strati'}" if shape else '—',
@@ -469,6 +499,10 @@ def _race_summary(race):
         winner += ' · conservata la rete di partenza'
     if race.get('reference_nll') is not None:
         winner += f" · NLL di partenza {race['reference_nll']:.3f}"
+    if race.get('usage'):
+        winner += ' · concetti usati per strato ' + ', '.join(f'{u:.0%}' for u in race['usage'])
+    if race.get('gates'):
+        winner += ' · porte degli strati ' + ', '.join(f'{g:.2f}' for g in race['gates'])
     tested = race.get('candidates')
     if not tested:
         return winner
@@ -503,11 +537,11 @@ def concept_footprint_view(item):
                      if layer_p > 0 else None)
     rows = [
         ('Modello', [
-            ('Tipo', 'grafo gerarchico di concetti, astrazioni e sotto-concetti particolari collegati da matrici esplicite'),
+            ('Tipo', 'rete di concetti a livelli: ogni concetto ha un indirizzo (centro, dispersione, massa) e un contenuto proprio che aggiunge allo stato'),
             ('Vocabolario', f"{(progress.get('graft') or {}).get('vocabulary', 0):,} token" if progress.get('graft') else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'tutto il documento, esclusivamente attraverso le somme dei concetti e le loro relazioni'),
+            ('Contesto letto', 'tutto il documento: le somme delle famiglie di concetti (al più 32 per gruppo), la vista sugli ultimi token e la memoria dei token del documento'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -935,7 +969,7 @@ layout = html.Div([
              dbc.Checkbox(id='lm-long-growth', value=True, label='Il grafo di concetti cresce con i dati'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti da scegliere: «0» lascia che concetti, punti di vista "
                         "e livelli di sotto-concetti con più concetti padre siano scelti automaticamente dalla validazione, "
-                        "mantenendo il modello decine di volte più leggero di un LLM (fino a 64 coordinate, senza matrici quadratiche).",
+                        "mantenendo il modello decine di volte più leggero di un LLM (senza matrici quadratiche; i tetti sono solo quelli scritti qui sotto).",
                         className='text-muted d-block mb-2'),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza iniziale'), dbc.Input(id='lm-long-start-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
@@ -949,9 +983,15 @@ layout = html.Div([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=64, min=0, step=1)]), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=1024, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
+             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
+                                              dbc.Input(id='lm-long-split-usage', type='number', value=80, min=0, max=100, step=1),
+                                              dbc.InputGroupText('%')]), md=6, className='mb-1'),
+                      dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
+                                              dbc.Input(id='lm-long-layer-usage', type='number', value=50, min=0, max=100, step=1),
+                                              dbc.InputGroupText('% delle altre')]), md=6, className='mb-1')], className='mb-1'),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
                         "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
-                        "i concetti iniziali sono quelli del primo strato e raddoppiano a ogni strato. "
+                        "i concetti iniziali sono quelli di ogni strato: tutti gli strati partono uguali e le gare decidono dove servono più concetti. "
                         "Da lì la rete cresce se vince le gare, fino ai massimi. "
                         "Massimi: fin dove la rete può crescere; i valori proposti tengono il modello leggero, «0» = nessun limite. "
                         "Non ci sono altri limiti oltre a questi (con la crescita spenta, i massimi fissano la rete).",
@@ -987,6 +1027,12 @@ layout = html.Div([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-growth-max-heads', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-growth-max-concepts', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
              ], className='mb-2'),
+             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
+                                              dbc.Input(id='lm-growth-split-usage', type='number', min=0, max=100, step=1),
+                                              dbc.InputGroupText('%')], size='sm'), md=6, className='mb-2'),
+                      dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
+                                              dbc.Input(id='lm-growth-layer-usage', type='number', min=0, max=100, step=1),
+                                              dbc.InputGroupText('% delle altre')], size='sm'), md=6, className='mb-2')]),
              dbc.Button('Applica alla coda', id='lm-growth-apply', size='sm', color='primary'),
              html.Div(id='lm-growth-status', role='status', className='small mt-1'), dcc.Store(id='lm-growth-queue'),
          ], title='Crescita della coda (si cambia mentre impara)')], start_collapsed=True, className='my-2'),
@@ -1208,9 +1254,10 @@ def register(app):
                   State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
                   State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
                   State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  prevent_initial_call=True)
+                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
-              max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0):
+              max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
+              split_usage=80, layer_usage=50):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
@@ -1225,6 +1272,8 @@ def register(app):
                         concept_start_layers=max(0, int(start_layers or 0)),
                         concept_start_heads=max(0, int(start_heads or 0)),
                         concept_start_concepts=max(0, int(start_concepts or 0)),
+                        concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None else 80))),
+                        concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None else 50))),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)
@@ -1276,36 +1325,39 @@ def register(app):
 
     @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
                   Output('lm-growth-max-layers', 'value'), Output('lm-growth-max-heads', 'value'), Output('lm-growth-max-concepts', 'value'),
-                  Output('lm-growth-queue', 'data'),
+                  Output('lm-growth-split-usage', 'value'), Output('lm-growth-layer-usage', 'value'), Output('lm-growth-queue', 'data'),
                   Input('lm-long-queue', 'value'), Input('lm-growth-status', 'children'), State('lm-state', 'data'),
                   State('lm-growth-queue', 'data'))
     def growth_options(queue, applied, state, filled):
         # The options as the queue has them, when another queue is chosen or after applying: not at every refresh of
         # the page, which would undo what is being edited.
         if queue == filled and dash.ctx.triggered_id == 'lm-long-queue':
-            return (dash.no_update,) * 7
+            return (dash.no_update,) * 9
         items = queues((state or {}).get('jobs', [])).get(queue) or []
         if not items:
-            return (dash.no_update,) * 7
+            return (dash.no_update,) * 9
         config = current_item(items)['config']
         if dash.ctx.triggered_id == 'lm-growth-status':          # just applied: the state of the page may be a refresh behind
-            return (dash.no_update,) * 6 + (queue,)
+            return (dash.no_update,) * 8 + (queue,)
         return (bool(config.get('concept_network_growth', True)),
                 list(config.get('concept_growth_kinds') or ['larghezza', 'strato', 'concetti', 'teste']),
                 *[int(config.get(key) or 0) for key in ('concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts')],
-                queue)
+                int(config.get('concept_split_usage') or 0), int(config.get('concept_layer_usage') or 0), queue)
 
     @app.callback(Output('lm-growth-status', 'children'), Input('lm-growth-apply', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-growth-on', 'value'),
                   State('lm-growth-kinds', 'value'), State('lm-growth-max-dim', 'value'), State('lm-growth-max-layers', 'value'),
-                  State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), prevent_initial_call=True)
-    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts):
+                  State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), State('lm-growth-split-usage', 'value'),
+                  State('lm-growth-layer-usage', 'value'), prevent_initial_call=True)
+    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
         try:
             if not queue:
                 raise ValueError('Scegli prima una coda.')
             payload = dict(concept_network_growth=bool(grows), concept_growth_kinds=list(kinds or []),
                            concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
-                           concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)))
+                           concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
+                           concept_split_usage=max(0, min(100, int(split_usage or 0))),
+                           concept_layer_usage=max(0, min(100, int(layer_usage or 0))))
             result = backend(workspace, f'/queues/{queue}/growth', 'POST', payload)
             texts = '1 testo' if result['changed'] == 1 else f"{result['changed']} testi"
             return (f"Applicato a {texts} della coda: vale dal prossimo pezzo." if result['changed']
