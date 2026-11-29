@@ -16,7 +16,7 @@ class OpenAICompatibleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from acan.lm.concept_trainer import run_training
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.lm.service import create_app
         from acan.lm.store import Store, owner_key
         cls.folder = tempfile.TemporaryDirectory()
