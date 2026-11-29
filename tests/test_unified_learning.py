@@ -8,6 +8,7 @@ import numpy as np
 from acan.concept_algebra import centre_variance, natural_em_dict, natural_em_parameters, natural_em_step
 
 TORCH = importlib.util.find_spec('torch') is not None
+UI = importlib.util.find_spec('dash') is not None          # the page: not in the image of the worker
 
 
 class UnifiedLearningAlgebraTest(unittest.TestCase):
@@ -347,6 +348,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(sorted(rebuilt.tolist()), sorted(stream.tolist()))
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_parametric_ceilings_bounded_race_gap_and_resume_warm_start_continuity(self):
         from acan.lm.concept_lm import from_checkpoint_arrays
         from acan.lm.net_text import NetText
@@ -374,12 +376,49 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.lm.concept_trainer import apply_growth_options
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['concetti'], concept_max_dim=16))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual(kinds, ("com'è", 'concetti'))
+        self.assertEqual(kinds, ("com'è", 'concetti', 'concetti'))            # the concepts of each layer
         apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['teste']))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual((kinds, layer), (("com'è", 'teste'), None))
+        self.assertEqual((kinds, layer), (("com'è", 'teste'), (None, None)))
         apply_growth_options(only_width, dict(concept_network_growth=False))
         self.assertFalse(only_width.growth)
+
+        # The concepts of a layer race only when the layer uses enough of those it has (a share chosen on the page).
+        from acan.lm.concept_net_training import Network as _Net
+        gated = NetText(31, eos, 1 << 22, max_context=32, growth=True)
+        two = _Net(dict(vocabulary=31, dim=16, layers=2, heads=2, concepts=[4, 8], window=1))
+        gated._decide_docs = [stream[:40], stream[40:90]]
+        usage = gated._concept_usage(two)
+        self.assertTrue(len(usage) == 2 and all(0 < u <= 1 for u in usage))
+        gated.split_usage = 0                                                   # 0: every layer races, as before
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [0, 1])
+        gated._concept_usage = lambda network: [.9, .2]                         # the first layer is full, the second is not
+        gated.split_usage = 80
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [0])
+        apply_growth_options(gated, dict(concept_split_usage=95))
+        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [])
+
+        # One more layer races when the last layer works: its gate open at least a share of the mean of those before it.
+        import torch
+        deep = _Net(dict(vocabulary=31, dim=16, layers=3, heads=2, concepts=[4, 4, 4], window=1))
+        with torch.no_grad():
+            for layer, value in zip(deep.layers, (1.5, 1.3, .1)):          # the last layer nearly closed, as on the site
+                layer.gate.fill_(value)
+        gated.layer_usage = gated.split_usage = 0
+        self.assertIn('strato', gated._allowed_kinds(deep)[0])              # 0: always, as before
+        apply_growth_options(gated, dict(concept_layer_usage=50))
+        self.assertNotIn('strato', gated._allowed_kinds(deep)[0])           # 0.1 is less than half of 1.4
+        with torch.no_grad():
+            deep.layers[-1].gate.fill_(1.)
+        self.assertIn('strato', gated._allowed_kinds(deep)[0])              # open: the network may get deeper
+
+        # Concepts in use: those holding at least a tenth of the share they would have if all were alike.
+        import torch
+        sparse = _Net(dict(vocabulary=31, dim=16, layers=1, heads=2, concepts=[8], window=1))
+        with torch.no_grad():
+            sparse.layers[0].log_c[:, 4:] = -30.                         # four concepts of every head hold nothing
+        gated._decide_docs = [stream[:200], stream[200:400]]
+        self.assertEqual(NetText._concept_usage(gated, sparse), [.5])    # (the instance one is replaced above)
 
         # The width it starts from, chosen apart from the ceiling: it starts there and can still widen.
         narrow = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64), start_dim=16)
@@ -390,18 +429,20 @@ class GradualTabularEMTest(unittest.TestCase):
         small = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_dim=64),
                         start=dict(dim=16, layers=3, heads=2, concepts=8))     # every starting size chosen
         self.assertEqual({k: small.network[k] for k in ('dim', 'layers', 'heads', 'concepts')},
-                         dict(dim=16, layers=3, heads=2, concepts=[8, 16, 32]))
+                         dict(dim=16, layers=3, heads=2, concepts=[8, 8, 8]))
         capped = NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=16), start=dict(concepts=8))
-        self.assertEqual(capped.network['concepts'], [8, 16])                    # the ceiling still holds
+        self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=4),
+                                 start=dict(layers=2)).network['concepts'], [4, 4])               # the ceiling still holds
         pyramid = NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=16)).network['concepts']
-        self.assertEqual(pyramid, [16, 32, 64])                                  # every layer twice the one above
+        self.assertEqual(pyramid, [16, 16, 16])                                  # all alike: no pyramid forced
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, start=dict(layers=3, concepts=1024)).network['concepts'],
-                         [1024, 2048, 4096])                                     # no hidden ceiling: 0 means none
+                         [1024, 1024, 1024])                                     # no hidden ceiling: 0 means none
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=1024),
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
-        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16)
+        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16, concept_start_heads=4,
+                     concept_max_dim=64, concept_max_heads=0)
         self.assertEqual(validate_options(queue)['concept_start_dim'], 16)
         for bad in (-8, 128, 30):                                 # negative, above the ceiling, not divisible by the 4 heads
             with self.assertRaisesRegex(ValueError, 'arghezza iniziale'):
@@ -410,7 +451,8 @@ class GradualTabularEMTest(unittest.TestCase):
                                                concept_max_layers=500, concept_max_heads=0))['concept_max_layers'], 500)
         self.assertEqual(validate_options(dict(queue, concept_start_layers=3, concept_start_heads=2,
                                                concept_start_concepts=8))['concept_start_heads'], 2)
-        for bad in (dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
+        for bad in (dict(concept_split_usage=101), dict(concept_split_usage=-1), dict(concept_layer_usage=150),
+                    dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
                     dict(concept_start_heads=8, concept_max_heads=4)):
             with self.assertRaises(ValueError):
                 validate_options(dict(queue, **bad))
@@ -441,8 +483,12 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(restored.limits['max_dim'], 32)
         restored.add(stream[300:600], stream[300:900], held, lambda: None)
         self.assertGreaterEqual(restored._learner.learner.steps, 12_345)
+        # a step halved by an older version (1.5e-3 saved) is not inherited, nor the half step of a wider network won in
+        # a race: the schedule of the steps decides it
+        self.assertEqual(restored._learner.learner.lr, 3e-3)
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_hierarchical_abstraction_subconcept_graph_and_pure_concept_share(self):
         import copy
         import torch
@@ -452,7 +498,7 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.vis.long_training import network_graph_figure, network_graph_info
 
         torch.manual_seed(7)
-        # 1. Zero-K^2 multi-view pyramid (Regime A + Regime B routed sub-concepts): no K^2 A or parent matrices!
+        # 1. Zero-K^2 multi-view network: no K^2 A or parent matrices
         pyr = Network(dict(vocabulary=64, dim=32, layers=3, heads=4, concepts=[16, 64, 128],
                            window=1, view_window=16, tabular_hierarchy=True, grouped=True),
                       groups=np.arange(64) // 8)
@@ -468,7 +514,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(fp, pyr.export().footprint())
 
         # 2. Torch, NumPy bulk, NetCursor (observe + prefill), restore, and all growth morphisms agree
-        #    on BOTH Regime A (K <= 32) and Regime B (K = 64 routed Top-m sub-concepts)!
+        #    with every concept in the memory (K <= 32) and with the memory in families (K = 64: 32 families).
         routed = Network(dict(vocabulary=32, dim=16, layers=2, heads=2, concepts=[16, 64],
                               window=2, view_window=8, tabular_hierarchy=True, grouped=True),
                          groups=np.arange(32) // 6)
@@ -483,7 +529,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(np.log(exported.targets(ids)), expected, atol=2e-4)
         whole = exported.document(ids)
         cursor = exported.cursor()
-        self.assertEqual(cursor.mass[1].shape, (2, 16))  # O(1) macro-cluster memory even when K_2 = 64!
+        self.assertEqual(cursor.mass[1].shape, (2, 32))  # the memory keeps 32 families even when K_2 = 64
         cursor.prefill(ids[:11])
         for tok in ids[11:-1]:
             cursor.observe(tok)
@@ -495,7 +541,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(heads_zero.export().document(ids), whole, atol=1e-5)
         restored = Network.restore(ConceptNet.from_arrays(exported.arrays()))
         np.testing.assert_allclose(restored.export().document(ids), whole, atol=1e-5)
-        # Verify analytical backward + online Fisher-EM on routed sub-concepts runs cleanly:
+        # Gradient and online Fisher-EM on a layer whose memory is in families run cleanly:
         self.assertTrue(np.isfinite(Learner(routed, lr=2e-3, tokens=64).learn(np.r_[ids, 31, ids, 31], eos=31, warmup=2)))
 
         # Legacy checkpoints with explicit A / parent matrices remain 100% restorable and consistent:
@@ -507,6 +553,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(leg_restored.export().document(ids), legacy.export().document(ids), atol=1e-5)
 
         # Adding a tabular sub-concept layer starts closed (t=0 exact) and opens cleanly by gradient (no dead gate=0).
+        torch.manual_seed(0)                                   # its own start, not what the checks above left
         layered = Network(dict(vocabulary=24, dim=16, layers=1, heads=2, concepts=4, window=2, view_window=8))
         qa_stream = []
         rng = np.random.default_rng(11)
@@ -528,19 +575,19 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertGreater(d7[7], d7[9] * 3.)
         self.assertGreater(d9[9], d9[7] * 3.)
 
-        # 3. Automatic growth priorities and multi-view 320-concept pyramid start on real language vocabularies.
+        # 3. On real language vocabularies the network starts small (one layer, one head, 32 concepts) and grows by races.
         lang_growing = NetText(4096, 0, 1 << 22, growth=True)
         self.assertEqual((lang_growing.network['layers'], lang_growing.network['heads'], lang_growing.network['concepts']),
-                         (2, 4, [16, 64]))
+                         (1, 1, [32]))
         growing = NetText(32, 31, 1 << 22, growth=True,
                           limits=dict(max_dim=64, max_layers=0, max_heads=0, max_concepts=0))
         start_net = Network(dict(growing.network, vocabulary=32))
         kinds0, _ = growing._allowed_kinds(start_net)
-        self.assertNotIn('strato', kinds0)  # waits until Level 1 forms >= 4 abstractions
+        self.assertIn('strato', kinds0)     # one more layer races from the start: it does not wait for the concepts
         mid_net = Network(dict(growing.network, vocabulary=32, layers=2, concepts=[4, 4]))
-        kinds_mid, target_layer = growing._allowed_kinds(mid_net)
+        kinds_mid, split = growing._allowed_kinds(mid_net)
         self.assertIn('strato', kinds_mid)
-        self.assertEqual(target_layer, 1)   # refines Level 2 into [4, 8] sub-concepts before splitting Level 1
+        self.assertEqual([layer for kind, layer in zip(kinds_mid, split) if kind == 'concetti'], [0, 1])   # every layer races
 
         # 4. Semantic lexical concepts cluster words by distributional context, and graph exposes multi-parent links.
         fam_a = np.column_stack([np.full(300, 1), rng.integers(4, 10, 300), np.full(300, 2), np.full(300, 20)]).ravel()
@@ -550,7 +597,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(len(set(lex_groups[4:10]) & set(lex_groups[10:16])), 0)
 
         g_data = pyr.export().graph([np.arange(1, 30), np.arange(5, 35)])
-        self.assertTrue({n['role'] for n in g_data['nodes']} <= {'astrazione', 'concetto intermedio', 'sotto-concetto particolare'})
+        self.assertTrue({n['role'] for n in g_data['nodes']} <= {f'concetto dello strato {i}' for i in (1, 2, 3)})   # no generality assumed
         self.assertIsNotNone(network_graph_figure(g_data, head=1))
         if g_data['nodes']:
             self.assertIsNotNone(network_graph_info(g_data, g_data['nodes'][0]['id']))

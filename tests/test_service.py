@@ -1,11 +1,11 @@
-"""Offline gates for causal grafting, safe persistence and exact CPU continuation."""
+"""Offline gates of the service: safe persistence, isolation of the workspaces, public texts and projects."""
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-LM = all(importlib.util.find_spec(name) for name in ('torch','transformers','peft','safetensors'))
+LM = all(importlib.util.find_spec(name) for name in ('torch','transformers','safetensors'))
 
 
 class TestDurableStore(unittest.TestCase):
@@ -37,128 +37,6 @@ class TestDurableStore(unittest.TestCase):
                 for_resume(empty,'fixture',completed_steps=1)
 
 
-
-@unittest.skipUnless(LM, 'Requires the separate llm extra')
-class TestCausalHybrid(unittest.TestCase):
-    def setUp(self):
-        import torch
-        torch.set_num_threads(1)
-        torch.manual_seed(42)
-
-    def model(self):
-        from transformers import LlamaConfig
-        from acan.lm.grafting import build_from_config
-        config = LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
-                             num_hidden_layers=4, num_attention_heads=4,num_key_value_heads=2,
-                             max_position_embeddings=128)
-        return build_from_config(config, dict(slots=4,window=4,lora_rank=2))[0]
-
-    def test_future_suffix_cannot_change_prefix_logits(self):
-        import torch
-        model = self.model().eval()
-        x = torch.randint(0,32,(2,12)); y = x.clone(); y[:,6:] = torch.randint(0,32,(2,6))
-        with torch.inference_mode():
-            a=model(x,use_cache=False).logits; b=model(y,use_cache=False).logits
-        torch.testing.assert_close(a[:,:6],b[:,:6], rtol=0,atol=0)
-        self.assertGreater(float((a[:,6:]-b[:,6:]).abs().max()), 0)
-
-    def test_streaming_matches_prefix_and_allocated_slot_cache_is_bounded(self):
-        import torch
-        from acan.lm.attention import ACANConceptAttentionLayer
-        from acan.lm.grafting import reset_streams
-        model=self.model().eval(); x=torch.randint(0,32,(1,24))
-        with torch.inference_mode():
-            expected=model(x,use_cache=False).logits
-            reset_streams(model); cache=None; logits=[]; sizes=[]
-            for i in range(x.shape[1]):
-                result=model(x[:,i:i+1],past_key_values=cache,use_cache=True)
-                cache=result.past_key_values; logits.append(result.logits)
-                if i in (7,15,23):
-                    sizes.append(sum(module.cache_bytes() for module in model.modules() if isinstance(module,ACANConceptAttentionLayer)))
-        # A detached last-position view must not retain an entire prefill storage.
-        with torch.inference_mode():
-            reset_streams(model);model(x,use_cache=True)
-        for module in model.modules():
-            if isinstance(module,ACANConceptAttentionLayer):
-                for item in (module.cache, module.last_info):
-                    for tensor in item.values():
-                        if isinstance(tensor,torch.Tensor):
-                            self.assertEqual(tensor.untyped_storage().nbytes(),tensor.numel()*tensor.element_size())
-        torch.testing.assert_close(torch.cat(logits,1),expected,atol=2e-6,rtol=1e-5)
-        self.assertEqual(len(set(sizes)),1)
-        self.assertGreater(sizes[0],0)
-
-    def test_graft_preserves_embeddings_ffn_and_only_adapter_parameters_train(self):
-        import torch
-        from transformers import LlamaConfig,AutoModelForCausalLM
-        from acan.lm.grafting import graft,add_lora
-        config=LlamaConfig(vocab_size=32,hidden_size=16,intermediate_size=32,num_hidden_layers=4,
-                           num_attention_heads=4,num_key_value_heads=2)
-        base=AutoModelForCausalLM.from_config(config)
-        embedding=base.model.embed_tokens.weight.detach().clone()
-        ffn=base.model.layers[3].mlp.up_proj.weight.detach().clone()
-        report=graft(base,4,4)
-        self.assertEqual(report['replaced_layers'],[2,3])
-        torch.testing.assert_close(base.model.embed_tokens.weight,embedding)
-        torch.testing.assert_close(base.model.layers[3].mlp.up_proj.weight,ffn)
-        model=add_lora(base,2)
-        trainables={name for name,p in model.named_parameters() if p.requires_grad}
-        self.assertTrue(all('lora_' in name or name.endswith('.G') or name.endswith('.omega') for name in trainables))
-        x=torch.randint(0,32,(1,8)); model(x,labels=x,use_cache=False).loss.backward()
-        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters()))
-
-    def test_checkpoint_resume_matches_uninterrupted_optimizer_and_rng(self):
-        import random
-        import numpy as np
-        import torch
-        from acan.lm import checkpoints
-        model=self.model().train()
-        optimizer=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=.001)
-        x=torch.randint(0,32,(1,8))
-        def step(m,opt):
-            opt.zero_grad();loss=m(x,labels=x,use_cache=False).loss;loss.backward();opt.step()
-        step(model,optimizer)
-        with tempfile.TemporaryDirectory() as root:
-            identity=checkpoints.fingerprint(dict(base='offline-fixture',seed=42))
-            path=checkpoints.save(root,model,optimizer,dict(step=1,cursor=dict(epoch=0,offset=1)),identity)
-            step(model,optimizer)
-            expected={name:p.detach().clone() for name,p in model.named_parameters() if p.requires_grad}
-            expected_random=(random.random(),float(np.random.random()),float(torch.rand(())))
-            torch.manual_seed(42)
-            resumed=self.model().train()
-            opt=torch.optim.AdamW([p for p in resumed.parameters() if p.requires_grad],lr=.001)
-            state=checkpoints.restore(path,resumed,opt,identity)
-            self.assertEqual(state['cursor']['offset'],1)
-            step(resumed,opt)
-            for name,p in resumed.named_parameters():
-                if p.requires_grad:
-                    torch.testing.assert_close(p,expected[name],atol=0,rtol=0)
-            actual=(random.random(),float(np.random.random()),float(torch.rand(())))
-            self.assertEqual(actual,expected_random)
-            (Path(root)/'.step-999999.tmp').mkdir()
-            self.assertEqual(checkpoints.latest(root,identity),path)
-            with (path/'trainables.safetensors').open('ab') as stream:
-                stream.write(b'corrupt')
-            with self.assertRaises(ValueError):
-                checkpoints.verify(path,identity)
-
-    def test_wsd_continuation_and_deterministic_data_cursor(self):
-        import numpy as np
-        import torch
-        from acan.lm.data import Blocks
-        from acan.lm.trainer import wsd_lr
-        with tempfile.TemporaryDirectory() as root:
-            path=Path(root)/'tokens.bin'; np.arange(1000,dtype='<u4').tofile(path)
-            blocks=Blocks(path,16)
-            state=dict(epoch=0,offset=0)
-            first=blocks.batch(3,state); copied=dict(state)
-            expected=blocks.batch(3,state)
-            resumed=Blocks(path,16)
-            actual=resumed.batch(3,copied)
-            torch.testing.assert_close(actual,expected)
-            self.assertLess(int(first.max()),min(blocks.validation_ids)*17)
-            rates=[wsd_lr(i,100,.001) for i in range(100)]
-            self.assertLess(rates[0],rates[5]);self.assertEqual(rates[10],rates[70]);self.assertLess(rates[-1],rates[80])
 
 
 @unittest.skipUnless(LM and importlib.util.find_spec('flask'), 'Requires LM service dependencies')
@@ -267,14 +145,7 @@ class TestPublicExperiments(unittest.TestCase):
                 self.assertTrue(metadata.exists())
                 fresh = create_app(root, token).test_client()
                 self.assertEqual(len(fresh.get('/state', headers=headers).get_json()['jobs']), 2)
-                self.assertEqual(client.post('/jobs/'+job['id']+'/dense-control', headers=headers).status_code, 400)  # not started yet
-                app.store.update(job['id'], status='paused', checkpoint='step-000000000001-0-x')
-                with patch('acan.lm.service.launch'):             # the control names the project it controls
-                    control = client.post('/jobs/'+job['id']+'/dense-control', headers=headers)
-                self.assertEqual(control.status_code, 200, control.get_data(as_text=True))
-                self.assertEqual(control.get_json()['config']['control_of'], job['id'])
-                self.assertEqual((control.get_json()['config']['architecture'], control.get_json()['config']['native_attention']),
-                                 ('native', 'dense'))            # the same native model with ordinary attention
+                self.assertEqual(client.post('/jobs/'+job['id']+'/dense-control', headers=headers).status_code, 404)   # no networks to compare with
 
     def test_bad_hash_unknown_source_and_busy_worker_cannot_start(self):
         import fcntl
@@ -380,36 +251,6 @@ class TestProjectManagementAndSeries(unittest.TestCase):
         listed = self.client.get(f"/jobs/{self.job['id']}/evaluations", headers=self.headers).get_json()
         self.assertEqual(listed[0]['records']['selected_checkpoint']['quality']['nll'], 3.2)
 
-    def test_series_runs_one_project_after_the_other(self):
-        from unittest.mock import patch
-        from acan.lm.manager import continue_series
-        # Series compare networks of earlier projects; the guided start now creates the concept model.
-        base = dict({key: value for key, value in self.job['config'].items() if not key.startswith('concept_')},
-                    architecture='native', routing_profile='concept-graph-v2', native_size='micro', graft_fraction=1.,
-                    batch_size=1, learning_rate=1e-3, slots=16, window=16, total_steps=20)
-        with patch('acan.lm.service.launch') as launch:
-            created = self.client.post('/series', headers=self.headers, json=dict(base=base, variants=['chosen', 'fewer_concepts', 'dense']))
-        self.assertEqual(created.status_code, 200, created.get_data(as_text=True))
-        jobs = created.get_json()['jobs']
-        self.assertEqual([job['config']['series']['order'] for job in jobs], [0, 1, 2])
-        self.assertEqual(jobs[1]['config']['slots'], base['slots']//2)
-        dense = jobs[2]['config']
-        self.assertEqual((dense['architecture'], dense['native_attention']), ('native', 'dense'))
-        self.assertEqual(dense['control_of'], jobs[0]['id'])                      # drawn with the chosen settings
-        self.assertTrue(dense['name'].startswith('Controllo denso · '))
-        launch.assert_called_once()
-        self.assertEqual(launch.call_args.args[1]['id'], jobs[0]['id'])
-        store = self.app.store
-        with patch('acan.lm.manager.launch') as following:
-            store.update(jobs[0]['id'], status='paused')                        # paused by the user: the series waits
-            self.assertIsNone(continue_series(store, jobs[0]['id']))
-            store.update(jobs[0]['id'], status='completed')
-            self.assertEqual(continue_series(store, jobs[0]['id']), jobs[1]['id'])
-            store.update(jobs[1]['id'], status='paused', progress=dict(early_stop_reason='Validazione senza miglioramenti'))
-            self.assertEqual(continue_series(store, jobs[1]['id']), jobs[2]['id'])
-        self.assertEqual(following.call_count, 2)
-        for wrong in (['chosen'], ['chosen', 'chosen'], ['chosen', 'unknown']):
-            self.assertEqual(self.client.post('/series', headers=self.headers, json=dict(base=base, variants=wrong)).status_code, 400)
 
     def test_requests_accept_full_length_and_long_contexts(self):
         from unittest.mock import patch
