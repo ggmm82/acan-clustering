@@ -6,7 +6,7 @@ import unittest
 from acan.lm.store import owner_key
 
 
-@unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('torch','transformers','peft')),
+@unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('torch','transformers')),
                      'Requires the generative worker dependencies')
 class HistoryNavigationTests(unittest.TestCase):
     def test_project_selection_loads_only_selected_plot_data(self):

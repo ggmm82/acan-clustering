@@ -1,8 +1,7 @@
-"""Checkpoints of the generative concept model and the counts of the document being read.
+"""Checkpoints of the generative concept model.
 
-The generative model is the concept network (acan/lm/net_text.py, explained in acan/MODEL.md); checkpoints of the
-earlier model of counts (acan/lm/pair_text.py) are still read. This module saves and loads the checkpoints in the
-format every project uses, and counts what followed each context earlier in the same text for that earlier model.
+The generative model is the concept network (acan/lm/net_text.py, explained in acan/MODEL.md). This module saves and
+loads its checkpoints in the format every project uses.
 """
 import json
 import time
@@ -10,38 +9,9 @@ from pathlib import Path
 
 import numpy as np
 
-OLD_CHECKPOINT = ('Questo checkpoint è stato salvato con un modello generativo precedente (contatore di suffissi '
-                  'o tabella causale), che non fa più parte del prodotto. Riaddestra il progetto con il modello a concetti.')
-
-
-def document_counts(keys, valid, ids):
-    """For every position: C, N(own token), D of its context among the EARLIER positions of the same text only."""
-    n = len(ids)
-    position = np.arange(n)
-
-    def earlier(group):
-        order = np.lexsort((position, group))
-        g = group[order]
-        start = np.r_[True, g[1:] != g[:-1]]
-        first = np.flatnonzero(start)[np.cumsum(start)-1]
-        out = np.empty(n, np.int64)
-        out[order] = np.arange(n)-first
-        return out
-    with np.errstate(over='ignore'):
-        pair = keys*np.uint64(1000003)+(ids+1).astype(np.uint64)  # (context, token) as one key
-    C = earlier(keys)
-    N = earlier(pair)
-    novel = (N == 0).astype(np.int64)
-    order = np.lexsort((position, keys))
-    g, f = keys[order], novel[order]
-    start = np.r_[True, g[1:] != g[:-1]]
-    running = np.cumsum(f)
-    before = np.r_[0, running][np.flatnonzero(start)][np.cumsum(start)-1]
-    D = np.empty(n, np.int64)
-    D[order] = running-f-before
-    out = np.stack((C, N, D)).astype(float)
-    out[:, ~valid] = 0
-    return out
+OLD_CHECKPOINT = ('Questo checkpoint è stato salvato con un modello generativo precedente (contatore di suffissi, '
+                  'tabella causale o modello a coppie), che non fa più parte del prodotto. Riaddestra il progetto con la rete '
+                  'a concetti.')
 
 
 def memory_limit():
@@ -117,11 +87,8 @@ def load(directory, expected=None, budget_bytes=None):
 
 
 def from_checkpoint_arrays(arrays, budget_bytes=None):
-    """The model of a checkpoint. Only the concept model of text (concept-pairs-v1) is loaded."""
-    if 'net_text' in arrays:                                     # the concept network alone
-        from .net_text import NetText
-        return NetText.from_arrays(arrays, budget_bytes)
-    if 'pair_text' not in arrays:
+    """The model of a checkpoint: the concept network of text (profile concept-pairs-v1)."""
+    if 'net_text' not in arrays:
         raise ValueError(OLD_CHECKPOINT)
-    from .pair_text import PairText
-    return PairText.from_arrays(arrays, budget_bytes)
+    from .net_text import NetText
+    return NetText.from_arrays(arrays, budget_bytes)

@@ -1,5 +1,4 @@
 """Own-project debugging, with explicit fields and secret-redacted log tails."""
-import json
 import os
 from pathlib import Path
 import re

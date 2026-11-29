@@ -1,20 +1,21 @@
-"""Atomic verified checkpoints, including optimizer/cursor/RNG at step boundaries."""
+"""Verified checkpoints: their contract, their identity and the checksum of every file (acan/lm/concept_lm.py writes them)."""
 import hashlib
 import json
-import os
 from pathlib import Path
-import random
 import shutil
-import time
-import uuid
 
-from .store import atomic_json, digest_file, sync_directory
+from .store import digest_file, sync_directory
+
+
+# The contract of the checkpoint format. It was the digest of the files that wrote and read the checkpoints of the
+# networks grafted into language models (attention, grafting, trainer, data and this file); those networks are no
+# longer part of the product, and the value stays the one every checkpoint saved so far carries, so that they keep
+# being read. A change of the format is a new value here, on purpose.
+CONTRACT = 'b43c8db4a1027a352ab8bf8a3b896116247b6a784e9989b18dfc7d00d17b2365'
 
 
 def contract():
-    root = Path(__file__).parent
-    names = ['attention.py','grafting.py','trainer.py','data.py','checkpoints.py']
-    return hashlib.sha256(b''.join((root/name).read_bytes() for name in names)).hexdigest()
+    return CONTRACT
 
 
 def fingerprint(value):
@@ -34,75 +35,6 @@ def verify(directory, expected=None):
     if set(manifest['sha256']) != {'trainables.safetensors', 'optimizer.pt', 'state.json', 'rng.pt'}:
         raise ValueError('Elenco file checkpoint non valido.')
     return manifest
-
-
-def save(directory, model, optimizer, state, identity, scaler=None):
-    import numpy as np
-    import torch
-    from safetensors.torch import save_file
-    root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
-    name = f"step-{state['step']:012d}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
-    temporary = root / ('.' + name + '.tmp')
-    final = root / name
-    temporary.mkdir()
-    try:
-        weights = {key: value.detach().cpu().contiguous().clone() for key, value in model.named_parameters() if value.requires_grad}
-        save_file(weights, str(temporary / 'trainables.safetensors'))
-        torch.save(dict(optimizer=optimizer.state_dict(), scaler=scaler.state_dict() if scaler else None), temporary / 'optimizer.pt')
-        numpy_state = np.random.get_state()
-        state = dict(state, numpy_rng=[numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:]])
-        atomic_json(temporary / 'state.json', state)
-        torch.save(dict(cpu=torch.get_rng_state(), cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-                        python=random.getstate()), temporary / 'rng.pt')
-        files = ['trainables.safetensors', 'optimizer.pt', 'state.json', 'rng.pt']
-        for filename in files:
-            with (temporary / filename).open('rb') as stream:
-                os.fsync(stream.fileno())
-        manifest = dict(format=1, contract=contract(), identity=identity, step=state['step'],
-                        sha256={filename: digest_file(temporary / filename) for filename in files})
-        atomic_json(temporary / 'manifest.json', manifest)
-        sync_directory(temporary)
-        os.replace(temporary, final)
-        sync_directory(root)
-        return final
-    except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
-
-
-def restore(directory, model, optimizer=None, expected=None, scaler=None, restore_rng=True):
-    import numpy as np
-    import torch
-    from safetensors.torch import load_file
-    directory = Path(directory)
-    verify(directory, expected)
-    weights = load_file(str(directory / 'trainables.safetensors'))
-    trainable = {key: value for key, value in model.named_parameters() if value.requires_grad}
-    if set(weights) != set(trainable):
-        raise ValueError('Parametri trainabili incompatibili con il checkpoint.')
-    with torch.no_grad():
-        for key, parameter in trainable.items():
-            if weights[key].shape != parameter.shape:
-                raise ValueError('Dimensione parametro incompatibile: ' + key)
-            parameter.copy_(weights[key].to(parameter.device, dtype=parameter.dtype))
-    saved = torch.load(directory / 'optimizer.pt', map_location='cpu', weights_only=True)
-    if optimizer is not None:
-        optimizer.load_state_dict(saved['optimizer'])
-    if scaler is not None and saved['scaler']:
-        scaler.load_state_dict(saved['scaler'])
-    state = json.loads((directory / 'state.json').read_text())
-    if restore_rng:
-        rng = torch.load(directory / 'rng.pt', map_location='cpu', weights_only=True)
-        torch.set_rng_state(rng['cpu'])
-        if rng['cuda']:
-            if len(rng['cuda']) != torch.cuda.device_count():
-                raise ValueError('Numero GPU differente dal checkpoint: usare la stessa configurazione per ripresa riproducibile.')
-            torch.cuda.set_rng_state_all(rng['cuda'])
-        random.setstate(rng['python'])
-        random_np = state['numpy_rng']
-        np.random.set_state((random_np[0], np.array(random_np[1], dtype=np.uint32), *random_np[2:]))
-    return state
 
 
 def latest(root, identity):

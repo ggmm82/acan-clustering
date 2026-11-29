@@ -8,9 +8,9 @@ def text(parts):
     return ''.join(part if isinstance(part, str) else str(getattr(part, 'children', '')) for part in (parts if isinstance(parts, list) else [parts]))
 
 
-def job(order, status, step=0, total=40, graft=True, checkpoint='c'):
+def job(order, status, step=0, total=40, ready=True, checkpoint='c'):
     return dict(id=f'j{order}', status=status, checkpoint=checkpoint if status != 'created' else None,
-                progress=dict(step=step, graft=dict(vocabulary=32000)) if graft else {},
+                progress=dict(step=step, reading=dict(vocabulary=32000)) if ready else {},
                 config=dict(total_steps=total, series=dict(id='q', order=order, variant='queue', label=f'testo{order}')))
 
 
@@ -24,7 +24,7 @@ class GuideTests(unittest.TestCase):
         self.assertIn('testo 2 di 2', learning)
         self.assertIn('passo 12', learning)
         self.assertIn('passo 4', learning)
-        preparing = text(guide(dict(jobs=[job(0, 'completed'), job(1, 'preparing', graft=False)], corpora=[]), []))
+        preparing = text(guide(dict(jobs=[job(0, 'completed'), job(1, 'preparing', ready=False)], corpora=[]), []))
         self.assertIn('preparando i token del testo 2', preparing)
         self.assertIn('Riprendi', text(guide(dict(jobs=[job(0, 'paused')], corpora=[]), [])))
         self.assertIn('ha finito', text(guide(dict(jobs=[job(0, 'completed')], corpora=[]), [])))
