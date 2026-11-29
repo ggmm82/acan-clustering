@@ -1134,6 +1134,11 @@ class Learner:
         self._boost_steps = 0
         self.horizon = 2000.                                   # Robbins-Monro online EM step decay horizon (in steps)
         self.em_scale = .5                                     # online natural-EM rate matched to gradient step scale
+        # The conjugate prior of the online EM: at every batch every concept receives a pseudo-observation of this
+        # share of a fair split of the batch, at the centre of the data with their spread. A concept left without
+        # positions does not die (its mass would fall to zero and its centre stay where it was): it goes back where
+        # the data are, as free capacity, and learns again what the other concepts explain badly.
+        self.em_prior = .2
         self.seen = 0                                          # tokens read so far, batch after batch
         self.warmup = 200                                      # steps of the start, at most one pass (Grower)
         self.rng = np.random.default_rng(seed)
@@ -1208,8 +1213,16 @@ class Learner:
                 if stats is None or layer.g.shape[1] <= 1:
                     continue
                 bc, bu, bq, root_v = stats
-                if float(bc.sum()) <= 1e-6:
+                total = bc.sum(-1, keepdim=True)                       # heads x 1
+                if float(total.sum()) <= 1e-6:
                     continue
+                if self.em_prior > 0:
+                    mean = bu.sum(1, keepdim=True) / total[..., None].clamp_min(1e-12)                 # heads x 1 x d
+                    spread = (bq.sum(1, keepdim=True) / total[..., None].clamp_min(1e-12) - mean.square()).clamp_min(1e-4)
+                    pseudo = self.em_prior * total / bc.shape[-1]                                         # heads x 1
+                    bc = bc + pseudo
+                    bu = bu + pseudo[..., None] * mean
+                    bq = bq + pseudo[..., None] * (mean.square() + spread)
                 new_log_c, new_g, new_log_s = natural_em_parameters(
                     layer.log_c, layer.g, layer.log_s, bc, bu, bq, root_v, 1e-2, rate, torch
                 )
