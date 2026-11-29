@@ -904,9 +904,6 @@ class Learner:
                                 sq[zero_mask] = p.grad[zero_mask].square()
             self.opt.step(); self.steps += 1
             self._boost_steps = getattr(self, '_boost_steps', 0) + 1
-            with torch.no_grad():
-                for layer in self.network.layers:
-                    layer.gate.clamp_(-1.5, 1.5)
             self._concept_em_step(step_lr)
             self._pull_back(step_lr)
             total += loss.item() * m.sum().item(); n += m.sum().item()
