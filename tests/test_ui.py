@@ -98,32 +98,16 @@ b,?,no
         graph=train_native(train,labels,dict(max_depth=1,max_epochs=25,min_samples_split=5,similarity_threshold=.92,lr=.08,tau=.2,alpha=.5,device='numpy',batch_size=300))
         self.assertIn(graph.rootId,graph.clusterModel)
 
-    def test_layer_inspection_generation_is_explicit_and_renders_results(self):
+    def test_generation_request_asks_for_the_full_length(self):
         from unittest.mock import patch
-        from acan.vis.generative import inspection_panel
         with patch('acan.vis.generative.backend',return_value={'id':'request'}) as backend:
             result=self.invoke('..lm-generation-id.data',[('lm-generate','n_clicks',1)],
                 [('lm-workspace','data','a'*64),('lm-job','value','b'*32),('lm-checkpoint','value','step-1'),
-                 ('lm-prompt','value','The cat'),('lm-new-tokens','value',3),('lm-inspect-generation','value',True),
+                 ('lm-prompt','value','The cat'),('lm-new-tokens','value',3),
                  ('lm-full-length','value',True),('lm-chat','value',False)])
             self.assertEqual(result['lm-generation-id']['data'],'request')
-            self.assertTrue(backend.call_args.args[3]['inspect_layers'])
+            self.assertNotIn('inspect_layers',backend.call_args.args[3])
             self.assertTrue(backend.call_args.args[3]['full_length'])            # writes up to the requested length
-        report=dict(step=1,mode='inference',scope='scope',limits='limits',gradients={},frames=[dict(
-            input_tokens=4,prefix_tokens=4,logits_finite=True,next_token_candidates=[dict(token=' cat',token_id=2,probability=.5)],
-            layers=[dict(layer=0,kind='ACAN',input=dict(rms=1.,finite=True),output=dict(rms=1.,finite=True),
-                         change=dict(rms=.1,finite=True),effective_slots=1.8,mass_fractions=[.6,.4])])])
-        result=self.invoke('..lm-layer-frame.options',
-            [('lm-layer-source','value','inference'),('lm-training-layers','data',None),('lm-inference-layers','data',dict(report,frames=report['frames']*3))],
-            [('lm-layer-frame','value',2)])
-        self.assertEqual(result['lm-layer-frame']['value'],2)
-        result=self.invoke('..lm-new-tokens.max',[('lm-inspect-generation','value',True)],[('lm-new-tokens','value',64)])
-        self.assertEqual(result['lm-new-tokens']['value'],32)
-        panel=inspection_panel(report,0)
-        self.assertIn('RMS misura',str(panel))
-        self.assertIn('Candidati per il token successivo',str(panel))
-        self.assertIn('Quota di massa',str(panel))
-        self.assertIn('Nessuna cattura',str(inspection_panel(report,99)))
 
     def test_load_restores_labels_and_invalid_model_preserves_state(self):
         contents = 'data:application/json;base64,' + base64.b64encode(self.model.encode()).decode()
@@ -230,7 +214,7 @@ b,?,no
                    validation_nll=6.62, network_trace=[[11.05, 6.64], [12.0, 6.62]]),
                    history=[dict(step=12, training_nll=6.69, validation_nll=6.62)],
                    snapshots=[dict(step=7, name='saved'), dict(step=0, name='s0', best=True, validation_nll=4.683)],
-                   status='running', config=dict(total_steps=1000), checkpoint='saved', error=None)
+                   status='running', config=dict(total_steps=1000, architecture='concepts'), checkpoint='saved', error=None)
         stale_view = {'job:overview:0': [-0.09, 1.8]}
         result = self.invoke('..lm-progress.children', [('lm-state', 'data', {'jobs':[job]}),
                              ('lm-job', 'value', 'job'),('lm-history-mode','value','overview'),
@@ -245,62 +229,22 @@ b,?,no
         self.assertEqual(live['mode'], 'lines+markers')
         text = str(result['lm-progress']['children'])
         self.assertIn('ancora peggiore', text)
-        self.assertIn('controllo denso', text)                         # the valid comparison is named
         self.assertNotIn('uguale o migliore', text)
         self.assertIn('checkpoint passo 7', text)
         self.assertIn('token elaborati', text)
 
-    def test_project_and_dense_control_share_the_chart(self):
-        from unittest.mock import patch
-        from acan.vis.generative import comparison_summary, paired_job
-        base = dict(corpus_id='dante', total_steps=1000, protocol='controlled-v1')
-        concepts = dict(id='acan', status='paused', checkpoint='s', error=None, progress=dict(step=363, validation_nll=3.445, baseline_nll=4.537),
-                        config=dict(base, name='ACAN-LM experiment', architecture='hybrid'),
-                        history=[dict(step=300, training_nll=3.8, validation_nll=3.46)],
-                        snapshots=[dict(step=356, name='s', validation_nll=3.440, best=True)])
-        dense = dict(id='dense', status='paused', checkpoint='d', error=None, progress=dict(step=400, validation_nll=3.39),
-                     config=dict(base, name='Controllo denso · ACAN-LM experiment', architecture='dense-control'),
-                     history=[dict(step=300, validation_nll=3.41)], snapshots=[dict(step=380, name='d', validation_nll=3.380, best=True)])
-        other_corpus = dict(dense, id='elsewhere', config=dict(dense['config'], corpus_id='wiki'))
-        self.assertEqual(paired_job([concepts, other_corpus, dense], concepts)['id'], 'dense')
-        self.assertEqual(paired_job([concepts, dense], dense)['id'], 'acan')
-        self.assertIsNone(paired_job([concepts, other_corpus], concepts))
-        twin = dict(concepts, id='twin')                                   # same name and settings: ambiguous
-        self.assertIsNone(paired_job([concepts, twin, dense], dense))
-        linked = dict(dense, id='linked', config=dict(dense['config'], control_of='twin'))
-        self.assertEqual(paired_job([concepts, twin, linked], linked)['id'], 'twin')   # an explicit link always wins
-        self.assertEqual(paired_job([concepts, twin, linked], twin)['id'], 'linked')
+    def test_project_names_stay_distinct(self):
         from acan.vis.generative import project_label, unique_name
+        base = dict(corpus_id='dante', total_steps=1000, protocol='controlled-v1', architecture='concepts')
+        concepts = dict(id='acan', status='paused', checkpoint='s', error=None, progress=dict(step=363),
+                        config=dict(base, name='Modello a concetti'))
+        twin = dict(concepts, id='twin')
         self.assertNotEqual(project_label(concepts, [concepts, twin]), project_label(twin, [concepts, twin]))
-        self.assertEqual(project_label(dense, [concepts, dense]), 'Controllo denso · ACAN-LM experiment · paused · passo 400')
-        self.assertTrue(unique_name('ACAN-LM experiment', [concepts]).startswith('ACAN-LM experiment · '))
+        self.assertTrue(unique_name('Modello a concetti', [concepts]).startswith('Modello a concetti · '))
         self.assertEqual(unique_name('Nuovo', [concepts]), 'Nuovo')
-        text, color = comparison_summary(concepts, dense)
-        self.assertIn('+0.060', text)
-        self.assertIn('non costano qualità', text)
-        self.assertEqual(color, 'success')
-        self.assertIn('costa 0.36', comparison_summary(concepts, dict(dense, snapshots=[dict(best=True, validation_nll=3.08)]))[0])
-        view = dict(dense, history_view='full_overview')
-        verification = lambda nll: [dict(records=dict(selected_checkpoint=dict(quality=dict(nll=nll, tokens=4096))))]
-        answers = {'/jobs/dense/view': view, '/jobs/acan/evaluations': [], '/jobs/dense/evaluations': []}
-        with patch('acan.vis.generative.backend', side_effect=lambda workspace, path, *rest, **options: answers[path]) as backend:
-            result = self.invoke('..lm-progress.children', [('lm-state', 'data', {'jobs': [concepts, dense]}),
-                                 ('lm-job', 'value', 'acan'), ('lm-history-mode', 'value', 'overview'), ('lm-history-start', 'value', 0)],
-                                 [('lm-checkpoint', 'value', None), ('lm-workspace', 'data', 'a'*64), ('lm-chart-view', 'data', None)])
-            self.assertIn('/jobs/dense/view', [call.args[1] for call in backend.call_args_list])
-        names = [trace['name'] for trace in result['lm-loss']['figure']['data']]
-        self.assertIn('Controllo denso · validazione', names)
-        self.assertIn('Concetti · validazione', names)
-        self.assertIn('non costano qualità', str(result['lm-progress']['children']))
-        # With a verification on the test text for both, the comparison uses it instead of the validation.
-        text, color = comparison_summary(concepts, dense, verification(3.30), verification(3.00))
-        self.assertIn('testo di verifica', text)
-        self.assertIn('costa 0.30', text)
-        self.assertEqual(color, 'warning')
 
-    def test_rename_delete_and_series_from_the_page(self):
+    def test_rename_and_delete_from_the_page(self):
         from unittest.mock import patch
-        from acan.vis.generative import series_table
         with patch('acan.vis.generative.backend', return_value={'config': {'name': 'Dante, prova'}}) as backend:
             result = self.invoke('..lm-manage-status.children', [('lm-rename', 'n_clicks', 1)],
                                  [('lm-rename-value', 'value', 'Dante, prova'), ('lm-workspace', 'data', 'a'*64), ('lm-job', 'value', 'job'),
@@ -313,29 +257,6 @@ b,?,no
                                  [('lm-workspace', 'data', 'a'*64), ('lm-job', 'value', 'job'), ('lm-refresh', 'n_clicks', 0)])
             backend.assert_called_once_with('a'*64, '/jobs/job/delete', 'POST', {})
         self.assertIsNone(result['lm-job']['value'])
-        series = dict(id='s1', jobs=[dict(id='one'), dict(id='two')])
-        states = [('lm-workspace', 'data', 'a'*64), ('lm-series-variants', 'value', ['chosen', 'dense']), ('lm-corpus', 'value', 'dante'),
-                  ('lm-base', 'value', 'HuggingFaceTB/SmolLM2-135M'), ('lm-name', 'value', 'Dante'), ('lm-steps', 'value', 300),
-                  ('lm-length', 'value', 128), ('lm-batch', 'value', 1), ('lm-accum', 'value', 8), ('lm-lr', 'value', .0001),
-                  ('lm-slots', 'value', 16), ('lm-window', 'value', 16), ('lm-rank', 'value', 8), ('lm-save', 'value', 50),
-                  ('lm-device', 'value', 'cpu'), ('lm-patience', 'value', 3), ('lm-min-delta', 'value', .01), ('lm-validation', 'value', 32),
-                  ('lm-state', 'data', {'jobs': []})]
-        with patch('acan.vis.generative.backend', return_value=series) as backend:
-            result = self.invoke('..lm-active-job.data', [('lm-series-start', 'n_clicks', 1)], states)
-        path, method, body = backend.call_args.args[1:4]
-        self.assertEqual((path, method), ('/series', 'POST'))
-        self.assertEqual(body['variants'], ['chosen', 'dense'])
-        self.assertEqual(body['base']['validation_batches'], 32)
-        self.assertEqual(result['lm-active-job']['data'], 'one')
-        base = dict(corpus_id='dante', total_steps=300)
-        members = [dict(id=f'j{order}', status='completed' if order == 0 else 'created', progress=dict(step=300 if order == 0 else 0),
-                        config=dict(base, name=f'Dante · {label}', series=dict(id='s1', order=order, label=label)),
-                        snapshots=[dict(best=True, validation_nll=3.4)] if order == 0 else [])
-                   for order, label in enumerate(('impostazioni scelte', 'attenzione normale'))]
-        table = str(series_table(members, members[0], {'j0': [dict(records=dict(selected_checkpoint=dict(quality=dict(nll=3.21, tokens=100))))]}))
-        self.assertIn('impostazioni scelte', table)
-        self.assertIn('3.400', table)
-        self.assertIn('3.210', table)
 
     def test_public_defaults_survive_worker_catalog_loading(self):
         result = self.invoke('..lm-public-dataset.options', [('lm-state', 'data', None),
@@ -394,30 +315,18 @@ b,?,no
             dict(checkpoint='best-saved',max_batches=1,context_lengths=[128,1024],new_tokens=4))
         self.assertEqual(result['lm-evaluation-id']['data'],'evaluation')
 
-    def test_manual_lm_creation_preserves_selected_method_and_stop_settings(self):
+    def test_manual_lm_creation_makes_the_concept_network(self):
         from unittest.mock import patch
         states=[('lm-workspace','data','a'*64),('lm-job','value',None),('lm-corpus','value','corpus'),
-            ('lm-base','value','micro'),('lm-name','value','experiment'),('lm-steps','value',20),
-            ('lm-length','value',64),('lm-batch','value',1),('lm-accum','value',1),('lm-lr','value',.0001),
-            ('lm-slots','value',16),('lm-window','value',16),('lm-rank','value',8),('lm-save','value',5),
-            ('lm-device','value','cpu'),('lm-distill','value',True),('lm-fraction','value',1.),
-            ('lm-patience','value',5),('lm-min-delta','value',.001),('lm-routing','value','shared-algebra-v1'),('lm-cp-weight','value',.2),
+            ('lm-name','value','experiment'),('lm-steps','value',20),('lm-length','value',64),('lm-save','value',5),
             ('lm-state','data',{'jobs':[]}),('lm-validation','value',32)]
         with patch('acan.vis.generative.backend',side_effect=[{'id':'new-job'},{}]) as backend:
             result=self.invoke('..lm-active-job.data',[('lm-start','n_clicks',1),('lm-pause','n_clicks',0),('lm-resume','n_clicks',0)],states)
         options=backend.call_args_list[0].args[3]
-        # The manual form makes the concept model, whatever the hidden controls of earlier profiles say.
-        self.assertEqual(options['protocol'],'controlled-v1');self.assertEqual(options['distillation_weight'],0.)
+        self.assertEqual(options['protocol'],'controlled-v1')
         self.assertEqual((options['architecture'],options['routing_profile']),('concepts','concept-pairs-v1'))
         self.assertEqual((options['sequence_length'],options['save_steps'],options['validation_batches']),(64,5,32))
-        for network in ('lora_rank','base_model','native_size','learning_rate','slots','window','cp_weight'):
-            self.assertNotIn(network,options)
         self.assertEqual(result['lm-active-job']['data'],'new-job')
-        states[-4]=('lm-routing','value','cp-joint-v1')
-        with patch('acan.vis.generative.backend',side_effect=[{'id':'joint-job'},{}]) as backend:
-            self.invoke('..lm-active-job.data',[('lm-start','n_clicks',2),('lm-pause','n_clicks',0),('lm-resume','n_clicks',0)],states)
-        self.assertNotIn('cp_weight',backend.call_args_list[0].args[3])         # earlier profiles cannot be chosen any more
-        self.assertEqual(backend.call_args_list[0].args[3]['routing_profile'],'concept-pairs-v1')
 
     def test_sessions_receive_distinct_server_identifiers(self):
         other = self.app.server.test_client()

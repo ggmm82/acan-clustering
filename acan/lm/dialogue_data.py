@@ -7,7 +7,7 @@ it records the file and row reached, and a pause or a restart of the worker cont
 
 The corpus is JSONL with ``text`` and ``split``:
 
-* conversations are written in the chat format of the SmolLM2 tokenizer
+* conversations are written in the chat format of the tokenizer of the queue (ChatML: <|im_start|>role ... <|im_end|>)
   (``<|im_start|>user ... <|im_end|>``), so the model learns where a turn ends;
 * encyclopaedic text (Wikipedia, FineWeb-2) keeps the language and the facts;
 * the official test files of the sources, and about 1% + 1% of everything else chosen by a hash
@@ -164,7 +164,7 @@ def catalog():
 # ---- turning records into training text -----------------------------------------------------------------------
 
 def chat(turns):
-    """Turns as (role, text) in the chat format of the SmolLM2 tokenizer."""
+    """Turns as (role, text) in the chat format of the tokenizer of the queue (ChatML: <|im_start|>role ... <|im_end|>)."""
     names = {'human': 'user', 'user': 'user', 'prompter': 'user', 'gpt': 'assistant', 'assistant': 'assistant', 'system': 'system'}
     parts = [f"<|im_start|>{names[role]}\n{text.strip()}<|im_end|>" for role, text in turns if text and text.strip()]
     return '\n'.join(parts) if len(parts) >= 2 else None

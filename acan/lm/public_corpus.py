@@ -13,7 +13,7 @@ from urllib.request import urlopen
 
 from .manager import launch
 from .store import atomic_json, digest_file
-from .research_options import validate_options
+from .queue_options import validate_options
 
 CATALOG = {
     'dante-it': dict(
