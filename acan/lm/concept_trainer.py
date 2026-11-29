@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import checkpoints
-from .data import PreparationPaused
+from .research_data import PreparationPaused
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -219,7 +219,7 @@ def run_training(root, identifier, stop_event=None):
     from threadpoolctl import threadpool_limits
     from transformers import AutoTokenizer
     from .concept_lm import default_budget, load, save
-    from .native import resolve
+    from .tokenizer import resolve
     from .net_text import NetText
     from .research_data import Blocks, prepare
     from .retention import retain_with_milestones

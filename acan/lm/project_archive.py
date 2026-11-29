@@ -12,7 +12,7 @@ import zipfile
 
 from . import checkpoints
 from .concept_trainer import PROFILE, training_contract
-from .native import _hashes
+from .tokenizer import _hashes
 from .research_data import ROLES
 from .retention import protect
 from .store import ACTIVE, atomic_json, digest_file

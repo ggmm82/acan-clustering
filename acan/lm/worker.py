@@ -20,19 +20,11 @@ def main():
         if args.kind == 'train':
             from .store import Store
             options=Store(args.root).job(args.job)['config']
-            if options.get('architecture')=='concepts':     # the concept language model: no network to check
-                from .concept_trainer import run_training
-            elif options.get('protocol')=='controlled-v1':
-                from .resources import check_profile
-                import torch
-                try:
-                    check_profile(options,torch.cuda.is_available())
-                except ValueError as exc:
-                    Store(args.root).update(args.job,status='failed',error=str(exc),pause=0)
-                    raise
-                from .research_trainer import run_training
-            else:
-                from .trainer import run_training
+            if options.get('architecture')!='concepts':     # a project of a model that is no longer part of the product
+                Store(args.root).update(args.job,status='failed',pause=0,
+                                        error='Questo progetto usa un modello che non fa più parte del prodotto: crea una coda nuova.')
+                return
+            from .concept_trainer import run_training
             run_training(args.root, args.job, stop)
             os.close(args.lease_fd)                             # free the worker before the next project of a series
             args.lease_fd = None

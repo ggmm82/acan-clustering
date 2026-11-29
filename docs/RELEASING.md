@@ -114,7 +114,8 @@ resolving prior Actions artifacts. Git clone/push access alone is not API access
 
 The generative extension uses runtime schema 4. In addition to the web image,
 `generative-runtime.json` records the tested CPU worker digest and source/run;
-`lm-audit.json` records the causal/resume contracts. The optional sealed
+`lm-audit.json` records the tests of the concept network run with PyTorch in the worker image, none skipped
+(torch and numpy agree, growth reads as before, checkpoints resume, queue, service and API). The optional sealed
 `compose.generative.hostinger.yaml` standalone stack pins both the web image and
 that worker, without optional profiles. Hostinger validates this file by itself. Missing, stale,
 skipped or altered LM evidence blocks release. Neither the overlay nor opening

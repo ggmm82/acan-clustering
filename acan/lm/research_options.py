@@ -1,14 +1,17 @@
-"""Opt-in controlled protocol; legacy projects keep their exact trainer."""
+"""The options of a queue of the concept network, checked before it starts (no hidden range)."""
 import math
-from .trainer import validate_options as legacy_options
 
-EXTRA=dict(protocol='controlled-v1',routing_profile='shared-algebra-v1',architecture='hybrid',graft_fraction=.5,distillation_weight=0.,distillation_temperature=2.,
-           early_stop_patience=3,early_stop_min_delta=.01,validation_batches=8,cp_weight=0.,
-           milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,native_size='micro',vocabulary=32000,native_attention='concepts',
+BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
+EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
+           early_stop_patience=3,early_stop_min_delta=.01,validation_batches=8,
+           milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
            concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network=False,concept_network_only=False,concept_network_growth=True,
            concept_max_dim=0,concept_max_layers=0,concept_max_heads=0,concept_max_concepts=0,concept_start_dim=0,concept_start_layers=0,concept_start_heads=0,concept_start_concepts=0,concept_split_usage=0,concept_layer_usage=0,concept_growth_kinds=['larghezza','strato','concetti','teste'])
-# Options of the earlier generative models: accepted from older clients and ignored.
-RETIRED=('context_refinement','concept_depth','concept_document','concept_paths')
+# Options of the earlier generative models and of the retired networks grafted into language models: accepted from
+# older clients and saved projects, and ignored.
+RETIRED=('context_refinement','concept_depth','concept_document','concept_paths','graft_fraction','distillation_weight',
+         'distillation_temperature','cp_weight','native_size','native_attention','base_model','batch_size','accumulation',
+         'learning_rate','slots','window','lora_rank','gradient_checkpointing','control_of')
 
 
 def validate_options(options):
@@ -16,17 +19,12 @@ def validate_options(options):
     for key in RETIRED:
         options.pop(key, None)
     extra={key:options.get(key,value) for key,value in EXTRA.items()}
-    if isinstance(extra['graft_fraction'],bool) or extra['graft_fraction'] not in (.5,1.):
-        raise ValueError('Frazione ACAN ammessa: 0.5 oppure 1.0.')
-    if extra['routing_profile'] not in ('legacy-causal-v1','shared-algebra-v1','cp-routing-v1','cp-joint-v1','cp-v9','concept-graph-v1','concept-graph-v2','concept-pairs-v1'):
-        if extra['routing_profile'] in ('concept-lm-v1','concept-table-v1'):
-            raise ValueError(f"Il modello generativo «{extra['routing_profile']}» non fa più parte del prodotto: usa concept-pairs-v1.")
-        raise ValueError('Profilo algebrico non valido.')
-    if extra['architecture'] not in ('hybrid','dense-control','native','concepts'):
-        raise ValueError('Architettura non supportata.')
+    if extra['architecture']!='concepts' or extra['routing_profile']!='concept-pairs-v1':
+        raise ValueError('Il modello generativo è la rete a concetti (architettura «concepts», profilo concept-pairs-v1): '
+                         'i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
     if extra['protocol']!='controlled-v1':
         raise ValueError('Protocollo di training non supportato.')
-    for key,lo,hi in [('distillation_weight',0.,1.),('distillation_temperature',.5,5.),('early_stop_min_delta',0.,1.),('cp_weight',0.,1.)]:
+    for key,lo,hi in [('early_stop_min_delta',0.,1.)]:
         value=extra[key]
         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not lo<=value<=hi:
             raise ValueError('Parametro non valido: '+key)
@@ -36,17 +34,8 @@ def validate_options(options):
             raise ValueError('Parametro non valido: '+key)
     if isinstance(extra['milestone_steps'],bool) or not isinstance(extra['milestone_steps'],int) or not 0<=extra['milestone_steps']<=10_000_000:
         raise ValueError('Parametro non valido: milestone_steps')
-    from .native import SIZES
-    if extra['native_size'] not in SIZES:
-        raise ValueError('Dimensione del modello nativo non valida.')
     if isinstance(extra['vocabulary'],bool) or not isinstance(extra['vocabulary'],int) or not 4000<=extra['vocabulary']<=65536:
         raise ValueError('Vocabolario: da 4.000 a 65.536 token.')
-    if extra['native_attention'] not in ('concepts','dense'):
-        raise ValueError('Attenzione del modello nativo: concepts oppure dense (il controllo).')
-    if extra['architecture']=='native' and extra['routing_profile'] not in ('concept-graph-v1','concept-graph-v2'):
-        raise ValueError('Il modello nativo usa il grafo dei concetti (concept-graph-v1).')
-    if (extra['architecture']=='concepts')!=(extra['routing_profile']=='concept-pairs-v1'):
-        raise ValueError('Il modello a concetti (architettura «concepts») usa il profilo concept-pairs-v1.')
     if extra['concept_context'] not in tuple(1<<k for k in range(3,21)):
         raise ValueError('Contesto massimo dei concetti: una potenza di 2 da 8 a 1.048.576 token.')
     for key,lo,hi in [('concept_memory_mb',0,262144),('concept_piece',10_000,50_000_000)]:
@@ -89,10 +78,15 @@ def validate_options(options):
     if not isinstance(prompts,list) or len(prompts)>6 or any(not isinstance(item,str) or not 0<len(item.strip())<=300 for item in prompts):
         raise ValueError('Domande di prova: al massimo 6, ciascuna fino a 300 caratteri.')
     extra['probe_prompts']=[item.strip() for item in prompts]
-    result=legacy_options({key:value for key,value in options.items() if key not in EXTRA})
-    if extra['routing_profile'] in ('cp-routing-v1','cp-joint-v1') and result['device']!='cuda' and (result['sequence_length']>32 or result['slots']>8):
-        raise ValueError('CP diretta su CPU: massimo 32 token per blocco e 8 slot. La GUI applica questo budget ai nuovi progetti.')
+    if set(options) - set(EXTRA) - set(BASE) - {'corpus_id', 'name', 'series'}:
+        raise ValueError('Opzioni generative non riconosciute.')
+    result = dict(BASE, **{key: value for key, value in options.items() if key in BASE or key in ('corpus_id', 'name')})
+    if result['device'] not in ('auto', 'cpu', 'cuda'):
+        raise ValueError('Dispositivo non supportato.')
+    for key, lo, hi in [('total_steps',1,10_000_000),('sequence_length',16,2048),('save_steps',1,10000),('save_seconds',10,3600),
+                        ('seed',0,2**31-1)]:
+        if isinstance(result[key], bool) or not isinstance(result[key], int) or not lo <= result[key] <= hi:
+            raise ValueError(f'{key}: atteso intero tra {lo} e {hi}.')
+    result['name'] = str(result.get('name') or 'Modello a concetti')[:120]
     result.update(extra)
-    if extra['cp_weight'] and (extra['routing_profile'] not in ('cp-routing-v1','cp-joint-v1') or extra['architecture']!='hybrid'):
-        raise ValueError('Il peso CP richiede il routing CP diretta e l’architettura ibrida.')
     return result

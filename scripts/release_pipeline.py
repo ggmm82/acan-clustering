@@ -101,9 +101,8 @@ def validate(directory, repo, tree=None):
             or generative.get('audit_sha256') != hashlib.sha256((directory / 'lm-audit.json').read_bytes()).hexdigest()
             or lm_audit.get('status') != 'passed' or lm_audit.get('skipped') != 0 or lm_audit.get('tests_run',0) < 36
             or lm_audit.get('controlled_protocol') != 'controlled-v1' or lm_audit.get('controls_verified') is not True
-            or lm_audit.get('profile') != 'acan-lm-causal-prefix-v1'
+            or lm_audit.get('profile') != 'acan-concept-network-v1'
             or lm_audit.get('gpu_verified') is not False
-            or lm_audit.get('pretrained_general_quality_verified') is not False
             or lm_audit.get('tree') != value['tree'] or lm_audit.get('commit') != value['source_commit']
             or lm_audit.get('run_id') != value['run_id']
             or (directory / 'compose.generative.hostinger.yaml').read_text() != generative_compose(value['image'], generative['image'])):

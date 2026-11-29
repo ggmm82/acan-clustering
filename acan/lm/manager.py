@@ -1,8 +1,6 @@
 """Detached workers survive API/browser restarts; one exclusive accelerator lease."""
 import fcntl
 import json
-import os
-import re
 import subprocess
 import sys
 import time
@@ -87,20 +85,17 @@ def snapshots(store, job):
 def request_generation(store, job, owner, options):
     if job['status'] in ACTIVE:
         raise ValueError('Premi Pausa e attendi il salvataggio prima di provare il checkpoint sulla stessa GPU.')
-    allowed = {'prompt','checkpoint','max_new_tokens','temperature','seed','inspect_layers','full_length','chat'}
+    allowed = {'prompt','checkpoint','max_new_tokens','temperature','seed','full_length','chat'}
     if set(options) - allowed:
         raise ValueError('Opzioni generazione non valide.')
-    request = dict(dict(max_new_tokens=64, temperature=.7, seed=42, inspect_layers=False, full_length=False, chat=False), **options)
-    if not all(isinstance(request[key], bool) for key in ('inspect_layers', 'full_length', 'chat')):
-        raise ValueError('Ispezione layer non valida.')
+    request = dict(dict(max_new_tokens=64, temperature=.7, seed=42, full_length=False, chat=False), **options)
+    if not all(isinstance(request[key], bool) for key in ('full_length', 'chat')):
+        raise ValueError('Opzioni generazione non valide.')
     if not isinstance(request.get('prompt'), str) or not 1 <= len(request['prompt']) <= 32000:
         raise ValueError('Prompt non valido.')
-    # A native model can draw a picture (about 1,060 tokens) or a sound: it may write up to 4,096 tokens.
-    most = 4096 if job['config'].get('architecture') in ('native', 'concepts') else 256
-    if not isinstance(request['max_new_tokens'], int) or not 1 <= request['max_new_tokens'] <= most:
-        raise ValueError(f'Scegli da 1 a {most:,} nuovi token.')
-    if request['inspect_layers'] and request['max_new_tokens'] > 32:
-        raise ValueError('Per ispezionare i layer scegli al massimo 32 nuovi token.')
+    # The network can draw a picture (about 1,060 tokens) or a sound: it may write up to 4,096 tokens.
+    if not isinstance(request['max_new_tokens'], int) or not 1 <= request['max_new_tokens'] <= 4096:
+        raise ValueError('Scegli da 1 a 4.096 nuovi token.')
     if not isinstance(request['seed'], int) or not 0 <= request['seed'] < 2**31 or not 0 <= request['temperature'] <= 2:
         raise ValueError('Seed o temperatura non validi.')
     if request.get('checkpoint') not in {item['name'] for item in snapshots(store, job)}:
@@ -116,32 +111,6 @@ def request_generation(store, job, owner, options):
             db.execute("UPDATE generations SET status='failed',error='Worker occupato.' WHERE id=?", (identifier,))
         raise
     return identifier
-
-
-SERIES_VARIANTS = {
-    'chosen': ('impostazioni scelte', {}),
-    'fewer_concepts': ('metà dei concetti', None),
-    'all_layers': ('tutti i layer a concetti', None),
-    'dense': ("attenzione normale", {'architecture': 'dense-control'}),
-}
-
-
-def series_configs(base, variants):
-    """The projects of a series: the same text, steps and seed, one setting changed in each."""
-    if not isinstance(variants, list) or not 2 <= len(variants) <= 4 or len(set(variants)) != len(variants) \
-            or any(item not in SERIES_VARIANTS for item in variants):
-        raise ValueError('Scegli da 2 a 4 varianti diverse.')
-    configs = []
-    for item in variants:
-        label, change = SERIES_VARIANTS[item]
-        if item == 'fewer_concepts':                           # stronger compression, possible on the CPU too
-            change = {'slots': max(int(base.get('slots', 16))//2, 2)}
-        elif item == 'dense' and base.get('architecture') == 'native':
-            change = {'native_attention': 'dense'}              # the same native model with ordinary attention
-        elif item == 'all_layers':
-            change = {'graft_fraction': 1., 'sequence_length': min(int(base.get('sequence_length', 128)), 64)}
-        configs.append((item, label, dict(base, **change, name=f"{base.get('name', 'Serie')} · {label}")))
-    return configs
 
 
 def continue_series(store, identifier):

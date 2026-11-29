@@ -170,7 +170,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=acan-generative
           cache-to: type=gha,mode=max,scope=acan-generative
-      - name: Verify installed causal graft and complete checkpoint continuation
+      - name: Verify the concept network, its checkpoints and the service in the worker image
         if: needs.resolve.outputs.reuse != 'true'
         run: |
           mkdir -p reports/generative

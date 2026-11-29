@@ -6,10 +6,13 @@ from pathlib import Path
 import sqlite3
 import numpy as np
 from .checkpoints import fingerprint
-from .data import PreparationPaused
 from .store import atomic_json, digest_file
 
 ROLES = ('train', 'validation', 'test')
+
+
+class PreparationPaused(Exception):
+    """The preparation of the tokens stopped at a pause; it goes on from where it was."""
 
 
 def document(stream, jsonl):

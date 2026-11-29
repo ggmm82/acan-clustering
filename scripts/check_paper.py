@@ -28,7 +28,7 @@ def main():
         torch.manual_seed(42)
         torch.set_num_threads(1)
     suite = unittest.TestSuite()
-    for pattern in ('test_paper_contract.py', 'test_acan.py', 'test_lm_shared_algebra.py', 'test_variational_routing.py', 'test_training_snapshot.py'):
+    for pattern in ('test_paper_contract.py', 'test_acan.py', 'test_shared_algebra.py', 'test_variational_routing.py', 'test_training_snapshot.py'):
         suite.addTests(unittest.defaultTestLoader.discover(str(ROOT / 'tests'), pattern=pattern))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)

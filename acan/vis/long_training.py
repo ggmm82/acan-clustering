@@ -1,6 +1,6 @@
 """The long training of the concept language model: data, learning queue, answers while it learns.
 
-Every layer reads through concepts (graft fraction 1.0). The page drives the generative worker
+The page drives the generative worker
 through the same ``backend`` helper as the rest of the generative tab, and reads the projects from
 ``lm-state``, which that tab refreshes every five seconds.
 """
@@ -11,7 +11,6 @@ import numpy as np
 from dash import Input, Output, State, dcc, html
 import dash_bootstrap_components as dbc
 
-from acan.lm.native import SIZES, parameters
 
 
 def backend(*args, **kwargs):
@@ -821,71 +820,7 @@ def network_graph_info(graph, selected):
 
 def footprint_view(item):
     """The main sizes of the model while it learns, grouped by what they help to tune."""
-    if item['config'].get('architecture') == 'concepts':
-        return concept_footprint_view(item)
-    progress, config = item['progress'] or {}, item['config']
-    step, total = progress.get('step', 0), config['total_steps']
-    speed = progress.get('tokens_per_second')
-    per_step = config['batch_size']*config['accumulation']*config['sequence_length']
-    remaining = (total-step)*per_step/speed if speed else None
-    trainable, overall = progress.get('trainable_parameters'), progress.get('total_parameters')
-    graft = progress.get('graft') or {}
-    layers, total_layers = graft.get('replaced_layers') or [], graft.get('total_layers')
-    graph = config.get('routing_profile') == 'concept-graph-v2'
-    kept = config['window']+config['slots']
-    levels = max(config['sequence_length']-config['window'], 1).bit_length()
-    rows = [
-        ('Modello', [
-            ('Parametri totali', f'{overall:,}' if overall else '—'),
-            ('Parametri che imparano', f"{trainable:,} ({100*trainable/overall:.1f}%)" if trainable and overall else '—'),
-            ('Origine', 'nato da zero (pesi casuali)' if config.get('architecture') == 'native' else 'adattato da un modello preaddestrato'),
-            ('Vocabolario', f"{graft['vocabulary']:,} token" if graft.get('vocabulary') else '—'),
-            ('Layer a concetti', 'nessuno: attenzione normale (è il controllo)' if config.get('native_attention') == 'dense' else
-             f"{len(layers)} su {total_layers}" if layers and total_layers else ('tutti' if config.get('graft_fraction') == 1. else 'metà')),
-            ('Memoria di lettura per layer', 'un vettore per ogni token letto (cresce con il testo)' if config.get('native_attention') == 'dense' else
-             f"{config['window']} token esatti + {config['slots']} concetti per livello: al massimo {config['window']+config['slots']*levels} vettori "
-             f"su un pezzo di {config['sequence_length']} token (un livello in più a ogni raddoppio)" if graph else
-             f"{config['window']} token esatti + {config['slots']} concetti = {kept} vettori, a qualunque lunghezza"),
-            ('Testo letto per pezzo', f"{config['sequence_length']} token")]),
-        ('Avanzamento e velocità', [
-            ('Dispositivo di addestramento', (progress.get('device') or '—').upper()),
-            ('Passo', f'{step:,} di {total:,}'),
-            ('Token elaborati', f"{progress.get('tokens_trained', 0):,}"),
-            ('Velocità', f'{speed:,.1f} token al secondo' if speed else '—'),
-            ('Tempo che manca, stima', '—' if remaining is None else f'{remaining/86400:,.1f} giorni' if remaining > 2*86400 else f'{remaining/3600:,.1f} ore'),
-            ('Token per passo', f'{per_step:,} ({config["batch_size"]} × {config["accumulation"]} pezzi × {config["sequence_length"]} token)')]),
-        ('Qualità', [
-            ('Errore sul testo di addestramento', '—' if progress.get('training_nll') is None else f"{progress['training_nll']:.3f}"),
-            ('Errore su testo mai visto', '—' if progress.get('validation_nll') is None else f"{progress['validation_nll']:.3f}"),
-            ('Migliore finora', '—' if progress.get('best_validation_nll') is None else f"{progress['best_validation_nll']:.3f}"),
-            ('Al passo 0 (pesi casuali)' if config.get('architecture') == 'native' else 'Modello di partenza sullo stesso testo',
-             '—' if progress.get('baseline_nll') is None else f"{progress['baseline_nll']:.3f}")]),
-        ('Ottimizzazione', [
-            ('Passo di apprendimento attuale', '—' if progress.get('learning_rate') is None else f"{progress['learning_rate']:.2e}"),
-            ('Ampiezza della correzione (norma del gradiente)', '—' if progress.get('gradient_norm') is None else
-             f"{progress['gradient_norm']:.3f}" + (' · tagliata a 1' if progress['gradient_norm'] > 1 else '')),
-            ('Memoria del processo (picco)', '—' if progress.get('process_peak_rss_kib') is None else _bytes(progress['process_peak_rss_kib']*1024)),
-            ('Memoria della GPU (picco)', '—' if not progress.get('gpu_peak_bytes') else _bytes(progress['gpu_peak_bytes']))]),
-        ('Spazio su disco', [
-            ('Un checkpoint', _bytes(item['checkpoint_bytes'])),
-            ('Checkpoint tenuti', ', '.join(f"{value['count']} {name}" for name, value in
-                                            zip(('recenti', 'permanenti', 'migliore'), (item['checkpoints'][key] for key in ('step', 'milestone', 'best'))))
-             + f" · {_bytes(sum(value['bytes'] for value in item['checkpoints'].values()))}"),
-            ('Testo e token', f"{_bytes(item['corpus_bytes'])} di testo, {_bytes(item['token_bytes'])} di token"),
-            ('Spazio libero sul server', f"{_bytes(item['disk_free'])} di {_bytes(item['disk_total'])}")]),
-    ]
-    advice = []
-    if speed and remaining and remaining > 30*86400:
-        advice.append('A questa velocità mancano più di 30 giorni: con una GPU lo stesso lavoro richiede giorni.')
-    if progress.get('gradient_norm') and progress['gradient_norm'] > 5:
-        advice.append('Correzioni molto ampie: se l\'errore oscilla, abbassare il passo di apprendimento.')
-    if item['disk_free'] < 5*1024**3:
-        advice.append('Meno di 5 GB liberi: ridurre i checkpoint permanenti o liberare spazio.')
-    tables = [html.Div([html.H6(title, className='mt-2'),
-                        dbc.Table(html.Tbody([html.Tr([html.Td(name), html.Td(value)]) for name, value in values]), size='sm', bordered=True)])
-              for title, values in rows]
-    return html.Div([dbc.Row([dbc.Col(table, md=6) for table in tables])] +
-                    [dbc.Alert(text, color='info', className='small') for text in advice])
+    return concept_footprint_view(item)
 
 
 def build_view(build):
@@ -1009,8 +944,7 @@ layout = html.Div([
          dbc.Row([dbc.Col(dcc.Dropdown(id='lm-long-queue', placeholder='Scegli la coda', clearable=False), md=6),
                   dbc.Col([dbc.Button('Pausa e salva', id='lm-long-pause', color='warning', className='me-2'),
                            dbc.Button('Riprendi', id='lm-long-resume', color='primary', className='me-2'),
-                           dbc.Button('Apri nel passo 4', id='lm-long-chart', outline=True, color='primary', className='me-2'),
-                           html.Div(dbc.Button('Avvia il controllo', id='lm-long-control'), style={'display': 'none'})], md=6)], className='mb-2'),
+                           dbc.Button('Apri nel passo 4', id='lm-long-chart', outline=True, color='primary', className='me-2')], md=6)], className='mb-2'),
          html.Div(id='lm-long-queue-view'),
          html.Div(id='lm-long-queue-status', role='status', className='small'),
          dbc.Accordion([dbc.AccordionItem([
@@ -1224,15 +1158,11 @@ def register(app):
             return [], [], [], [], None, size or 'micro'
         corpora = [dict(label=f"{item['name']} ({item['received']/1048576:,.1f} MB)", value=item['id'])
                    for item in state.get('corpora', []) if item['status'] == 'ready']
-        cuda = (state.get('capabilities') or {}).get('cuda', False)
-        models = [dict(label=item['title'] + ('' if key != 'base' or cuda else ' (non disponibile senza GPU)'), value=key,
-                       disabled=key == 'base' and not cuda) for key, item in SIZES.items()]
+        models = [dict(label='micro', value='micro')]           # no size to choose: the network grows with the text
         found = queues(state.get('jobs', []))
         options = [dict(label=f"{items[0]['config']['name'].split(' · ')[0]} · {len(items)} testi · #{key[:4]}", value=key) for key, items in found.items()]
         value = current if current in found else (options[0]['value'] if options else None)
-        # The size stays chosen when the options are refreshed (an empty box meant no size was shown).
-        allowed = [item['value'] for item in models if not item['disabled']]
-        return corpora, corpora, models, options, value, size if size in allowed else 'micro'
+        return corpora, corpora, models, options, value, 'micro'
 
     @app.callback(Output('lm-long-queue-view', 'children'), Input('lm-state', 'data'), Input('lm-long-queue', 'value'))
     def queue_view(state, queue):
@@ -1283,13 +1213,12 @@ def register(app):
 
     @app.callback(Output('lm-long-queue-status', 'children'), Output('lm-active-job', 'data', allow_duplicate=True),
                   Input('lm-long-add', 'n_clicks'), Input('lm-long-pause', 'n_clicks'), Input('lm-long-resume', 'n_clicks'),
-                  Input('lm-long-control', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-long-add-corpus', 'value'),
                   State('lm-state', 'data'), State('lm-long-add-growth', 'value'),
                   State('lm-long-add-max-dim', 'value'), State('lm-long-add-max-layers', 'value'),
                   State('lm-long-add-max-heads', 'value'), State('lm-long-add-max-concepts', 'value'),
                   prevent_initial_call=True)
-    def queue_action(add, pause, resume, control, workspace, queue, corpus, state,
+    def queue_action(add, pause, resume, workspace, queue, corpus, state,
                      add_growth=None, max_dim=None, max_layers=None, max_heads=None, max_concepts=None):
         items = queues((state or {}).get('jobs', [])).get(queue)
         try:
@@ -1308,13 +1237,6 @@ def register(app):
                 job = backend(workspace, f'/queues/{queue}/add', 'POST', payload)
                 return f"Aggiunto come testo {job['config']['series']['order']+1}.", dash.no_update
             job = current_item(items)
-            if dash.ctx.triggered_id == 'lm-long-control':
-                learned = [item for item in items if item['checkpoint']]
-                if not learned:
-                    raise ValueError('Il controllo si avvia dopo il primo salvataggio del primo testo.')
-                result = backend(workspace, f"/jobs/{learned[0]['id']}/dense-control", 'POST', {})
-                return ('Controllo avviato sul primo testo della coda, con lo stesso tokenizer, gli stessi passi e lo stesso seme. '
-                        'Lo trovi al passo 4, in «Progetto».'), result['id']
             if dash.ctx.triggered_id == 'lm-long-pause':
                 backend(workspace, f"/jobs/{job['id']}/pause", 'POST')
                 return 'Pausa richiesta: salva il punto raggiunto e si ferma. Puoi aggiornare il server tranquillamente.', dash.no_update
