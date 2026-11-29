@@ -46,13 +46,13 @@ class NetCursor:
 
 
 class NetText:
-    NETWORK = dict(dim=32, layers=3, heads=4, concepts=[16, 64, 256], window=1, view_window=16, cache=16,
-                   grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
+    NETWORK = dict(dim=32, layers=3, heads=4, concepts=[16, 16, 16], window=1, view_window=16, cache=16,
+                   grouped=True, sentinel=True)
     # With growth: small synthetic vocabularies start minimal; full language vocabularies start with a multi-view pyramid
     GROWING = dict(dim=32, layers=1, heads=1, concepts=1, window=2,
-                   grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
-    LANGUAGE_GROWING = dict(dim=32, layers=2, heads=4, concepts=[16, 64], window=1, view_window=16, cache=16,
-                            grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
+                   grouped=True, sentinel=True)
+    LANGUAGE_GROWING = dict(dim=32, layers=1, heads=1, concepts=[32], window=1, view_window=16, cache=16,
+                            grouped=True, sentinel=True)
     KINDS = ("com'è", 'larghezza', 'strato', 'concetti', 'teste')
     MAX_ROUNDS = 4
 
@@ -68,6 +68,8 @@ class NetText:
         self.growth = bool(growth)
         self.limits = self._clean_limits(limits)
         self.kinds_allowed = None                              # growths that may race (None: all); can change while it learns
+        self.split_usage = 0                                   # % of its concepts a layer must use before they race (0: always)
+        self.layer_usage = 0                                   # % of the gates before it the last layer's must reach (0: always)
         self.weight = None if weight is None else np.asarray(weight, np.float32)
         if self.growth and network is None and self.vocabulary >= 2048:
             base = dict(self.LANGUAGE_GROWING, concepts=list(self.LANGUAGE_GROWING['concepts']))
@@ -82,8 +84,8 @@ class NetText:
             if int(start.get('layers') or 0) > 0 or int(start.get('concepts') or 0) > 0:
                 layers = int(start.get('layers') or 0) or base['layers']
                 first = int(start.get('concepts') or 0) or base['concepts'][0]
-                base['layers'] = layers                          # the pyramid: every layer twice the one above
-                base['concepts'] = [first * 2 ** i for i in range(layers)]   # (the ceiling of concepts, if chosen, below)
+                base['layers'] = layers                          # every layer starts alike: a pyramid only if the races want one
+                base['concepts'] = [first] * layers
             if 0 < self.limits['max_dim'] < base['dim']:
                 base['dim'] = self.limits['max_dim']
             if 0 < self.limits['max_heads'] < base['heads']:
@@ -129,41 +131,93 @@ class NetText:
         self._decide_docs = None
 
     def _allowed_kinds(self, network):
-        """Growth candidates within the configured ceilings, prioritizing pyramidal sub-concept refinement."""
+        """Growth candidates within the configured ceilings, all in the same race: the network as it is, the width, one
+        more layer (with as many concepts as the last one), the concepts of every layer split in two (one candidate per
+        layer) and the heads. No order among layers is imposed: a pyramid, if it helps, comes out of the races.
+        Returns the kinds and, aligned with them, the layer each concept candidate splits (None for the others)."""
         limits = getattr(self, 'limits', None) or {}
-        max_dim = int(limits.get('max_dim') or 0)
-        capped = bool(max_dim or limits.get('max_layers') or limits.get('max_heads') or limits.get('max_concepts'))
-        # Only the configured ceilings (0: none), no hidden ones.
+        max_dim = int(limits.get('max_dim') or 0)               # only the configured ceilings (0: none), no hidden ones
         max_layers = int(limits.get('max_layers') or 0)
         max_heads = int(limits.get('max_heads') or 0)
         max_concepts = int(limits.get('max_concepts') or 0)
-        dim = int(network.config['dim'])
-        n_layers = len(network.layers)
-        heads = int(network.config['heads'])
+        dim, n_layers, heads = int(network.config['dim']), len(network.layers), int(network.config['heads'])
         concepts_now = network.config['concepts']
-        eligible_layers = [i for i in range(n_layers) if not max_concepts or 2 * int(concepts_now[i]) <= max_concepts]
-
-        def _layer_priority(i):
-            if concepts_now[i] <= 1:
-                return (0, float(i), 0)
-            return (1, concepts_now[i] / (2 ** i), (i - len(self.races)) % n_layers)
-
-        next_layer = min(eligible_layers, key=_layer_priority) if eligible_layers else None
-        kinds = ["com'è"]
-        if (not max_dim or 2 * dim <= max_dim) and (not capped or max(concepts_now) >= 4 or next_layer is None):
-            kinds.append('larghezza')
-        if (not max_layers or n_layers + 1 <= max_layers) and (not capped or min(concepts_now) >= 4 or next_layer is None):
-            kinds.append('strato')
-        if next_layer is not None:
-            kinds.append('concetti')
+        candidates = [("com'è", None)]
+        if not max_dim or 2 * dim <= max_dim:
+            candidates.append(('larghezza', None))
+        # one more layer races when the last one works: its gate open at least a share (chosen on the page; 0: always)
+        # of the mean of the layers before it
+        if (not max_layers or n_layers + 1 <= max_layers) and self._last_layer_open(network):
+            candidates.append(('strato', None))
+        # the concepts of a layer race when the layer uses enough of those it has (a share chosen on the page; 0: always)
+        usage = self._concept_usage(network) if getattr(self, 'split_usage', 0) else None
+        candidates += [('concetti', i) for i in range(n_layers) if (not max_concepts or 2 * int(concepts_now[i]) <= max_concepts)
+                       and (usage is None or usage[i] * 100 >= self.split_usage)]
         if not max_heads or 2 * heads <= max_heads:
-            kinds.append('teste')
+            candidates.append(('teste', None))
         allowed = getattr(self, 'kinds_allowed', None)
         if allowed is not None:                                 # the growths switched off do not race
-            kinds = [kind for kind in kinds if kind == "com'è" or kind in allowed]
-            if 'concetti' not in kinds:
-                next_layer = None
-        return tuple(kinds), next_layer
+            candidates = [(kind, layer) for kind, layer in candidates if kind == "com'è" or kind in allowed]
+        return tuple(kind for kind, _ in candidates), tuple(layer for _, layer in candidates)
+
+    def _gates(self, network):
+        """How open the gate of every layer is (mean absolute value): the gradient opens the gate of a layer that helps."""
+        return [float(layer.gate.detach().abs().mean()) for layer in network.layers]
+
+    def _last_layer_open(self, network):
+        share = getattr(self, 'layer_usage', 0)
+        if not share or len(network.layers) < 2:
+            return True
+        gates = self._gates(network)
+        before = sum(gates[:-1]) / len(gates[:-1])
+        return before <= 0 or gates[-1] * 100 >= share * before
+
+    def _concept_shares(self, network):
+        """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1),
+        for the network that learns or for its numpy reading (ConceptNet). None without decision text. All the decision
+        text is read: a shorter piece would miss the rare concepts, and the more concepts a layer has the more it would
+        undercount them, holding back the largest layers."""
+        docs = [np.asarray(doc, np.int64) for doc in (getattr(self, '_decide_docs', None) or []) if len(doc) >= 2]
+        if not docs:
+            return None
+        key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
+        if getattr(self, '_shares_key', None) == key:
+            return self._shares
+        net = network if hasattr(network, 'p') else network.export()
+        found = None
+        for doc in docs:
+            layers = []
+            net.states(doc, layers)
+            found = [[] for _ in layers] if found is None else found
+            for i, t in enumerate(layers):
+                found[i].append(t)
+        shares = []
+        for ts in found:
+            t = np.concatenate(ts).sum(0)                       # heads x concepts
+            shares.append(t / np.maximum(t.sum(-1, keepdims=True), 1e-12))
+        self._shares_key, self._shares = key, shares
+        return shares
+
+    def _concept_usage(self, network):
+        """The share of its concepts every layer really uses on the decision text: a concept counts when it holds at
+        least a tenth of the share it would have if all were alike (language uses its concepts unevenly, as its words:
+        a measure of evenness would stay low with every concept in use). Mean over the heads; None without text."""
+        shares = self._concept_shares(network)
+        if shares is None:
+            return None
+        self._usage = [float((share >= .1 / share.shape[1]).mean()) for share in shares]
+        return self._usage
+
+    def race_measures(self, net):
+        """What the races look at, for the page: the concepts every layer has in use (mean over its heads, counted as
+        the race of the concepts counts them, on the same decision text) and the gate of every layer. ``net`` is a
+        ConceptNet. (None, None) without decision text."""
+        shares = self._concept_shares(net)
+        if shares is None:
+            return None, None
+        used = [float((share >= .1 / share.shape[1]).sum(-1).mean()) for share in shares]
+        gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+        return used, gates
 
     # ---- learning ------------------------------------------------------------------------------------
     def _held(self, pieces, longest=1 << 30):
@@ -209,7 +263,9 @@ class NetText:
             if restoring and self.tokens > 0:
                 batch_ref = max(self._learner.learner.tokens, 1)
                 saved_steps = int(getattr(self, '_saved_steps', 0)) or max(1, self.tokens // batch_ref)
-                saved_lr = float(getattr(self, '_saved_lr', 0.) or self._learner.learner.lr)
+                # The step follows only the schedule of the steps learned (Robbins-Monro): a step halved by an older
+                # version, at every race without growth and never raised again, would leave the network nearly still.
+                saved_lr = self._learner.learner.lr
                 self._learner.learned = int(self.tokens)
                 self._learner.learner.seen = int(self.tokens)
                 self._learner.learner.steps = saved_steps
@@ -300,8 +356,6 @@ class NetText:
                     best, grew = self._race(ids, held, check, shown, round_number, docs=trial_docs)
             rest_docs = all_docs[cursor:] if has_rest else []
             self._race_offset = 0
-            if round_number == 1 and self.races[-1]['retained'] and not rest_docs:
-                self._learner.learner.lr = max(1e-4, self._learner.learner.lr * .5)
             if rest_docs:
                 saved_learner = _copy.deepcopy(self._learner.learner)
                 saved_best, saved_scores = best, self._learner.best_scores
@@ -318,7 +372,6 @@ class NetText:
                     self._learner.learner = saved_learner
                     best, self._learner.best_scores = saved_best, saved_scores
                     self._learner.best = best
-                    self._learner.learner.lr = max(1e-4, self._learner.learner.lr * .5)
                 else:
                     best = self._learner.learner.network.export()
                     self._learner.learned += rest_size
@@ -381,7 +434,8 @@ class NetText:
         """Compare the current network and its growth candidates on the same new piece.
 
         The smallest candidate within one standard error of the best validation score continues.
-        The wider candidate learns at half the learning rate because its coordinates were duplicated.
+        The wider candidate learns the race at half the learning rate because its coordinates were duplicated; the network
+        that goes on learns at the step of the schedule.
         """
         import copy
         import math
@@ -391,7 +445,7 @@ class NetText:
         docs = documents(ids, self.eos, base.longest, begin=True) if docs is None else docs
         if not docs:
             return base.network.export(), False
-        kinds, next_layer = self._allowed_kinds(base.network)
+        kinds, layers = self._allowed_kinds(base.network)
         if len(kinds) <= 1:
             return base.network.export(), False
         size = sum(map(len, docs))
@@ -400,9 +454,7 @@ class NetText:
         else:
             batch = min(grower.batch, max(1, size // 64) if size >= 16384 else max(1, math.isqrt(size)))
         warmup = base.warmup if grower.learned else min(base.warmup, max(1, -(-size // batch)))
-        if next_layer is not None and base.network.layers[next_layer].g.shape[1] == 1:
-            base.network.concepts_to_split(next_layer, docs)
-        labels = [f'concetti · strato {next_layer + 1}' if kind == 'concetti' else kind for kind in kinds]
+        labels = [f'concetti · strato {layer + 1}' if kind == 'concetti' else kind for kind, layer in zip(kinds, layers)]
         results, trials = [], []
         w = getattr(self, 'weight', None)
         eval_held = (lambda net, d: held_out(net, d)) if w is None else (lambda net, d: held_out(net, d, weight=w))
@@ -432,7 +484,7 @@ class NetText:
         report(0, 0)
         offset = getattr(self, '_race_offset', 0)
         for number, (kind, label) in enumerate(zip(kinds, labels)):
-            layer = next_layer if kind == 'concetti' else None
+            layer = layers[number]
             if kind == "com'è":
                 learner = copy.deepcopy(base)
             else:
@@ -474,8 +526,8 @@ class NetText:
                                heads=int(learner.network.config['heads']), concepts=list(learner.network.config['concepts']),
                                held_out=float(-scores.mean()), parameters=count))
             winner, retained = self._race_choice(results, previous, round_number)
-            choice, _, choice_scores, _, _ = winner
-            projection = dict(candidate=labels[kinds.index(choice)], held_out=float(-choice_scores.mean()),
+            choice, _, choice_scores, _, choice_layer = winner
+            projection = dict(candidate=labels[list(zip(kinds, layers)).index((choice, choice_layer))], held_out=float(-choice_scores.mean()),
                               grows=choice != "com'è" and not retained, retained=retained)
             if retained:
                 projection = dict(candidate="com'è", held_out=reference_nll, grows=False, retained=True)
@@ -485,6 +537,9 @@ class NetText:
             kind, learner, scores, layer = "com'è", base, previous, None
         else:
             grower.learned += size
+        # the half step of the wider network holds only in the race, while its coordinates still move in pairs: the
+        # network that goes on learns with the step of the schedule, as every other one (and as after a restart)
+        learner.lr = base.lr
         learner.anchor = None
         grower.learner = learner
         while grower.decision <= grower.learned:               # the race was the decision of these tokens
@@ -496,6 +551,8 @@ class NetText:
         self.races.append(dict(tokens=int(self.tokens + len(ids)), choice=kind, round=round_number, retained=retained,
                                reference_nll=reference_nll,
                                layer=layer+1 if layer is not None else None,
+                               usage=[round(u, 3) for u in self._usage] if self.split_usage and getattr(self, '_usage', None) else None,
+                               gates=[round(g, 3) for g in self._gates(base.network)] if self.layer_usage else None,
                                dim=int(c['dim']), layers=int(c['layers']), heads=int(c['heads']),
                                concepts=[int(k) for k in c['concepts']], held_out=float(-scores.mean()),
                                candidates=trials))
@@ -731,7 +788,7 @@ class NetText:
         if net is not None:
             text.model = SimpleNamespace(net=net, tables={})
             text.network = {k: net.config[k] for k in ('dim', 'layers', 'heads', 'concepts', 'window', 'view_window',
-                                                       'grouped', 'tabular_hierarchy', 'pure_concepts', 'cache',
+                                                       'grouped', 'cache',
                                                        'sentinel', 'res_var_div')
                             if k in net.config}
         return text

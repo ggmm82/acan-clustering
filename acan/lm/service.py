@@ -10,10 +10,6 @@ from flask import Flask, jsonify, request, send_file
 from acan import __version__
 from .manager import launch, request_generation, snapshots
 from .store import ACTIVE, Store, owner_key
-from .trainer import BASE_MODELS, validate_options
-
-
-CONTROL_NAME = 'Controllo denso · '
 
 
 def resume_after_restart(store):
@@ -66,8 +62,8 @@ def _ensure_concept_graph(store, job):
         from transformers import AutoTokenizer
         from .concept_lm import default_budget, load
         from .concept_trainer import judged_pieces
-        from .native import resolve
-        from .research_data import Blocks
+        from .tokenizer import resolve
+        from .corpus_data import Blocks
         tok_path, _ = resolve(store, job, job['config'])
         tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=False, local_files_only=True)
         budget = int(job['config'].get('concept_memory_mb') or 0) * (1 << 20) or default_budget()
@@ -130,7 +126,7 @@ def create_app(root=None, token=None):
         for job in jobs:
             detailed=not summaries or job['id']==selected
             if not detailed:
-                job['progress']={key:job['progress'][key] for key in ('step','tokens_trained','validation_nll','best_validation_nll','tokens_per_second','graft') if key in job['progress']}
+                job['progress']={key:job['progress'][key] for key in ('step','tokens_trained','validation_nll','best_validation_nll','tokens_per_second','reading','graft') if key in job['progress']}
             else:                                               # polled every few seconds: the graph of concepts goes with the footprint
                 job['progress']={key:value for key,value in job['progress'].items() if key!='network_graph'}
             job['snapshots'] = snapshots(store, job) if detailed else []
@@ -167,8 +163,8 @@ def create_app(root=None, token=None):
     def capabilities():
         import torch
         from .resources import cuda_usable
-        return jsonify(cuda=cuda_usable(), torch=torch.__version__, base_models=BASE_MODELS,
-                       profile='acan-lm-causal-prefix-v1', minicpm_supported=False, controlled_training=True, distillation=True, best_checkpoint=True, model_export=True,attention_fractions=[.5,1.],build_revision=os.environ.get('ACAN_BUILD_REVISION','development'))
+        return jsonify(cuda=cuda_usable(), torch=torch.__version__, best_checkpoint=True, model_export=True,
+                       build_revision=os.environ.get('ACAN_BUILD_REVISION','development'))
 
     @app.get('/public-corpora')
     def public_catalog():
@@ -208,18 +204,9 @@ def create_app(root=None, token=None):
         options=request.get_json()
         if not isinstance(options,dict):
             raise ValueError('Configurazione di training non valida.')
-        if options.get('protocol')=='controlled-v1':
-            from .research_options import validate_options as controlled_options
-            config=controlled_options(options)
-            from .resources import check_profile
-            import torch
-            check_profile(config,torch.cuda.is_available())
-        else:
-            config=validate_options(options)
-        corpus=store.corpus(config['corpus_id'],request.workspace,ready=True)
-        origin=store.directory('corpora',corpus['id'])/'public-source.json'
-        if origin.exists() and json.loads(origin.read_text()).get('preprocessing')=='wikitext-articles-official-splits-v1' and config.get('protocol')!='controlled-v1':
-            raise ValueError('Questo corpus contiene split ufficiali: usa il protocollo controllato per tenere il test fuori dal training.')
+        from .queue_options import validate_options as controlled_options
+        config=controlled_options(options)
+        store.corpus(config['corpus_id'],request.workspace,ready=True)
         return jsonify(store.create_job(request.workspace, config))
 
     @app.post('/jobs/<identifier>/rename')
@@ -239,8 +226,6 @@ def create_app(root=None, token=None):
     def create_queue():
         """A learning queue: one project per text, in order; each starts from the weights of the previous one."""
         import uuid as _uuid
-        from .resources import check_profile
-        import torch
         body = request.get_json() or {}
         base, corpora = body.get('base'), body.get('corpora')
         if not isinstance(base, dict) or base.get('protocol') != 'controlled-v1':
@@ -249,8 +234,6 @@ def create_app(root=None, token=None):
             raise ValueError('Scegli da 1 a 200 testi per la coda.')
         queue = _uuid.uuid4().hex[:8]
         jobs = [queue_item(base, corpus, queue, order) for order, corpus in enumerate(corpora)]
-        for config in jobs:
-            check_profile(config, torch.cuda.is_available())
         created = [store.create_job(request.workspace, config) for config in jobs]
         message = 'Coda creata: il primo testo è partito.'
         try:
@@ -282,7 +265,7 @@ def create_app(root=None, token=None):
         return jsonify(store.job(job['id'], request.workspace))
 
     def queue_item(base, corpus_id, queue, order):
-        from .research_options import validate_options as controlled_options
+        from .queue_options import validate_options as controlled_options
         corpus = store.corpus(corpus_id, request.workspace, ready=True)
         config = controlled_options(dict(base, corpus_id=corpus['id'], warm_start=order > 0,
                                          name=f"{base.get('name', 'Coda')} · {order+1} · {corpus['name']}"))
@@ -293,13 +276,13 @@ def create_app(root=None, token=None):
     def queue_growth(queue):
         """Growth options of a queue while it learns: whether it grows, which growths may race and the ceilings.
         They apply to the text learning now, from its next piece, and to the texts still to learn."""
-        from .research_options import validate_options
+        from .queue_options import validate_options
         payload = request.get_json() or {}
         members = [job for job in store.jobs(request.workspace) if (job['config'].get('series') or {}).get('id') == queue]
         if not members:
             raise KeyError(queue)
         keys = ('concept_network_growth', 'concept_growth_kinds', 'concept_max_dim', 'concept_max_layers',
-                'concept_max_heads', 'concept_max_concepts')
+                'concept_max_heads', 'concept_max_concepts', 'concept_split_usage', 'concept_layer_usage')
         changed = []
         for job in members:
             if job['status'] == 'completed':
@@ -310,39 +293,6 @@ def create_app(root=None, token=None):
         for identifier, config in changed:
             store.set_config(identifier, config)
         return jsonify(changed=len(changed))
-
-    @app.post('/series')
-    def create_series():
-        """Several projects on the same text, run one after the other by the worker."""
-        import uuid as _uuid
-        from .manager import series_configs
-        from .research_options import validate_options as controlled_options
-        from .resources import check_profile
-        import torch
-        body = request.get_json() or {}
-        base = body.get('base')
-        if not isinstance(base, dict) or base.get('protocol') != 'controlled-v1':
-            raise ValueError('Una serie richiede il protocollo controllato.')
-        prepared = []
-        for item, label, options in series_configs(base, body.get('variants')):
-            config = controlled_options(options)
-            check_profile(config, torch.cuda.is_available())
-            store.corpus(config['corpus_id'], request.workspace, ready=True)
-            prepared.append((item, label, config))
-        if store.busy():
-            raise ValueError('Il worker è occupato: metti in pausa il progetto attivo prima di avviare una serie.')
-        series = _uuid.uuid4().hex[:8]
-        jobs = []
-        for order, (item, label, config) in enumerate(prepared):
-            config['series'] = dict(id=series, order=order, variant=item, label=label)
-            jobs.append(store.create_job(request.workspace, config))
-        reference = next((job for job in jobs if job['config']['series']['variant'] == 'chosen'), None)
-        for job in jobs:                                      # the normal-attention run controls the chosen settings
-            if reference and job['config']['series']['variant'] == 'dense':
-                store.set_config(job['id'], dict(job['config'], control_of=reference['id'],
-                                                 name=CONTROL_NAME + reference['config']['name']))
-        launch(store, store.job(jobs[0]['id'], request.workspace))
-        return jsonify(series=series, jobs=[store.job(job['id'], request.workspace) for job in jobs])
 
     @app.get('/jobs/<identifier>/footprint')
     def job_footprint(identifier):
@@ -407,35 +357,11 @@ def create_app(root=None, token=None):
         from .manager import resume_build as resume
         return jsonify(resume(store, identifier, request.workspace))
 
-    @app.post('/small-tests')
-    def create_small_test():
-        from .manager import request_small_test
-        return jsonify(id=request_small_test(store, request.workspace, request.get_json() or {}))
-
-    @app.get('/small-tests')
-    def list_small_tests():
-        return jsonify(store.small_tests(request.workspace))
-
-    @app.get('/small-tests/<identifier>')
-    def small_test(identifier):
-        return jsonify(store.small_test(identifier, request.workspace))
-
-    @app.post('/small-tests/<identifier>/cancel')
-    def cancel_small_test(identifier):
-        test = store.small_test(identifier, request.workspace)
-        if test['status'] == 'running':
-            store.update_small_test(identifier, status='cancelling', phase='Arresto richiesto')
-        return jsonify(store.small_test(identifier, request.workspace))
-
     @app.post('/jobs/<identifier>/start')
     def start(identifier):
         job = store.job(identifier, request.workspace)
         if job['status'] in ACTIVE or job['status'] == 'completed':
             raise ValueError('Progetto già attivo o completato.')
-        if job['config'].get('protocol')=='controlled-v1':
-            from .resources import check_profile
-            import torch
-            check_profile(job['config'],torch.cuda.is_available())
         launch(store, job)
         return jsonify(store.job(identifier, request.workspace))
 
@@ -467,45 +393,6 @@ def create_app(root=None, token=None):
         if value['result']:value['result']=json.loads(value['result'])
         value.pop('request')
         return jsonify(value)
-
-    @app.post('/jobs/<identifier>/dense-control')
-    def dense_control(identifier):
-        job=store.job(identifier,request.workspace)
-        if job['config'].get('protocol')!='controlled-v1':
-            raise ValueError('Il controllo richiede un progetto con split train/validazione/test separati.')
-        if store.busy():
-            raise ValueError('Metti in pausa il progetto attivo prima di avviare il controllo.')
-        from .research_options import validate_options as controlled_options
-        source={key:value for key,value in job['config'].items() if key not in ('series','warm_start','control_of')}
-        if source.get('architecture')=='concepts':
-            # The concept model is compared with a network born from zero on the same text, tokenizer and pieces.
-            if not job['checkpoint']:
-                raise ValueError('Avvia prima il progetto: il controllo usa il suo tokenizer.')
-            source.update(architecture='native',routing_profile='concept-graph-v2',native_size='micro',passes=1)
-            source['total_steps']=1000
-        if source.get('architecture')=='native':
-            # A native model is controlled by the same model born from zero with ordinary attention,
-            # on the same text with the same tokenizer, steps and seed.
-            if source.get('native_attention')=='dense':
-                raise ValueError('Questo progetto è già un controllo con attenzione normale.')
-            if not job['checkpoint']:
-                raise ValueError('Avvia prima il progetto: il controllo usa il suo tokenizer.')
-            source['passes']=0
-            config=controlled_options(dict(source,native_attention='dense',name=CONTROL_NAME+source['name']))
-        else:
-            config=controlled_options(dict(source,architecture='dense-control',name=CONTROL_NAME+source['name']))
-        config['control_of']=job['id']                         # the interface draws both on one chart
-        control=store.create_job(request.workspace,config)
-        launch(store,control)
-        return jsonify(control)
-
-    @app.route('/jobs/<identifier>/layers', methods=['GET', 'POST'])
-    def inspect_layers(identifier):
-        from .inspection import queue, latest
-        job = store.job(identifier, request.workspace)
-        if request.method == 'POST':
-            queue(store, job)
-        return jsonify(latest(store, job))
 
     @app.get('/jobs/<identifier>/diagnostics')
     def diagnostics(identifier):
@@ -540,9 +427,11 @@ def create_app(root=None, token=None):
 
     @app.get('/jobs/<identifier>/export')
     def export_model(identifier):
-        from .exporting import export_bundle
+        from .exporting import export_bundle, export_huggingface
         job = store.job(identifier, request.workspace)
-        path = export_bundle(store, job, request.args.get('checkpoint', ''))
+        checkpoint = request.args.get('checkpoint', '')
+        path = (export_huggingface(store, job, checkpoint) if request.args.get('format') == 'huggingface'
+                else export_bundle(store, job, checkpoint))
         response = send_file(path, mimetype='application/zip', as_attachment=True,
                              download_name='acan-model-'+path.name)
         response.headers['Cache-Control'] = 'no-store'

@@ -83,24 +83,3 @@ class SharedEquationTests(unittest.TestCase):
             for k,v in net.backward().items():
                 np.testing.assert_allclose(v,other.matrices[k].grad.numpy(),atol=1e-9,rtol=1e-8)
 
-    @unittest.skipUnless(TORCH,'CPU Torch required in LM audit')
-    def test_shared_lm_adapter_preserves_legacy_logits_gradients_and_causality(self):
-        import torch
-        from types import SimpleNamespace
-        from acan.lm.attention import ACANConceptAttentionLayer
-        from acan.lm.shared_attention import SharedAlgebraAttention
-        torch.set_num_threads(1);torch.manual_seed(42)
-        config=SimpleNamespace(hidden_size=8,num_attention_heads=2,head_dim=4)
-        old=ACANConceptAttentionLayer(config,0,slots=3,window=4)
-        new=SharedAlgebraAttention(config,0,slots=3,window=4);new.load_state_dict(old.state_dict())
-        x=torch.randn(1,9,8)
-        a=old.attend(x);b=new.attend(x)
-        torch.testing.assert_close(a,b,atol=1e-7,rtol=1e-6)
-        a.square().sum().backward();b.square().sum().backward()
-        for (ka,pa),(kb,pb) in zip(old.named_parameters(),new.named_parameters()):
-            self.assertEqual(ka,kb);torch.testing.assert_close(pa.grad,pb.grad,atol=2e-6,rtol=2e-5)
-        altered=x.clone();altered[:,5:]=10
-        torch.testing.assert_close(new.attend(x)[:,:5],new.attend(altered)[:,:5],atol=1e-7,rtol=1e-6)
-        new.reset_stream();pieces=[]
-        for i in range(x.shape[1]):pieces.append(new.attend(x[:,i:i+1],use_cache=True))
-        torch.testing.assert_close(b,torch.cat(pieces,1),atol=2e-6,rtol=2e-5)

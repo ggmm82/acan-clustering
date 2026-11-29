@@ -42,6 +42,9 @@ class FormatTest(unittest.TestCase):
 @unittest.skipUnless(ARROW, 'Requires pyarrow')
 class BuildTest(unittest.TestCase):
     def setUp(self):
+        import shutil
+        if shutil.disk_usage(tempfile.gettempdir()).free < 2.1*(1 << 30):   # a build keeps 2 GB of the disk free
+            self.skipTest('Requires 2 GB of free disk')
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
         sources = self.root/'sources'
