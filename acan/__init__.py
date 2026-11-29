@@ -10,7 +10,7 @@ from .core.network import ModularClusterNet, HAS_TORCH
 from .core.model import AlgebraicClusterModel, GraphClusterModel
 from .core.learner import AlgebraicClusterLearner, ACANPredictor
 
-__version__ = "11.2.0"
+__version__ = "11.2.1"
 __all__ = [
     "ModularClusterNet",
     "AlgebraicClusterModel",

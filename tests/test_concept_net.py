@@ -300,6 +300,16 @@ class DirectionsTest(unittest.TestCase):
         used, gates = text.race_measures(net.export())         # what the page shows
         self.assertEqual(used, [share * k for share, k in zip(race, (8, 16))])
         self.assertEqual(gates, text._gates(net))
+        # all the decision text is counted, not a piece of it: the same masses as one reading of every document
+        many = [np.random.default_rng(5 + i).integers(0, 49, 600) for i in range(10)]
+        text._decide_docs = many
+        found = None
+        for doc in many:
+            layers = []; net.export().states(doc, layers)
+            sums = [t.sum(0) for t in layers]
+            found = sums if found is None else [a + b for a, b in zip(found, sums)]
+        for share, mass in zip(text._concept_shares(net), found):
+            np.testing.assert_allclose(share, mass / mass.sum(-1, keepdims=True), rtol=1e-5)
         text._decide_docs = None
         self.assertEqual(text.race_measures(net.export()), (None, None))
 

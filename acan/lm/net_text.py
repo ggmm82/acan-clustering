@@ -174,8 +174,10 @@ class NetText:
 
     def _concept_shares(self, network):
         """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1),
-        for the network that learns or for its numpy reading (ConceptNet). None without decision text."""
-        docs = [np.asarray(doc[:512], np.int64) for doc in (getattr(self, '_decide_docs', None) or [])[:8] if len(doc) >= 2]
+        for the network that learns or for its numpy reading (ConceptNet). None without decision text. All the decision
+        text is read: a shorter piece would miss the rare concepts, and the more concepts a layer has the more it would
+        undercount them, holding back the largest layers."""
+        docs = [np.asarray(doc, np.int64) for doc in (getattr(self, '_decide_docs', None) or []) if len(doc) >= 2]
         if not docs:
             return None
         key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
