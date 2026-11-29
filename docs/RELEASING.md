@@ -6,7 +6,7 @@ real runtime, seal its immutable digest, and promote that same image.
 
 ## Lifecycle
 
-1. Open a PR into `main`. Python 3.10, 3.11 and 3.12 tests and package builds run.
+1. Open a PR into `main`. Python 3.12 tests (with PyTorch for CPU) and the package build run.
    A dedicated CPU PyTorch job audits numerical gradients/backend parity and
    reruns the historical synthetic benchmark suite.
 2. Build the CPU UI container using a digest-pinned official Python base and a
