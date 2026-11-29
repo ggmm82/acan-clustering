@@ -1449,7 +1449,17 @@ class Grower:
 
     def learn(self, ids, eos, score, check=None):
         """``score(network, tokens=None)``: the log-probabilities of held-out text (the first documents, about
-        ``tokens`` of them, when given) under the network that is learning (torch), as ``held_out`` gives them."""
+        ``tokens`` of them, when given) under the network that is learning (torch), as ``held_out`` gives them.
+
+        A smaller step (a pass undone, a wider network in its decision) holds only inside this call: the network
+        that goes on learns at the step of the schedule, as after a restart."""
+        step = self.learner.lr
+        try:
+            return self._learn(ids, eos, score, check)
+        finally:
+            self.learner.lr = step
+
+    def _learn(self, ids, eos, score, check=None):
         if self.done:
             return self.best
         docs = documents(ids, eos, self.learner.longest, self.begin)
