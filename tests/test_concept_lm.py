@@ -10,38 +10,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from acan.lm.concept_lm import OLD_CHECKPOINT, document_counts, from_checkpoint_arrays
-
-
-def context_keys(ids, depth):
-    """Exact keys of the last j tokens for j = 0..depth; a position with fewer tokens is invalid."""
-    ids = np.asarray(ids, np.int64)
-    keys, valid = [np.zeros(len(ids), np.uint64)], [np.ones(len(ids), bool)]
-    key = np.zeros(len(ids), np.uint64)
-    for j in range(1, depth+1):
-        shifted = np.zeros(len(ids), np.uint64)
-        shifted[j:] = (ids[:-j]+1).astype(np.uint64)
-        key = key*np.uint64(1000)+shifted
-        keys.append(key.copy())
-        ok = np.zeros(len(ids), bool); ok[j:] = True
-        valid.append(ok)
-    return keys, valid
+from acan.lm.concept_lm import OLD_CHECKPOINT, from_checkpoint_arrays
 
 
 class DocumentMemoryTests(unittest.TestCase):
-    def test_document_counts_see_only_earlier_positions(self):
-        rng = np.random.default_rng(1)
-        ids = rng.integers(0, 4, 200)
-        keys, valid = context_keys(ids, 3)
-        for j in (1, 2, 3):
-            fast = document_counts(keys[j], valid[j], ids)
-            for t in range(len(ids)):
-                if t < j:
-                    self.assertEqual(fast[:, t].sum(), 0); continue
-                earlier = [u for u in range(j, t) if tuple(ids[u-j:u]) == tuple(ids[t-j:t])]
-                expected = (len(earlier), sum(ids[u] == ids[t] for u in earlier), len({ids[u] for u in earlier}))
-                self.assertEqual(tuple(fast[:, t]), expected)
-
     def test_an_answer_ends_where_a_new_turn_would_start(self):
         # A model that has not learned to close its turn opens the next one: «<|im_start|>assistant» shown as
         # «assistantassistant» once the markers are dropped. The answer ends there.
@@ -52,7 +24,7 @@ class DocumentMemoryTests(unittest.TestCase):
         self.assertEqual(sorted(stop_tokens(Tokens())), [0, 1, 2])
 
     def test_checkpoints_of_removed_models_say_so(self):
-        for arrays in ({'level0.keys': np.zeros(1)}, {'text_graph': np.zeros(1)}):
+        for arrays in ({'level0.keys': np.zeros(1)}, {'text_graph': np.zeros(1)}, {'pair_text': np.zeros(1)}):
             with self.assertRaisesRegex(ValueError, 'non fa più parte del prodotto'):
                 from_checkpoint_arrays(arrays)
         self.assertIn('Riaddestra', OLD_CHECKPOINT)

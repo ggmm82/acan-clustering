@@ -407,26 +407,6 @@ def create_app(root=None, token=None):
         from .manager import resume_build as resume
         return jsonify(resume(store, identifier, request.workspace))
 
-    @app.post('/small-tests')
-    def create_small_test():
-        from .manager import request_small_test
-        return jsonify(id=request_small_test(store, request.workspace, request.get_json() or {}))
-
-    @app.get('/small-tests')
-    def list_small_tests():
-        return jsonify(store.small_tests(request.workspace))
-
-    @app.get('/small-tests/<identifier>')
-    def small_test(identifier):
-        return jsonify(store.small_test(identifier, request.workspace))
-
-    @app.post('/small-tests/<identifier>/cancel')
-    def cancel_small_test(identifier):
-        test = store.small_test(identifier, request.workspace)
-        if test['status'] == 'running':
-            store.update_small_test(identifier, status='cancelling', phase='Arresto richiesto')
-        return jsonify(store.small_test(identifier, request.workspace))
-
     @app.post('/jobs/<identifier>/start')
     def start(identifier):
         job = store.job(identifier, request.workspace)

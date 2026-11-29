@@ -10,7 +10,7 @@ def main():
     parser.add_argument('--root', required=True)
     parser.add_argument('--job', required=True)
     parser.add_argument('--lease-fd', type=int, required=True)
-    parser.add_argument('--kind', choices=['train','generate','evaluate','small-test','build'], default='train')
+    parser.add_argument('--kind', choices=['train','generate','evaluate','build'], default='train')
     parser.add_argument('--generation')
     args = parser.parse_args()
     stop = threading.Event()
@@ -41,9 +41,6 @@ def main():
             continue_series(Store(args.root), args.job)
         elif args.kind=='build':
             from .dialogue_data import run_in_worker
-            run_in_worker(args.root, args.generation, stop)
-        elif args.kind=='small-test':
-            from .small_test import run_in_worker
             run_in_worker(args.root, args.generation, stop)
         elif args.kind=='evaluate':
             from .evaluation import evaluate_checkpoint

@@ -214,40 +214,20 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
     dbc.Accordion([dbc.AccordionItem([
             dbc.Card(dbc.CardBody([
                 html.H5('Il percorso di validazione'),
-                html.P("Testo da usare nei passi 1 e 2: uno pubblico (si scarica una volta) oppure uno tuo, caricato al passo 1 («I tuoi documenti»).", className='small text-muted mb-1'),
+                html.P("Testo da usare nel confronto: uno pubblico (si scarica una volta) oppure uno tuo («I tuoi documenti»).", className='small text-muted mb-1'),
                 dcc.Dropdown(id='lm-validation-text', placeholder='Scegli il testo', clearable=False, className='mb-3'),
-                html.H6('Passo 1 · Prova in piccolo, da zero (CPU, minuti)'),
-                html.P("Domanda: un modello che legge il testo lontano attraverso i concetti ricorda ciò che serve, come uno "
-                       "con l'attenzione normale, a un costo per token che quasi non cresce con il testo? Tre modellini identici "
-                       "imparano da zero, cambiando solo come leggono: attenzione normale, solo le ultime 16 parole, concetti "
-                       "(ultime 16 parole esatte più 16 concetti per ogni livello del resto).", className='small mb-1'),
-                html.Ul([html.Li("Memoria (criterio): coppie da ricordare, testo di riempimento, poi la domanda; la risposta è a "
-                                 "49 token, oltre le 16 parole esatte."),
-                         html.Li("Memoria lontana (criterio, solo nella prova completa): la risposta a 177 token. Se qui i "
-                                 "concetti falliscono, un modello grande erediterebbe il difetto."),
-                         html.Li("Testo (criterio): i concetti non devono peggiorare la previsione del testo normale."),
-                         html.Li("Dati necessari (misura): quanto testo leggono i due modelli per arrivare allo stesso livello."),
-                         html.Li("Costo (misura): tempo per token e vettori tenuti a 512-4.096 token di contesto.")],
-                        className='small'),
-                dbc.Row([dbc.Col(dcc.Dropdown(id='lm-small-budget', value='quick', clearable=False, options=[
-                            {'label': 'Rapida, senza memoria lontana: 20 minuti', 'value': 'quick'}, {'label': 'Completa: circa un\'ora e un quarto', 'value': 'full'}]), md=5),
-                         dbc.Col([dbc.Button('Avvia la prova in piccolo', id='lm-small-start', color='primary', className='me-2'),
-                                  dbc.Button('Ferma', id='lm-small-stop', outline=True, color='warning')], md=7)], className='mb-2'),
-                html.Div(id='lm-small-status', role='status', className='small'), html.Div(id='lm-small-view'),
-                dbc.Button('Scarica tutti i dati della prova (per il debug)', id='lm-small-download', outline=True, color='secondary', size='sm', className='mt-1'), dcc.Download(id='lm-small-file'),
-                dcc.Store(id='lm-small-id'), dcc.Store(id='lm-small-result'), dcc.Interval(id='lm-small-poll', interval=5000),
-                html.H6('Passo 2 · Prova su un modello nativo vero (micro, nato da zero)', className='mt-3'),
-                html.P("Da fare dopo il passo 1. Due modelli nativi micro nascono da zero sullo stesso testo, con lo stesso "
+                html.H6('Passo 1 · Prova su un modello nativo vero (micro, nato da zero)', className='mt-3'),
+                html.P("Due modelli nativi micro nascono da zero sullo stesso testo, con lo stesso "
                "tokenizer, gli stessi passi e lo stesso seme: uno con i concetti in ogni layer, uno con l'attenzione normale. "
                "Partono uno dopo l'altro e compaiono sullo stesso grafico. Linee vicine (differenza sotto 0,15 nella verifica "
                "finale) vogliono dire che i concetti non costano qualità al modello che addestrerai.", className='small'),
         dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Passi'), dbc.Input(id='lm-validation-steps', type='number', value=600, min=50, max=100000)]), md=4),
                          dbc.Col(dbc.Button('Avvia il confronto sul modello vero', id='lm-validation-start', color='primary'), md=8)]),
                 html.Div(id='lm-validation-status', role='status', className='small mt-1'),
-                html.H6('Passo 3 · Decisione', className='mt-3'),
+                html.H6('Passo 2 · Decisione', className='mt-3'),
                 html.Div(id='lm-decision'),
             ]), className='my-3'),
-    ], title='Laboratorio: il modello a concetti contro due reti neurali, in piccolo')], start_collapsed=True, className='my-3'),
+    ], title='Laboratorio: un modello nativo con i concetti contro uno con l\'attenzione normale')], start_collapsed=True, className='my-3'),
     dbc.Accordion([
     dbc.AccordionItem([
             dbc.Card(dbc.CardBody([
@@ -291,7 +271,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                             dcc.Dropdown(id='lm-fraction',value=1.,options=[{'label':'1','value':1.}]), dbc.Checkbox(id='lm-distill', value=False),
                             dcc.Dropdown(id='lm-device', options=[{'label':'Processore (CPU)','value':'cpu'}], value='cpu')],
                          style={'display':'none'}),
-                html.P('Il testo è letto come una tabella: ogni posizione è una riga, i concetti dei tratti che la precedono (2, 4, 8… token) sono le colonne note, il token che segue è la colonna da completare.', className='small text-muted'),
+                html.P('Il testo è letto da una rete di concetti a livelli: ogni posizione appartiene ai concetti di ogni livello, ciascun concetto aggiunge il suo contenuto, e la rete prevede il token che segue; concetti, livelli e punti di vista crescono con i dati.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -525,112 +505,9 @@ def series_table(jobs, job, tests):
                             className='small text-muted')])
 
 
-KIND_LABELS = {'dense': 'Rete con attenzione normale', 'window': 'Rete con le sole ultime 16 parole', 'concepts': 'Modello a concetti'}
 VALIDATION_NAME = 'Validazione'
-# Thresholds of the validation path.
-MEMORY_SHARE = .8          # concepts must keep at least 80% of what ordinary attention recalls
-TEXT_MARGIN = .05          # and lose at most 0.05 bits per character on the text
+# Threshold of the validation path.
 REAL_MARGIN = .15          # on the native micro model, within the noise of the measurement
-
-
-def _memory_check(name, dense, concepts, window, chance, distance):
-    if dense < .5:
-        return (name, None, f"Prova non valida: anche l'attenzione normale ricorda solo il {100*dense:.0f}%. Rifalla con la durata completa.")
-    passed = concepts >= MEMORY_SHARE*dense and (window is None or concepts > window+.5*(dense-window))
-    alone = '' if window is None else f", sola finestra {100*window:.0f}%"
-    return (name, passed, f"Risposta a {distance} token di distanza: concetti {100*concepts:.0f}%, attenzione normale "
-                          f"{100*dense:.0f}%{alone} (a caso {100*chance:.0f}%). Serve almeno il {100*MEMORY_SHARE:.0f}% dell'attenzione normale.")
-
-
-def small_checks(result):
-    """The criteria of the small test, as (name, passed, explanation); passed is None when the test is not valid."""
-    memory, text = result['memory'], result['text']
-    setup = result['memory_setup']
-    checks = [_memory_check('Memoria', memory['dense']['accuracy'], memory['concepts']['accuracy'], memory['window']['accuracy'],
-                            setup['chance'], setup.get('nearest_answer_distance', '?'))]
-    far = (result.get('memory_cases') or {}).get('distance')
-    if far:
-        checks.append(_memory_check('Memoria lontana', far['dense']['accuracy'], far['concepts']['accuracy'], None,
-                                    far['chance'], far['nearest_answer_distance']))
-    gap = text['concepts']['bits_per_character']-text['dense']['bits_per_character']
-    checks.append(('Testo', gap <= TEXT_MARGIN,
-                   f"Concetti {text['concepts']['bits_per_character']:.3f} bit per carattere, attenzione normale "
-                   f"{text['dense']['bits_per_character']:.3f} (differenza {gap:+.3f}; serve al massimo {TEXT_MARGIN:+.2f})."))
-    return checks
-
-
-def small_facts(result):
-    """What the small test measures without a pass mark: the data needed and the cost per token."""
-    facts = []
-    found = result.get('efficiency')
-    if found:
-        text, memory = found['text'], found['memory']
-        if text.get('ratio'):
-            facts.append(f"Dati necessari, testo: per arrivare allo stesso livello i concetti hanno letto "
-                         f"{text['characters']['concepts']:,} caratteri, l'attenzione normale {text['characters']['dense']:,} "
-                         f"(rapporto {text['ratio']:.2f}; sotto 1 servono meno dati ai concetti, differenze di pochi punti sono rumore).")
-        if memory.get('ratio'):
-            facts.append(f"Dati necessari, memoria: risposte quasi sempre giuste dopo {memory['steps']['concepts']:,} passi con i "
-                         f"concetti e {memory['steps']['dense']:,} con l'attenzione normale (rapporto {memory['ratio']:.2f}).")
-        elif memory['steps'].get('dense') and not memory['steps'].get('concepts'):
-            facts.append("Dati necessari, memoria: i concetti non sono arrivati a risposte quasi sempre giuste entro la prova; "
-                         f"l'attenzione normale sì, dopo {memory['steps']['dense']:,} passi.")
-    cost = result.get('cost')
-    if cost:
-        last = cost['rows'][-1]
-        text = (f"Costo: a {last['length']:,} token di contesto l'attenzione normale tiene {last['dense']['kept_vectors']:,} "
-                f"vettori per layer e cresce con il testo; il modello a concetti tiene gli ultimi {last['concepts']['kept_vectors']} token e ne legge i concetti a scale che raddoppiano. "
-                f"Tempo per token: attenzione normale da {cost['rows'][0]['dense']['milliseconds_per_token']:.2f} a "
-                f"{last['dense']['milliseconds_per_token']:.2f} ms, concetti circa {cost['concepts_flat']:.2f} ms fissi.")
-        if cost.get('faster_beyond'):
-            text += f" Con questa implementazione i concetti diventano più veloci oltre circa {cost['faster_beyond']:,.0f} token."
-        facts.append(text)
-    return facts
-
-
-def small_test_view(test):
-    """Phase, then the results table and the criteria, of a small test."""
-    status = {'running': 'In corso', 'cancelling': 'Arresto in corso', 'completed': 'Finita', 'cancelled': 'Fermata',
-              'failed': 'Non riuscita'}.get(test['status'], test['status'])
-    request = test.get('request') or {}
-    phase = test.get('phase') or ''
-    line = f"{status}{' · '+phase if phase and phase not in ('Finita', 'Fermata') else ''} · testo {request.get('corpus_name', '?')} · durata {request.get('budget', '?')}"
-    if test['status'] == 'failed':
-        return line, dbc.Alert(test.get('error') or 'Errore sconosciuto', color='danger')
-    result = test.get('result')
-    if not result:
-        return line, None
-    rows = [html.Tr([html.Td(KIND_LABELS[kind]), html.Td(f"{100*result['memory'][kind]['accuracy']:.1f}%"),
-                     html.Td(f"{result['text'][kind]['bits_per_character']:.3f}")]) for kind in ('dense', 'window', 'concepts')]
-    table = dbc.Table([html.Thead(html.Tr([html.Th('Modello'), html.Th('Memoria: risposte giuste (più alto è meglio)'),
-                                           html.Th('Testo: bit per carattere (più basso è meglio)')])), html.Tbody(rows)],
-                      bordered=True, size='sm', className='mt-2')
-    cases = result.get('memory_cases') or {}
-    if cases:
-        names = {'distance': 'Memoria lontana', 'capacity': 'Capacità'}
-        table = html.Div([table, dbc.Table([html.Thead(html.Tr([html.Th('Prova difficile'), html.Th('Attenzione normale'), html.Th('Concetti')])),
-            html.Tbody([html.Tr([html.Td(f"{names[name]}: {case['pairs']} coppie, risposta a {case['nearest_answer_distance']} token"),
-                                 html.Td(f"{100*case['dense']['accuracy']:.1f}%"), html.Td(f"{100*case['concepts']['accuracy']:.1f}%")])
-                        for name, case in cases.items()])], bordered=True, size='sm')])
-    checks = [html.Li([html.Strong(f"{name}: " + ('superato' if passed else 'non valido' if passed is None else 'non superato') + '. '),
-                       text], className='text-success' if passed else 'text-danger' if passed is False else '')
-              for name, passed, text in small_checks(result)]
-    checks += [html.Li(fact, className='text-muted') for fact in small_facts(result)]
-    samples = dbc.Accordion([dbc.AccordionItem([
-        html.P('Inizio dato (dal testo mai visto):', className='small mb-0'),
-        html.Pre(result['text']['dense']['prompt'], className='small'),
-        *[html.Div([html.Strong(KIND_LABELS[kind]), html.Pre(result['text'][kind]['sample'], className='small', style={'whiteSpace': 'pre-wrap'})])
-          for kind in ('dense', 'window', 'concepts')]], title='Cosa scrivono i tre modelli (lettere, non parole: è normale che siano strane)'),
-        dbc.AccordionItem([html.Ul([html.Li(
-            f"{KIND_LABELS[kind]}: sbagliate prendendo un altro valore della sequenza "
-            f"{100*result['memory'][kind].get('wrong_but_from_the_sequence', float('nan')):.1f}%, "
-            f"sbagliate con un valore che non c'era {100*result['memory'][kind].get('wrong_not_in_the_sequence', float('nan')):.1f}%, "
-            f"{result['memory'][kind].get('parameters', 0):,} parametri, {result['memory'][kind]['seconds']:.0f} s")
-            for kind in ('dense', 'window', 'concepts')]),
-            html.P("Il primo tipo di errore vuol dire che il modello ha trovato le coppie ma ha letto quella sbagliata; il secondo "
-                   "che non le ha trovate. Il file scaricato contiene anche le curve di addestramento di ogni modellino.", className='small')],
-            title='Per il debug')], start_collapsed=True, className='mt-2')
-    return line, html.Div([table, html.Ul(checks), samples])
 
 
 def validation_pair(jobs):
@@ -649,35 +526,28 @@ def validation_pair(jobs):
     return latest['chosen'], latest['dense']
 
 
-def decision_view(small, pair=None, tests=None):
-    """Passo 3: every criterion, then whether a large GPU training is justified."""
+def decision_view(pair=None, tests=None):
+    """Passo 2: the criterion of the comparison, then whether a large GPU training is justified."""
     items, ready = [], True
-    if small and small.get('result'):
-        for name, passed, text in small_checks(small['result']):
-            items.append((f'Passo 1 · {name}', passed, text))
-            ready = ready and passed is True
-    else:
-        items.append(('Passo 1', None, 'Non ancora eseguito (o non finito).'))
-        ready = False
     if pair is None:
-        items.append(('Passo 2', None, 'Non ancora avviato.'))
+        items.append(('Passo 1', None, 'Non ancora avviato.'))
         ready = False
     else:
         concepts, dense = pair
         tested = [verified((tests or {}).get(job['id'])) for job in pair]
         finished = all(job['status'] in ('paused', 'completed') for job in pair)
         if not finished:
-            items.append(('Passo 2', None, f"In corso: concetti {concepts['status']} al passo {concepts['progress'].get('step', 0)}, "
+            items.append(('Passo 1', None, f"In corso: concetti {concepts['status']} al passo {concepts['progress'].get('step', 0)}, "
                                            f"attenzione normale {dense['status']} al passo {dense['progress'].get('step', 0)}."))
             ready = False
         elif not all(tested):
-            items.append(('Passo 2', None, "Entrambi finiti: manca la verifica finale su testo mai visto. Selezionali al passo 4 "
+            items.append(('Passo 1', None, "Entrambi finiti: manca la verifica finale su testo mai visto. Selezionali al passo 4 "
                                            "(«Progetto») e avvia «Verifica finale» negli strumenti avanzati, uno per volta."))
             ready = False
         else:
             gap = tested[0][0]-tested[1][0]
             passed = gap <= REAL_MARGIN
-            items.append(('Passo 2', passed, f"Sul testo di verifica: concetti {tested[0][0]:.3f}, attenzione normale {tested[1][0]:.3f}, "
+            items.append(('Passo 1', passed, f"Sul testo di verifica: concetti {tested[0][0]:.3f}, attenzione normale {tested[1][0]:.3f}, "
                                              f"differenza {gap:+.3f} (serve al massimo {REAL_MARGIN:+.2f})."))
             ready = ready and passed
     marks = {True: '✔', False: '✘', None: '…'}
@@ -1551,57 +1421,6 @@ def register(app):
             return backend(workspace, f"/public-corpora/{value[7:]}/import", 'POST', {}, timeout=600)['corpus']['id']
         return value
 
-    @app.callback(Output('lm-small-id', 'data'), Output('lm-small-status', 'children', allow_duplicate=True),
-                  Input('lm-small-start', 'n_clicks'), State('lm-workspace', 'data'), State('lm-validation-text', 'value'),
-                  State('lm-small-budget', 'value'), prevent_initial_call=True)
-    def start_small_test(clicks, workspace, text, budget):
-        try:
-            corpus = validation_corpus(workspace, text)
-            return backend(workspace, '/small-tests', 'POST', dict(corpus_id=corpus, budget=budget))['id'], 'Prova avviata.'
-        except ValueError as exc:
-            return dash.no_update, dbc.Alert(str(exc), color='warning')
-
-    @app.callback(Output('lm-small-status', 'children', allow_duplicate=True), Input('lm-small-stop', 'n_clicks'),
-                  State('lm-workspace', 'data'), State('lm-small-id', 'data'), prevent_initial_call=True)
-    def stop_small_test(clicks, workspace, identifier):
-        try:
-            if not identifier:
-                raise ValueError('Nessuna prova in corso.')
-            backend(workspace, f'/small-tests/{identifier}/cancel', 'POST', {})
-            return 'Arresto richiesto: la prova si ferma entro pochi secondi.'
-        except ValueError as exc:
-            return str(exc)
-
-    @app.callback(Output('lm-small-status', 'children'), Output('lm-small-view', 'children'), Output('lm-small-result', 'data'),
-                  Output('lm-small-id', 'data', allow_duplicate=True),
-                  Input('lm-small-poll', 'n_intervals'), Input('lm-small-id', 'data'), State('lm-workspace', 'data'),
-                  State('lm-small-result', 'data'), State('tabs', 'value'), prevent_initial_call='initial_duplicate')
-    def follow_small_test(interval, identifier, workspace, known, tab):
-        if tab != 'Generative' or not workspace:
-            return dash.no_update, dash.no_update, dash.no_update, dash.no_update
-        try:
-            if not identifier:                          # after a reload: the latest test of this workspace
-                tests = backend(workspace, '/small-tests')
-                if not tests:
-                    return 'Nessuna prova ancora eseguita.', None, None, dash.no_update
-                test, found = tests[0], tests[0]['id']
-            else:
-                found = dash.no_update
-                if known and known.get('id') == identifier and known.get('status') in ('completed', 'failed', 'cancelled'):
-                    return dash.no_update, dash.no_update, dash.no_update, dash.no_update
-                test = backend(workspace, f'/small-tests/{identifier}')
-        except ValueError as exc:
-            return str(exc), dash.no_update, dash.no_update, dash.no_update
-        line, view = small_test_view(test)
-        return line, view, test, found
-
-    @app.callback(Output('lm-small-file', 'data'), Input('lm-small-download', 'n_clicks'), State('lm-small-result', 'data'),
-                  prevent_initial_call=True)
-    def download_small_test(clicks, test):
-        if not test:
-            return dash.no_update
-        return dict(content=json.dumps(test, indent=2, ensure_ascii=False), filename=f"prova-in-piccolo-{test['id'][:8]}.json")
-
     @app.callback(Output('lm-active-job', 'data', allow_duplicate=True), Output('lm-validation-status', 'children'),
                   Input('lm-validation-start', 'n_clicks'), State('lm-workspace', 'data'), State('lm-validation-text', 'value'),
                   State('lm-validation-steps', 'value'), State('lm-state', 'data'), prevent_initial_call=True)
@@ -1619,9 +1438,8 @@ def register(app):
         except ValueError as exc:
             return dash.no_update, dbc.Alert(str(exc), color='warning')
 
-    @app.callback(Output('lm-decision', 'children'), Input('lm-small-result', 'data'), Input('lm-state', 'data'),
-                  State('lm-workspace', 'data'))
-    def decision(small, state, workspace):
+    @app.callback(Output('lm-decision', 'children'), Input('lm-state', 'data'), State('lm-workspace', 'data'))
+    def decision(state, workspace):
         pair = validation_pair((state or {}).get('jobs', []))
         tests = {}
         if pair is not None and all(job['status'] in ('paused', 'completed') for job in pair):
@@ -1630,7 +1448,7 @@ def register(app):
                     tests[job['id']] = backend(workspace, f"/jobs/{job['id']}/evaluations")
                 except ValueError:
                     tests[job['id']] = []
-        return decision_view(small, pair, tests)
+        return decision_view(pair, tests)
 
     @app.callback(Output('lm-key-download','data'), Input('lm-export-key','n_clicks'), State('lm-workspace','data'), prevent_initial_call=True)
     def export_key(click, workspace):

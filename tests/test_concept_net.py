@@ -89,43 +89,6 @@ class ConceptNetTest(unittest.TestCase):
         self.assertFalse(np.allclose(restored.export().document(ids[:-1]), before))
 
 
-@unittest.skipUnless(TORCH, 'torch is needed to learn the network')
-class PairTextWithNetworkTest(unittest.TestCase):
-    def test_the_network_starts_the_chain_in_bulk_as_token_by_token_and_after_saving(self):
-        from acan.lm.concept_lm import from_checkpoint_arrays
-        from acan.lm.pair_text import PairText
-        rng = np.random.default_rng(1)
-        eos, docs = 40, []
-        for i in range(80):
-            words = np.arange(1, 20) if i % 2 else np.arange(20, 39)
-            body = []
-            for _ in range(12):
-                body += [int(rng.choice(words)), int(rng.choice(words)), 39]
-            docs += body + [eos]
-        ids = np.array(docs)
-        tune = [ids[:370], ids[370:740]]
-        model = PairText(41, eos, 1 << 22, max_context=8, network=dict(dim=16, layers=2, heads=2, concepts=8, passes=False))
-        model.add(ids, ids, tune, lambda: None)
-        model.judge(tune)
-        self.assertIsNotNone(model.model.net)
-        self.assertTrue(model.network_history is not None)
-        doc = ids[:ids.tolist().index(eos) + 1]
-        q = model.logp(doc)
-        cursor = model.model.cursor()
-        for i, t in enumerate(doc[:-1]):
-            p = cursor.distribution()
-            self.assertAlmostEqual(p.sum(), 1.0)
-            self.assertAlmostEqual(np.log(p[t]), q[i], places=5)
-            cursor.observe(t)
-        prefilled = model.model.cursor(doc[:10]).distribution()
-        stepped = model.model.cursor()
-        for t in doc[:10]:
-            stepped.observe(t)
-        np.testing.assert_allclose(prefilled, stepped.distribution(), atol=1e-6)
-        restored = from_checkpoint_arrays(model.arrays())
-        np.testing.assert_allclose(restored.logp(doc), q, atol=1e-6)
-
-
 @unittest.skipUnless(TORCH, 'the queue options load the trainer, which needs torch')
 class QueueOptionTest(unittest.TestCase):
     def test_the_queue_can_learn_the_network_and_refuses_anything_but_a_choice(self):

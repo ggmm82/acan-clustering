@@ -1,8 +1,8 @@
-"""Train, validate and checkpoint the concept model of text (acan/lm/pair_text.py) from the long queue.
+"""Train, validate and checkpoint the concept network of text (acan/lm/net_text.py) from the long queue.
 
-The generative model is the tabular concept model: every position of the text is a row whose known
-columns are ordered pairs of concepts of the preceding tokens, and the next token is the column to
-complete (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
+The generative model is the concept network: every position of the text belongs to concepts of every layer, each
+concept adds its content to the state, and the network predicts the next token; concepts, layers and points of view
+grow with the data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
 """
 import json
 import math
@@ -31,12 +31,6 @@ def training_contract(config):
     return contract(config['routing_profile'])
 
 
-MEASURES = ('validation_nll', 'validation_perplexity', 'training_nll')
-
-
-def measure_every(total_steps):
-    """Steps between two measures of the error on unseen text: about twenty measures per text."""
-    return max(1, int(total_steps)//20)
 
 
 def piece_tokens(config):
@@ -281,8 +275,7 @@ def run_training(root, identifier, stop_event=None):
         if previous:
             model, state = load(previous, identity, budget)
             model.max_context = config.get('concept_context', 512)   # used if the scales are not learned yet
-            if isinstance(model, NetText):
-                model.limits = model._clean_limits(limits)
+            model.limits = model._clean_limits(limits)
             with store.db() as db:
                 db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, state['step']))
         else:
@@ -292,9 +285,6 @@ def run_training(root, identifier, stop_event=None):
                 start, _ = load(source, budget_bytes=budget)
                 if start.vocabulary != len(tokenizer) or start.eos != tokenizer.eos_token_id:
                     raise ValueError('La coda contiene un checkpoint con un vocabolario diverso.')
-            if start is not None and not isinstance(start, NetText):
-                raise ValueError('Il testo precedente della coda è stato imparato con il modello dei conteggi: '
-                                 'la rete a concetti non può ripartire da lì. Crea una coda nuova.')
             if start is not None:
                 start.prepare_warm_start(growth=growth, limits=limits)
                 model = start
@@ -363,7 +353,7 @@ def run_training(root, identifier, stop_event=None):
         model.watch = judge                                     # the chart inside a step: the same text as its validation
         model.decide_on = decision_text(blocks, config['validation_batches'], eos=tokenizer.eos_token_id)
         bundles, bundle_offsets = (corpus_bundles(train, read, tokenizer.eos_token_id, config['seed'])
-                                   if isinstance(model, NetText) and config['total_steps'] > 1
+                                   if config['total_steps'] > 1
                                    else ([(0, read)], np.array([0, read], dtype=np.int64)))
         import os as _os
         threads = max(2, min(_os.cpu_count() or 2, 4))
@@ -377,8 +367,7 @@ def run_training(root, identifier, stop_event=None):
         last_save = time.monotonic()
         saved_step = state['step']
         while state['step'] < config['total_steps'] and not should_pause():
-            if isinstance(model, NetText):                      # growth options changed from the page apply from this piece
-                apply_growth_options(model, store.job(identifier)['config'])
+            apply_growth_options(model, store.job(identifier)['config'])   # growth options changed from the page apply from this piece
             begin = state['step']*piece
             ids = piece_from_bundles(train, bundles, bundle_offsets, begin, min(begin+piece, read))
             # Commit a whole piece or keep the previous sums intact on pause.
@@ -425,20 +414,17 @@ def run_training(root, identifier, stop_event=None):
             state['tokens_per_second'] = (state['tokens_trained']-initial)/max(time.monotonic()-started, 1e-6)
             due = state['step'] % config['save_steps'] == 0 or time.monotonic()-last_save >= config['save_seconds']
             last = due or should_pause() or state['step'] == config['total_steps']
-            measured = last or isinstance(model, NetText) or state['step'] % measure_every(config['total_steps']) == 0
-            if measured:                                         # the error on unseen text, about twenty times per text
-                model.judge(tune, final=state['step'] == config['total_steps'])
-                state['validation_nll'] = measure(model, judge, kinds, state)
-                state['validation_perplexity'] = math.exp(state['validation_nll']) if state['validation_nll'] < 700 else None
-                next_begin = state['step']*piece
-                following = piece_from_bundles(train, bundles, bundle_offsets, next_begin, min(next_begin+4096, read))
-                if len(following) > 1:                           # the text it is about to read: unseen, as validation
-                    state['training_nll'] = float(-model.logp(following, np.arange(1, len(following))).mean())
-                state['best_validation_nll'] = min(state.get('best_validation_nll', state['validation_nll']), state['validation_nll'])
-                state.update(quantities(model, config))
-            elif model.model is not None:
-                state['network'] = model.model.net.footprint()
-            if (measured or not (state.get('network_graph') or {}).get('nodes')) and getattr(model.model, 'net', None) is not None:
+            # the error on unseen text, at every piece
+            model.judge(tune, final=state['step'] == config['total_steps'])
+            state['validation_nll'] = measure(model, judge, kinds, state)
+            state['validation_perplexity'] = math.exp(state['validation_nll']) if state['validation_nll'] < 700 else None
+            next_begin = state['step']*piece
+            following = piece_from_bundles(train, bundles, bundle_offsets, next_begin, min(next_begin+4096, read))
+            if len(following) > 1:                           # the text it is about to read: unseen, as validation
+                state['training_nll'] = float(-model.logp(following, np.arange(1, len(following))).mean())
+            state['best_validation_nll'] = min(state.get('best_validation_nll', state['validation_nll']), state['validation_nll'])
+            state.update(quantities(model, config))
+            if getattr(model.model, 'net', None) is not None:
                 # What the concepts of the network hold, on validation text, for the page
                 refresh_graph(model.model.net)
                 state['network_stopped'] = bool(model.network_done)
@@ -450,9 +436,8 @@ def run_training(root, identifier, stop_event=None):
                 if config.get('chat_probes'):
                     record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
                 last_save = time.monotonic()
-            # A step without a measure does not repeat the last one: the chart draws only what was measured.
-            row = {key: value for key, value in state.items() if key not in ('network_trace', 'network_races', 'network_graph', 'network_concepts')
-                   and (measured or key not in MEASURES)}
+            row = {key: value for key, value in state.items()
+                   if key not in ('network_trace', 'network_races', 'network_graph', 'network_concepts')}
             store.record(identifier, state['step'], row, progress=state)
         if state['step'] != saved_step:                          # paused between two saves: keep what was read
             model.judge(tune)
