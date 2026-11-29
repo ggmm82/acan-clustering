@@ -271,19 +271,19 @@ def kept(length, window, slots):
 
 
 @torch.no_grad()
-def cost(shape, lengths, check):
+def cost(shape, lengths, check, concept):
     """Time per token of reading contexts of growing length, and what each model keeps.
 
     Ordinary attention compares every token with all the previous ones: its time per token grows with
     the context and its memory holds every token. The concept model reads, for every token, one concept
     per level of context and the concepts of the text in hand: its time per token does not depend on how
-    long the text is. The network is untrained, the concept model counts random text: only the cost is measured.
+    long the text is. The network is untrained and the concept model is the one learned on the text of the test (the
+    time of reading depends on how the model is made, not on what it learned): only the cost is measured.
     """
     import numpy as np
     rows = []
     TinyLM(64, 'dense', length=64, **shape).eval()(torch.zeros(1, 64, dtype=torch.long))   # warm-up
-    text = np.random.default_rng(0).integers(0, 63, 100_000)
-    concept = concept_model(text, [text[-2048:]], 64, 63, lambda: None)
+    vocabulary = int(concept.vocabulary) - 1                   # its end-of-document symbol is not read here
     for length in lengths:
         check()
         row = dict(length=length)
@@ -293,7 +293,7 @@ def cost(shape, lengths, check):
         model(ids)
         row['dense'] = dict(milliseconds_per_token=1000*(time.perf_counter()-started)/length, kept_vectors=length)
         started = time.perf_counter()
-        concept.logp(ids[0].numpy())
+        concept.logp(np.random.default_rng(length).integers(0, vocabulary, length))
         row['concepts'] = dict(milliseconds_per_token=1000*(time.perf_counter()-started)/length,
                                kept_vectors=concept.context_tokens())
         rows.append(row)
@@ -336,8 +336,6 @@ def run(text, budget='quick', check=lambda: None, report=lambda message: None, s
             case[kind] = memory(kind, settings['pairs'], filler, values, settings, dict(shape, layers=settings['far_layers']),
                                 seed, check, varied=True)
         result['memory_cases']['distance'] = case
-    report('Costo per token')
-    result['cost'] = cost(shape, settings['cost_lengths'], check)
     common = sorted(set(text), key=lambda character: -text.count(character))[:200]   # rarer characters become one symbol
     alphabet = common+['\ufffd']
     index = {character: place for place, character in enumerate(common)}
@@ -350,7 +348,7 @@ def run(text, budget='quick', check=lambda: None, report=lambda message: None, s
     for kind in KINDS:
         report(f'Scrittura · {kind}')
         if kind == 'concepts':
-            result['text'][kind] = concept_text(train_data, held, alphabet, block, check)
+            result['text'][kind], learned = concept_text(train_data, held, alphabet, block, check)
             continue
         torch.manual_seed(seed)
         generator = torch.Generator().manual_seed(seed)
@@ -370,6 +368,8 @@ def run(text, budget='quick', check=lambda: None, report=lambda message: None, s
         result['text'][kind] = dict(bits_per_character=sum(losses)/len(losses)/math.log(2), seconds=time.monotonic()-started,
                                     prompt=''.join(alphabet[i] for i in prompt[0, -80:].tolist()), sample=produced,
                                     parameters=sum(item.numel() for item in model.parameters()), training_curve=curve)
+    report('Costo per token')
+    result['cost'] = cost(shape, settings['cost_lengths'], check, learned)
     result['efficiency'] = efficiency(result, 16*block)
     return result
 
@@ -393,7 +393,7 @@ def concept_text(train_data, held, alphabet, block, check):
     produced = model.generate(prompt, 300, stop={len(alphabet)}, temperature=.8, seed=1)
     return dict(bits_per_character=float(-np.concatenate(values).mean()/math.log(2)), seconds=time.monotonic()-started,
                 prompt=''.join(alphabet[i] for i in prompt[-80:].tolist()), sample=''.join(alphabet[i] for i in produced),
-                parameters=0, concepts=sum(model.concepts()), training_curve=[])
+                parameters=0, concepts=sum(model.concepts()), training_curve=[]), model
 
 
 def reached(curve, target):
