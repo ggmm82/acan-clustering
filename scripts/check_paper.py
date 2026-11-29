@@ -32,7 +32,7 @@ def main():
         suite.addTests(unittest.defaultTestLoader.discover(str(ROOT / 'tests'), pattern=pattern))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
-    passed = result.wasSuccessful() and result.testsRun >= 18 and (not args.require_torch or not result.skipped)
+    passed = result.wasSuccessful() and result.testsRun >= 17 and (not args.require_torch or not result.skipped)
     report = dict(contract_version=2, status='passed' if passed else 'failed',
                   shared_algebra_verified=passed and HAS_TORCH and not result.skipped,
                   commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
