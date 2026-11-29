@@ -291,6 +291,46 @@ class CalendarTest(unittest.TestCase):
 
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class DirectionsTest(unittest.TestCase):
+    def test_splits_past_32_concepts_keep_the_memory_and_read_exactly_as_before(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        torch.manual_seed(0)
+        net = Network(config(heads=2, concepts=[32, 16]))
+        with torch.no_grad():                                  # contents and every parameter away from their start
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * .1)
+        ids = np.random.default_rng(1).integers(0, 50, 40)
+        before = net.export().document(ids)
+        for layer, concepts, families in ((0, [64, 16], [32, 16]), (1, [64, 32], [32, 32]), (0, [128, 32], [32, 32])):
+            net.split_concepts(layer, scale=0)
+            self.assertEqual((net.config['concepts'], net.config['families']), (concepts, families))
+            reading = net.export()
+            np.testing.assert_allclose(reading.document(ids), before, atol=1e-5)
+            cursor = reading.cursor()
+            for t in ids[:-1]:
+                cursor.observe(t)
+            np.testing.assert_allclose(cursor.distribution(), reading.document(ids)[-1], atol=1e-5)
+        again = Network.restore(net.export())
+        self.assertEqual(again.config['families'], [32, 32])
+        np.testing.assert_allclose(again.export().document(ids), before, atol=1e-5)
+
+    def test_a_network_saved_without_contents_and_families_reads_as_it_did(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        torch.manual_seed(0)
+        net = Network(config(heads=1, concepts=[64, 8]))
+        with torch.no_grad():
+            for name, p in net.named_parameters():
+                p.add_(torch.randn_like(p) * (0. if name.endswith('.content') else .1))
+        ids = np.random.default_rng(2).integers(0, 50, 30)
+        reading = net.export()
+        old_config = {k: v for k, v in reading.config.items() if k != 'families'}
+        old = ConceptNet(dict(old_config, families=[16, 8]), {k: v for k, v in reading.p.items() if not k.endswith('.content')})
+        restored = Network.restore(ConceptNet(old_config, old.p))
+        self.assertEqual(restored.config['families'], [16, 8])     # the sixteen families an older network kept
+        np.testing.assert_allclose(restored.export().document(ids), old.document(ids), atol=1e-5)
+        self.assertTrue(all(float(layer.content.abs().max()) == 0. for layer in restored.layers))
+
     def test_wider_more_groups_and_a_longer_window_read_as_before(self):
         import torch
         from acan.lm.concept_net_training import Network, output_groups
