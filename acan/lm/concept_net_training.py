@@ -13,7 +13,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from acan.concept_algebra import natural_em_parameters
-from .concept_net import ConceptNet
+from .concept_net import ConceptNet, layer_families, split_families, start_families
 
 
 class _GroupedTokenLogProb(torch.autograd.Function):
@@ -135,170 +135,6 @@ def memberships_logits(q, g, log_s, log_c):
     return log_c - .5 * quad - log_s.sum(-1)
 
 
-def _macro_clusters(g, log_s, log_c, res_var_div=1., G_c=16):
-    """Aggregate K = G_c * S_c fine Gaussian sub-concepts into G_c exact moment-matched macro-clusters,
-    preserving exact invariance under coordinate widening (res_var_div = 2 ** widens)."""
-    H, K, d = g.shape
-    S_c = K // G_c
-    r = float(res_var_div)
-    g_g = g.view(H, G_c, S_c, d)
-    ls_g = log_s.view(H, G_c, S_c, d)
-    lc_g = log_c.view(H, G_c, S_c)
-    true_lp = lc_g - (1. - 1. / r) * ls_g.sum(-1)
-    w_sub = torch.softmax(true_lp, dim=-1).unsqueeze(-1)
-    g_bar = (w_sub * g_g).sum(2)
-    var_unit = (w_sub * (torch.exp(2. * ls_g) / r + (g_g - g_bar.unsqueeze(2)).square())).sum(2).clamp_min(1e-5)
-    ls_bar = .5 * torch.log(var_unit * r)
-    l_bar = torch.logsumexp(true_lp, dim=-1) + (1. - 1. / r) * ls_bar.sum(-1)
-    return g_g, ls_g, lc_g, g_bar, ls_bar, l_bar, var_unit
-
-
-class _HybridRoutedSubConcepts(torch.autograd.Function):
-    """Evaluate S fine Gaussian sub-concepts inside each position's routed macro-cluster in O(N * S * d) BLAS
-    (splitting heavy buckets >= 32 from padded tail buckets < 32, with Top-m sparse activation and zero K^2)."""
-
-    @staticmethod
-    def forward(ctx, q, grp, g, log_s, log_c, top_m, valid_mask):
-        N, H, d = q.shape
-        _, G, S, _ = g.shape
-        BG = H * G
-        inv_raw = torch.exp(-2. * log_s)
-        inv = inv_raw.reshape(BG, S, d)
-        s2 = torch.exp(2. * log_s).reshape(BG, S, d)
-        gf = g.reshape(BG, S, d)
-        ginv = gf * inv
-        bias = (log_c - .5 * (g.square() * inv_raw).sum(-1) - log_s.sum(-1)).reshape(BG, S)
-
-        b_flat = (grp + (torch.arange(H, device=q.device) * G)[None, :]).reshape(-1)
-        q_flat = q.reshape(N * H, d)
-        m_flat = valid_mask[:, None].expand(N, H).reshape(-1)
-        order = torch.argsort(b_flat)
-        b_sorted = b_flat[order]
-        q_sorted = q_flat[order]
-        q2_sorted = q_sorted.square()
-        m_sorted = m_flat[order]
-        counts = torch.bincount(b_sorted, minlength=BG)
-        starts = torch.zeros(BG + 1, dtype=torch.long, device=q.device)
-        starts[1:] = counts.cumsum(0)
-
-        probs_sorted = q.new_empty(N * H, S)
-        proto_sorted = q.new_empty(N * H, d)
-        var_sorted = q.new_empty(N * H, d)
-        bc = q.new_zeros(BG, S)
-        bu = q.new_zeros(BG, S, d)
-        bq = q.new_zeros(BG, S, d)
-
-        counts_cpu = counts.tolist()
-        starts_cpu = starts.tolist()
-        heavy = [b for b, c in enumerate(counts_cpu) if c >= 32]
-        tail = [b for b, c in enumerate(counts_cpu) if 0 < c < 32]
-
-        for b in heavy:
-            a, e = starts_cpu[b], starts_cpu[b + 1]
-            qb, q2b, mb = q_sorted[a:e], q2_sorted[a:e], m_sorted[a:e, None]
-            logits = bias[b][None, :] - .5 * (q2b @ inv[b].T - 2. * (qb @ ginv[b].T))
-            if 0 < top_m < S:
-                tv, ti = logits.topk(top_m, dim=-1)
-                pb = logits.new_zeros(e - a, S).scatter_(1, ti, torch.softmax(tv, -1))
-            else:
-                pb = torch.softmax(logits, -1)
-            probs_sorted[a:e] = pb
-            proto_sorted[a:e] = pb @ gf[b]
-            var_sorted[a:e] = pb @ s2[b]
-            pbm = pb * mb
-            bc[b] = pbm.sum(0)
-            bu[b] = pbm.T @ qb
-            bq[b] = pbm.T @ q2b
-
-        tail_info = None
-        if tail:
-            tail_t = torch.tensor(tail, dtype=torch.long, device=q.device)
-            T_u = len(tail)
-            t_counts = counts[tail_t]
-            B_max = int(t_counts.max())
-            t_starts = starts[tail_t]
-            u_rep = torch.repeat_interleave(torch.arange(T_u, device=q.device), t_counts)
-            total_tail = int(t_counts.sum())
-            cum_t = torch.zeros(T_u + 1, dtype=torch.long, device=q.device)
-            cum_t[1:] = t_counts.cumsum(0)
-            slot = torch.arange(total_tail, device=q.device) - cum_t[:-1][u_rep]
-            src_pos = t_starts[u_rep] + slot
-            Q_pad = q.new_zeros(T_u, B_max, d); Q_pad[u_rep, slot] = q_sorted[src_pos]
-            Q2_pad = Q_pad.square()
-            M_pad = q.new_zeros(T_u, B_max, 1); M_pad[u_rep, slot, 0] = m_sorted[src_pos]
-            valid = torch.arange(B_max, device=q.device)[None, :] < t_counts[:, None]
-            inv_t, ginv_t, gf_t, s2_t, bias_t = inv[tail_t], ginv[tail_t], gf[tail_t], s2[tail_t], bias[tail_t]
-            logits = bias_t[:, None, :] - .5 * (torch.bmm(Q2_pad, inv_t.transpose(1, 2)) - 2. * torch.bmm(Q_pad, ginv_t.transpose(1, 2)))
-            if 0 < top_m < S:
-                tv, ti = logits.topk(top_m, dim=-1)
-                P_pad = logits.new_zeros(T_u, B_max, S).scatter_(2, ti, torch.softmax(tv, -1) * valid.unsqueeze(-1))
-            else:
-                P_pad = torch.softmax(logits, -1) * valid.unsqueeze(-1)
-            probs_sorted[src_pos] = P_pad[u_rep, slot]
-            proto_sorted[src_pos] = torch.bmm(P_pad, gf_t)[u_rep, slot]
-            var_sorted[src_pos] = torch.bmm(P_pad, s2_t)[u_rep, slot]
-            Pm = P_pad * M_pad
-            bc[tail_t] = Pm.sum(1)
-            bu[tail_t] = torch.bmm(Pm.transpose(1, 2), Q_pad)
-            bq[tail_t] = torch.bmm(Pm.transpose(1, 2), Q2_pad)
-            tail_info = (tail_t, u_rep, slot, src_pos, B_max, Q_pad, P_pad)
-
-        proto_flat = q.new_empty(N * H, d); proto_flat[order] = proto_sorted
-        var_flat = q.new_empty(N * H, d); var_flat[order] = var_sorted
-        ctx.save_for_backward(q_sorted, q2_sorted, probs_sorted, order, gf, inv)
-        ctx.heavy = [(b, starts_cpu[b], starts_cpu[b + 1]) for b in heavy]
-        ctx.tail_info = tail_info
-        ctx.shapes = (N, H, G, S, d)
-        return (proto_flat.view(N, H, d), var_flat.view(N, H, d).detach(),
-                bc.view(H, G * S).detach(), bu.view(H, G * S, d).detach(), bq.view(H, G * S, d).detach())
-
-    @staticmethod
-    def backward(ctx, grad_proto, *_):
-        q_sorted, q2_sorted, probs_sorted, order, gf, inv = ctx.saved_tensors
-        N, H, G, S, d = ctx.shapes
-        BG = H * G
-        gp_sorted = grad_proto.reshape(N * H, d)[order]
-        gq_sorted = q_sorted.new_empty(N * H, d)
-        gg = gf.new_zeros(BG, S, d)
-        gls = gf.new_zeros(BG, S, d)
-        glc = gf.new_zeros(BG, S)
-        ginv = gf * inv
-
-        for b, a, e in ctx.heavy:
-            qb, q2b, pb, gpb = q_sorted[a:e], q2_sorted[a:e], probs_sorted[a:e], gp_sorted[a:e]
-            gb, invb, ginvb = gf[b], inv[b], ginv[b]
-            gg[b] = pb.T @ gpb
-            dpb = gpb @ gb.T
-            dl = pb * (dpb - (pb * dpb).sum(-1, keepdim=True))
-            ms = dl.sum(0)
-            glc[b] = ms
-            gq_sorted[a:e] = dl @ ginvb - qb * (dl @ invb)
-            dl_q = dl.T @ qb
-            gg[b].add_((dl_q - ms[:, None] * gb) * invb)
-            gls[b] = (dl.T @ q2b - 2. * dl_q * gb + ms[:, None] * gb.square()) * invb - ms[:, None]
-
-        if ctx.tail_info is not None:
-            tail_t, u_rep, slot, src_pos, B_max, Q_pad, P_pad = ctx.tail_info
-            T_u = len(tail_t)
-            GP_pad = Q_pad.new_zeros(T_u, B_max, d); GP_pad[u_rep, slot] = gp_sorted[src_pos]
-            gf_t, inv_t, ginv_t = gf[tail_t], inv[tail_t], ginv[tail_t]
-            gg_t = torch.bmm(P_pad.transpose(1, 2), GP_pad)
-            dP = torch.bmm(GP_pad, gf_t.transpose(1, 2))
-            dL = P_pad * (dP - (P_pad * dP).sum(-1, keepdim=True))
-            ms_t = dL.sum(1)
-            glc[tail_t] = ms_t
-            gq_pad = torch.bmm(dL, ginv_t) - Q_pad * torch.bmm(dL, inv_t)
-            gq_sorted[src_pos] = gq_pad[u_rep, slot]
-            dL_Q = torch.bmm(dL.transpose(1, 2), Q_pad)
-            gg_t.add_((dL_Q - ms_t[:, :, None] * gf_t) * inv_t)
-            gg[tail_t] = gg_t
-            diff2 = torch.bmm(dL.transpose(1, 2), Q_pad.square()) - 2. * dL_Q * gf_t + ms_t[:, :, None] * gf_t.square()
-            gls[tail_t] = diff2 * inv_t - ms_t[:, :, None]
-
-        gq_flat = q_sorted.new_empty(N * H, d); gq_flat[order] = gq_sorted
-        return gq_flat.view(N, H, d), None, gg.view(H, G, S, d), gls.view(H, G, S, d), glc.view(H, G, S), None, None
-
-
 def causal_read(weight, t, v, chunk):
     """read_i = sum_k weight_ik S_k(i), S_k(i) = sum_{j<=i} t_jk v_j, without building S for every position: inside a
     block of positions with a product of matrices, across blocks with the sums of the concepts carried along.
@@ -320,8 +156,9 @@ def causal_read(weight, t, v, chunk):
 class ConceptAttention(nn.Module):
     def __init__(self, dim, heads, concepts, window, head_dim=None, prev_concepts=0,
                  pure_concepts=False, tabular=True, linear_concepts=True, subconcept_top_m=4,
-                 view_window=32, res_var_div=1.):
+                 view_window=32, res_var_div=1., families=None):
         super().__init__()
+        self.families = int(families or concepts)          # the families the memory of the document keeps
         self.h, self.d = heads, int(head_dim or max(1, dim // max(heads, 1)))
         self.pure_concepts = bool(pure_concepts)
         self.tabular = bool(tabular)
@@ -354,6 +191,13 @@ class ConceptAttention(nn.Module):
             self.register_parameter('pos_bias', None)
             out_in = heads * self.d if self.pure_concepts else heads * self.d + dim
         self.write = nn.Parameter(torch.zeros(heads, dim))  # one content-dependent write strength per head
+        # What every concept adds to the state of the positions that belong to it, weighted by how much they belong: a
+        # concept is then a content and not only an address, and the two halves of a split concept can come to mean two
+        # different things. It starts at zero, so a network without it reads as before.
+        if self.tabular:
+            self.content = nn.Parameter(torch.zeros(heads, concepts, dim))
+        else:
+            self.register_parameter('content', None)
         self.near = nn.Parameter(torch.randn(window, dim, dim) * .02)
         self.out = nn.Linear(out_in, dim)
         if self.tabular:
@@ -461,43 +305,24 @@ class ConceptAttention(nn.Module):
             q = q0 + (prev_ctx[0] - prev_ctx[1]) / prev_ctx[2] if (prev_ctx is not None and prev_ctx[0].shape[-2:] == (H, d)) else q0
             direction = F.normalize(h, dim=-1) * math.sqrt(D)
             strength = .5 + torch.sigmoid(F.linear(direction, self.write))
-            if K <= 32 or K % 16 != 0:
-                t_prob = torch.softmax(memberships_logits(q, self.g, self.log_s, self.log_c), -1)
-                t = t_prob * mask[:, :, None, None]
-                if self.training:
-                    self._record_em_dense(q, t, mask)
-                written = t * strength[..., None]
-                mass = torch.cumsum(written, 1) + 1e-6
-                read = causal_read(t / mass, written, v, self.chunk).reshape(B, T, H * d)
-                g_bar, s_bar = self._above_stats(t_prob)
-            else:
-                g_g, ls_g, lc_g, g_bar_c, ls_bar_c, l_bar, _ = _macro_clusters(
-                    self.g, self.log_s, self.log_c, self.res_var_div, 16
-                )
-                l_c = memberships_logits(q, g_bar_c, ls_bar_c, l_bar)
-                t_c_prob = torch.softmax(l_c, -1)
-                t_c = t_c_prob * mask[:, :, None, None]
-                written = t_c * strength[..., None]
-                mass = torch.cumsum(written, 1) + 1e-6
-                read = causal_read(t_c / mass, written, v, self.chunk).reshape(B, T, H * d)
-                grp = l_c.detach().argmax(-1).reshape(B * T, H)
-                g_bar_f, var_f, bc, bu, bq = _HybridRoutedSubConcepts.apply(
-                    q.reshape(B * T, H, d), grp, g_g, ls_g, lc_g, self.subconcept_top_m, mask.reshape(-1)
-                )
-                if self.training:
-                    with torch.no_grad():
-                        qf = q.detach().flatten(0, 1).transpose(0, 1)
-                        mv = mask.reshape(1, -1, 1)
-                        n_valid = mv.sum().clamp_min(1.)
-                        mean_q = (qf * mv).sum(1, keepdim=True) / n_valid
-                        root_v = ((qf.square() * mv).sum(1, keepdim=True) / n_valid - mean_q.square()).clamp_min(1e-4)
-                        self._em_stats = (bc, bu, bq, root_v)
-                g_bar = g_bar_f.view(B, T, H, d)
-                s_bar = torch.sqrt(var_f.view(B, T, H, d) / self.res_var_div + 1e-4)
+            # every position belongs to every concept (the posterior over all of them): it gives the prototype, the
+            # residual for the layer below and the content; the memory of the document keeps one sum per family of
+            # concepts (a family: consecutive concepts, the children of one concept of before; every concept while
+            # the layer has few), so a split leaves the memory as it was.
+            t_prob = torch.softmax(memberships_logits(q, self.g, self.log_s, self.log_c), -1)
+            t = t_prob * mask[:, :, None, None]
+            if self.training:
+                self._record_em_dense(q, t, mask)
+            t_mem = t.view(B, T, H, self.families, K // self.families).sum(-1) if self.families < K and K % self.families == 0 else t
+            written = t_mem * strength[..., None]
+            mass = torch.cumsum(written, 1) + 1e-6
+            read = causal_read(t_mem / mass, written, v, self.chunk).reshape(B, T, H * d)
+            g_bar, s_bar = self._above_stats(t_prob)
+            added = torch.einsum('bthk,hkD->btD', t, self.content)
             view = self._view_read(q0, k0, v, mask).reshape(B, T, H * d)
             proto = (g_bar * mask[:, :, None, None]).reshape(B, T, H * d)
             delta = self.norm2(self.out(torch.cat([read, view, proto, near], -1)))
-            out_h = h + self.gate * delta
+            out_h = h + self.gate * (delta + added)
             return (out_h, (q, g_bar, s_bar, None)) if return_context else out_h
 
         t_prev = prev_ctx[3] if prev_ctx is not None else None
@@ -529,7 +354,7 @@ class ConceptAttention(nn.Module):
             view = self._view_read(q0, k, v, mask).reshape(B, T, self.h * self.d)
             proto = (g_bar * mask[:, :, None, None]).reshape(B, T, self.h * self.d)
             delta = self.norm2(self.out(torch.cat([read, view, proto, near], -1)))
-            out_h = h + self.gate * delta
+            out_h = h + self.gate * (delta + torch.einsum('bthk,hkD->btD', t, self.content))
         else:
             out_proj = self.out(read) if self.pure_concepts else self.out(torch.cat([read, near], -1))
             new = self.norm2(self.norm1(h + out_proj))
@@ -564,11 +389,15 @@ class Network(nn.Module):
         res_var_div = float(config.get('res_var_div', 1.))
         self.config.update(tabular_hierarchy=tabular, pure_concepts=pure, linear_concepts=linear_concepts,
                            subconcept_top_m=subconcept_top_m, view_window=view_window, res_var_div=res_var_div)
+        families = config.get('families')
+        self.config['families'] = [int(families[i]) if families and i < len(families) and families[i] else start_families(k)
+                                   for i, k in enumerate(concepts)]
         self.layers = nn.ModuleList([
             ConceptAttention(dim, config['heads'], k, config['window'], self.config['head_dim'],
                              prev_concepts=(concepts[idx - 1] if idx > 0 else 0),
                              pure_concepts=pure, tabular=tabular, linear_concepts=linear_concepts,
-                             subconcept_top_m=subconcept_top_m, view_window=view_window, res_var_div=res_var_div)
+                             subconcept_top_m=subconcept_top_m, view_window=view_window, res_var_div=res_var_div,
+                             families=self.config['families'][idx])
             for idx, k in enumerate(concepts)
         ])
         self.final = nn.Linear(dim, dim)
@@ -685,11 +514,14 @@ class Network(nn.Module):
             if layer.A is None:
                 # Interleave children (2k, 2k+1) so each macro-cluster preserves exact mass, mean, and total variance!
                 g = torch.stack([base_g + e, base_g - e], dim=2).reshape(layer.h, 2 * K, layer.d)
+                content = None if layer.content is None else \
+                    torch.stack([layer.content, layer.content], dim=2).reshape(layer.h, 2 * K, -1)
                 log_s = torch.stack([child_log_s, child_log_s], dim=2).reshape(layer.h, 2 * K, layer.d)
                 log_c = torch.stack([layer.log_c, layer.log_c], dim=2).reshape(layer.h, 2 * K) - math.log(2)
                 A = new_parent = next_parent = None
             else:
                 g = torch.cat([base_g + e, base_g - e], 1)
+                content = None if layer.content is None else torch.cat([layer.content, layer.content], 1)
                 log_s = torch.cat([child_log_s, child_log_s], 1)
                 log_c = torch.cat([layer.log_c, layer.log_c], 1) - math.log(2)
                 A = torch.cat([torch.cat([layer.A, layer.A], 2)] * 2, 1) - math.log(2)
@@ -710,6 +542,8 @@ class Network(nn.Module):
                     nxt_p = self.layers[i + 1].parent
                     next_parent = torch.cat([nxt_p, nxt_p], 1)
         layer.g, layer.log_s, layer.log_c = (nn.Parameter(x.contiguous()) for x in (g, log_s, log_c))
+        if content is not None:
+            layer.content = nn.Parameter(content.contiguous())
         if A is not None:
             layer.A = nn.Parameter(A.contiguous())
         if new_parent is not None:
@@ -720,6 +554,8 @@ class Network(nn.Module):
                 self.layers[i + 1]._parent_boost = True
         if scale:
             layer._awakened = True
+        layer.families = split_families(K, layer.families)
+        self.config['families'][i] = layer.families
         self.config['concepts'][i] = int(g.shape[1])
 
     def split_one(self, layer_index, selected, noise=.06):
@@ -756,8 +592,9 @@ class Network(nn.Module):
                     values[prefix+'A'][heads, -1, -1] += nudge
                     values[prefix+'A'][heads, -1, selected] -= nudge
         was_single = layer.g.shape[1] == 1
-        for name in ('g', 'log_s', 'log_c'):
-            setattr(layer, name, nn.Parameter(values[prefix+name].contiguous()))
+        for name in ('g', 'log_s', 'log_c', 'content'):
+            if prefix + name in values:
+                setattr(layer, name, nn.Parameter(values[prefix+name].contiguous()))
         if layer.A is not None and prefix + 'A' in values:
             layer.A = nn.Parameter(values[prefix+'A'].contiguous())
         if layer.parent is not None and prefix + 'parent' in values:
@@ -766,6 +603,9 @@ class Network(nn.Module):
             self.layers[layer_index + 1].parent = nn.Parameter(values[next_prefix + 'parent'].contiguous())
         if was_single and noise:
             layer._awakened = True
+        if layer.families == layer.g.shape[1] - 1:              # a layer that kept every concept: the new one too
+            layer.families += 1
+            self.config['families'][layer_index] = layer.families
         self.config['concepts'][layer_index] += 1
 
     def _copy_split(self, values, layer_index, selected):
@@ -776,7 +616,7 @@ class Network(nn.Module):
         order = torch.arange(layer.g.shape[1], device=self.device).expand(layer.h, -1)
         order = torch.cat((order, selected[:, None]), dim=1)
         copied = dict(values)
-        for name in ('g', 'log_s', 'log_c'):
+        for name in ('g', 'log_s', 'log_c', 'content'):
             key = prefix+name
             if key in values:
                 copied[key] = values[key][heads[:, None], order]
@@ -845,7 +685,8 @@ class Network(nn.Module):
                                  linear_concepts=linear_concepts,
                                  subconcept_top_m=int(self.config.get('subconcept_top_m', 4)),
                                  view_window=int(self.config.get('view_window', 24)),
-                                 res_var_div=float(self.config.get('res_var_div', 1.))).to(self.device)
+                                 res_var_div=float(self.config.get('res_var_div', 1.)),
+                                 families=last.families).to(self.device)
         with torch.no_grad():
             if tabular:
                 # Residualized coordinates (q_prev - g_prev) / s_prev are already centred at 0 per parent concept.
@@ -880,6 +721,7 @@ class Network(nn.Module):
         self.layers.append(layer)
         self.config['layers'] = len(self.layers)
         self.config['concepts'].append(prev_k)
+        self.config['families'].append(int(last.families))
 
     def _like(self, **change):
         """A network with the configuration changed, its own parameters at their start (to be filled)."""
@@ -901,7 +743,6 @@ class Network(nn.Module):
         """The map of ``widened`` on a dictionary of tensors named as the parameters: the parameters themselves, or
         (``moments``) the statistics the optimizer keeps for them."""
         D, H, d = self.config['dim'], self.config['heads'], self.config['head_dim']
-        linear_c = bool(self.config.get('linear_concepts', True)) and bool(self.config.get('tabular_hierarchy', True))
         half = (lambda W: W) if moments else (lambda W: W / 2)
         def apart(W, dim):                                     # two copies along dim, perturbed in opposite ways
             e = 0. if moments or not noise else torch.randn_like(W) * noise * (W.std() + 1e-6)
@@ -920,6 +761,8 @@ class Network(nn.Module):
                 part = k.split('.', 2)[2]
                 if part == 'g':
                     v = two(v)
+                elif part == 'content':
+                    v = torch.cat([v, v], -1)
                 elif part == 'log_s':
                     v = torch.cat([v, v], -1) if moments else torch.cat([v + math.log(2) / 2] * 2, -1)
                 elif part == 'log_c' and not moments:
@@ -986,6 +829,9 @@ class Network(nn.Module):
                     value = apart(value, ref)
                 elif part in ('query.weight', 'key.weight', 'value.weight'):
                     value = apart(value)
+                elif part == 'content':
+                    value = torch.cat((value * head_scale, value * head_scale), dim=0) if moments else \
+                        torch.cat((value * .5, value * .5), dim=0)
                 elif part in ('log_s', 'log_c', 'A', 'parent', 'write', 'pos_bias'):
                     value = torch.cat((value * head_scale, value * head_scale), dim=0)
                 elif part == 'out.weight':
@@ -1024,7 +870,7 @@ class Network(nn.Module):
         named = tuple(self.named_parameters())
         layer_params = sum(w.numel() for name, w in named if name.startswith('layers.'))
         concept_params = sum(w.numel() for name, w in named
-                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.A', '.parent')))
+                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.A', '.parent', '.content')))
         return dict(dim=int(self.config['dim']), layers=len(self.layers),
                     groups=[list(layer.g.shape[:2]) for layer in self.layers],
                     parameters=sum(w.numel() for _, w in named),
@@ -1049,7 +895,9 @@ class Network(nn.Module):
         pure = bool(net.config.get('pure_concepts', pure_default)) and not tabular
         view_window = (int(net.p['layers.0.pos_bias'].shape[1]) if 'layers.0.pos_bias' in net.p
                        else int(net.config.get('view_window', 64)))
-        config = dict(net.config, tabular_hierarchy=tabular, linear_concepts=linear_concepts,
+        concepts = [int(net.p[f'layers.{i}.g'].shape[1]) for i in range(int(net.config['layers']))]
+        config = dict(net.config, families=[layer_families(net.config, i, k) for i, k in enumerate(concepts)],
+                      tabular_hierarchy=tabular, linear_concepts=linear_concepts,
                       pure_concepts=pure, view_window=view_window,
                       cache=net.config.get('cache', 0) if 'cache_query.weight' in net.p else 0)
         config.setdefault('sentinel', False)                   # older networks: the memory with its valve
@@ -1058,6 +906,8 @@ class Network(nn.Module):
         for i in range(len(model.layers)):                             # older networks: every layer open
             state.setdefault(f'layers.{i}.gate', torch.ones(()))
             state.setdefault(f'layers.{i}.write', torch.zeros_like(model.layers[i].write))
+            if model.layers[i].content is not None:                  # older networks: concepts without a content
+                state.setdefault(f'layers.{i}.content', torch.zeros_like(model.layers[i].content))
             if model.layers[i].parent is not None:
                 state.setdefault(f'layers.{i}.parent', torch.zeros_like(model.layers[i].parent))
         if groups is not None:
@@ -1262,7 +1112,7 @@ class Learner:
             was_layer = getattr(layer, '_layer_boost', False)
             layer._awakened = layer._parent_boost = layer._layer_boost = False
             if was_awakened:
-                cand = (layer.query.weight, layer.g, layer.log_s, layer.log_c, layer.A, layer.parent)
+                cand = (layer.query.weight, layer.g, layer.log_s, layer.log_c, layer.content, layer.A, layer.parent)
                 add_unique(awakened, [p for p in cand if p is not None])
             elif was_parent and layer.parent is not None:
                 add_unique(awakened, [layer.parent])
@@ -1347,6 +1197,8 @@ class Learner:
     def _concept_em_step(self, lr):
         """Apply the shared Fisher natural-gradient / online-EM update to the Gaussian concepts of every layer."""
         if self.anchor is not None or self.em_scale <= 0.:
+            for layer in self.network.layers:                  # not applied: the statistics of the batch still go away,
+                layer._em_stats = None                         # or a copy of the network would carry the graph of the batch
             return
         rate = min(.01, lr * self.em_scale)
         with torch.no_grad():
@@ -1398,7 +1250,7 @@ class Learner:
                         if name == next_parent:
                             values[name] = torch.cat([values[name] * m_scale] * 2, 1)
                         elif name.startswith(prefix):
-                            if name.endswith(('.g', '.log_s', '.log_c')):
+                            if name.endswith(('.g', '.log_s', '.log_c', '.content')):
                                 values[name] = dup_k(values[name], interleaved)
                             elif name.endswith('.parent'):
                                 values[name] = torch.cat([values[name] * m_scale] * 2, 2)
@@ -1410,7 +1262,7 @@ class Learner:
                             continue
                         idx = int(name.split('.', 2)[1])
                         interleaved = f'layers.{idx}.A' not in old
-                        if name.endswith(('.g', '.log_s', '.log_c')):
+                        if name.endswith(('.g', '.log_s', '.log_c', '.content')):
                             values[name] = dup_k(values[name], interleaved)
                         elif name.endswith(('.A', '.parent')):
                             values[name] = torch.cat([torch.cat([values[name] * a_scale] * 2, 2)] * 2, 1)
@@ -1596,7 +1448,17 @@ class Grower:
 
     def learn(self, ids, eos, score, check=None):
         """``score(network, tokens=None)``: the log-probabilities of held-out text (the first documents, about
-        ``tokens`` of them, when given) under the network that is learning (torch), as ``held_out`` gives them."""
+        ``tokens`` of them, when given) under the network that is learning (torch), as ``held_out`` gives them.
+
+        A smaller step (a pass undone, a wider network in its decision) holds only inside this call: the network
+        that goes on learns at the step of the schedule, as after a restart."""
+        step = self.learner.lr
+        try:
+            return self._learn(ids, eos, score, check)
+        finally:
+            self.learner.lr = step
+
+    def _learn(self, ids, eos, score, check=None):
         if self.done:
             return self.best
         docs = documents(ids, eos, self.learner.longest, self.begin)
