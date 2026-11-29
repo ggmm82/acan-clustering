@@ -29,6 +29,7 @@ REQUIRED_TESTS = {
     'test_interrupted_long_training_resumes_by_itself_but_not_forever',
 }
 MIN_TESTS = 60
+GPU_ONLY = 'requires a CUDA GPU'                 # the reason of the tests a CPU worker cannot run (gpu_verified is false)
 
 
 def cases(suite):
@@ -52,12 +53,14 @@ def main():
     present = set(cases(suite))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
-    verified = result.wasSuccessful() and not result.skipped and REQUIRED_TESTS.issubset(present)
+    gpu_only = [test.id() for test, reason in result.skipped if reason == GPU_ONLY]
+    skipped = [test.id() for test, reason in result.skipped if reason != GPU_ONLY]
+    verified = result.wasSuccessful() and not skipped and REQUIRED_TESTS.issubset(present)
     passed = verified and result.testsRun >= MIN_TESTS
     report = dict(status='passed' if passed else 'failed', profile=PROFILE, contract=contract(),
                   controlled_protocol=PROTOCOL, controls_verified=verified, required_controls=sorted(REQUIRED_TESTS),
                   missing_controls=sorted(REQUIRED_TESTS - present), gpu_verified=False,
-                  tests_run=result.testsRun, skipped=len(result.skipped),
+                  tests_run=result.testsRun, skipped=len(skipped), skipped_tests=skipped, gpu_tests_not_run=gpu_only,
                   torch=torch.__version__, transformers=transformers.__version__,
                   commit=os.environ.get('ACAN_SOURCE_COMMIT') or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   run_id=int(os.environ.get('GITHUB_RUN_ID', 0)),
