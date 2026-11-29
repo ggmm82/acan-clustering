@@ -6,6 +6,7 @@ import numpy as np
 from acan.lm.concept_net import ConceptNet
 
 TORCH = importlib.util.find_spec('torch') is not None
+UI = importlib.util.find_spec('dash') is not None          # the page: not in the image of the worker
 
 
 def config(**kw):
@@ -90,55 +91,8 @@ class ConceptNetTest(unittest.TestCase):
 
 
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
-class PairTextWithNetworkTest(unittest.TestCase):
-    def test_the_network_starts_the_chain_in_bulk_as_token_by_token_and_after_saving(self):
-        from acan.lm.concept_lm import from_checkpoint_arrays
-        from acan.lm.pair_text import PairText
-        rng = np.random.default_rng(1)
-        eos, docs = 40, []
-        for i in range(80):
-            words = np.arange(1, 20) if i % 2 else np.arange(20, 39)
-            body = []
-            for _ in range(12):
-                body += [int(rng.choice(words)), int(rng.choice(words)), 39]
-            docs += body + [eos]
-        ids = np.array(docs)
-        tune = [ids[:370], ids[370:740]]
-        model = PairText(41, eos, 1 << 22, max_context=8, network=dict(dim=16, layers=2, heads=2, concepts=8, passes=False))
-        model.add(ids, ids, tune, lambda: None)
-        model.judge(tune)
-        self.assertIsNotNone(model.model.net)
-        self.assertTrue(model.network_history is not None)
-        doc = ids[:ids.tolist().index(eos) + 1]
-        q = model.logp(doc)
-        cursor = model.model.cursor()
-        for i, t in enumerate(doc[:-1]):
-            p = cursor.distribution()
-            self.assertAlmostEqual(p.sum(), 1.0)
-            self.assertAlmostEqual(np.log(p[t]), q[i], places=5)
-            cursor.observe(t)
-        prefilled = model.model.cursor(doc[:10]).distribution()
-        stepped = model.model.cursor()
-        for t in doc[:10]:
-            stepped.observe(t)
-        np.testing.assert_allclose(prefilled, stepped.distribution(), atol=1e-6)
-        restored = from_checkpoint_arrays(model.arrays())
-        np.testing.assert_allclose(restored.logp(doc), q, atol=1e-6)
-
-
-@unittest.skipUnless(TORCH, 'the queue options load the trainer, which needs torch')
-class QueueOptionTest(unittest.TestCase):
-    def test_the_queue_can_learn_the_network_and_refuses_anything_but_a_choice(self):
-        from acan.lm.research_options import validate_options
-        base = dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1')
-        self.assertFalse(validate_options(base)['concept_network'])
-        self.assertTrue(validate_options(dict(base, concept_network=True))['concept_network'])
-        with self.assertRaises(ValueError):
-            validate_options(dict(base, concept_network='sì'))
-
-
-@unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class DescribeTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_graph_names_the_concepts_and_keeps_edges_that_say_something(self):
         net = ConceptNetTest.network(self, False).export()
         docs = [np.random.default_rng(i).integers(0, 50, 40) for i in range(4)]
@@ -200,30 +154,6 @@ class GrowthTest(unittest.TestCase):
         again = Network.restore(grown)
         self.assertTrue(np.isfinite(Learner(again, tokens=64).learn(np.tile(ids, 5), eos=49)))
 
-    def test_split_a_single_concept_preserves_reading_and_optimizer_slices(self):
-        import copy
-        import torch
-        from acan.lm.concept_net_training import Learner, Network
-
-        net = Network(config(dim=8, layers=2, heads=2, concepts=3, window=1))
-        tokens = np.tile(np.r_[np.arange(1, 10), 49], 4)
-        base = Learner(net, tokens=32)
-        base.learn(tokens, eos=49)
-        selected = torch.tensor([1, 0])
-        grown = copy.deepcopy(net)
-        grown.split_one(1, selected, noise=0)
-        self.assertEqual(grown.config['concepts'], [3, 4])
-        np.testing.assert_allclose(grown.export().document(tokens[:10]), net.export().document(tokens[:10]),
-                                   atol=1e-6)
-        trial = Learner(grown, tokens=32)
-        trial.carry(base, 'concetti', (1, selected))
-        heads = torch.arange(2)
-        old = base.opt.state[net.layers[1].g]['exp_avg']
-        new = trial.opt.state[grown.layers[1].g]['exp_avg']
-        torch.testing.assert_close(new[:, :-1], old)
-        torch.testing.assert_close(new[:, -1], old[heads, selected])
-        self.assertTrue(np.isfinite(trial.learn(tokens, eos=49)))
-
     def test_added_heads_keep_scaled_adam_moments_and_receive_first_step_gradients(self):
         import torch
         from acan.lm.concept_net_training import Learner, Network, _pad
@@ -239,7 +169,6 @@ class GrowthTest(unittest.TestCase):
         trial = Learner(grown, tokens=32)
         trial.carry(base, 'teste')
         np.testing.assert_allclose(grown.export().document(ids[:10]), net.export().document(ids[:10]), atol=5e-4)
-        self.assertIsNone(net.layers[0].A)
         for name in ('g', 'log_s', 'log_c'):
             old_m = base.opt.state[getattr(net.layers[0], name)]['exp_avg']
             new_m = trial.opt.state[getattr(grown.layers[0], name)]['exp_avg']
@@ -291,6 +220,74 @@ class CalendarTest(unittest.TestCase):
 
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class DirectionsTest(unittest.TestCase):
+    def test_splits_past_32_concepts_keep_the_memory_and_read_exactly_as_before(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        torch.manual_seed(0)
+        net = Network(config(heads=2, concepts=[32, 16]))
+        with torch.no_grad():                                  # contents and every parameter away from their start
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * .1)
+        ids = np.random.default_rng(1).integers(0, 50, 40)
+        before = net.export().document(ids)
+        for layer, concepts, families in ((0, [64, 16], [32, 16]), (1, [64, 32], [32, 32]), (0, [128, 32], [32, 32])):
+            net.split_concepts(layer, scale=0)
+            self.assertEqual((net.config['concepts'], net.config['families']), (concepts, families))
+            reading = net.export()
+            np.testing.assert_allclose(reading.document(ids), before, atol=1e-5)
+            cursor = reading.cursor()
+            for t in ids[:-1]:
+                cursor.observe(t)
+            np.testing.assert_allclose(cursor.distribution(), reading.document(ids)[-1], atol=1e-5)
+        again = Network.restore(net.export())
+        self.assertEqual(again.config['families'], [32, 32])
+        np.testing.assert_allclose(again.export().document(ids), before, atol=1e-5)
+
+    def test_a_network_saved_without_contents_and_families_reads_as_it_did(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        torch.manual_seed(0)
+        net = Network(config(heads=1, concepts=[64, 8]))
+        with torch.no_grad():
+            for name, p in net.named_parameters():
+                p.add_(torch.randn_like(p) * (0. if name.endswith('.content') else .1))
+        ids = np.random.default_rng(2).integers(0, 50, 30)
+        reading = net.export()
+        old_config = {k: v for k, v in reading.config.items() if k != 'families'}
+        old = ConceptNet(dict(old_config, families=[16, 8]), {k: v for k, v in reading.p.items() if not k.endswith('.content')})
+        restored = Network.restore(ConceptNet(old_config, old.p))
+        self.assertEqual(restored.config['families'], [16, 8])     # the sixteen families an older network kept
+        np.testing.assert_allclose(restored.export().document(ids), old.document(ids), atol=1e-5)
+        self.assertTrue(all(float(layer.content.detach().abs().max()) == 0. for layer in restored.layers))
+
+    def test_the_page_counts_the_concepts_in_use_as_the_race_does(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        from acan.lm.net_text import NetText
+        torch.manual_seed(0)
+        net = Network(config(heads=2, concepts=[8, 16]))
+        with torch.no_grad():
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * .3)
+        text = NetText(50, 49, 1 << 22, growth=True)
+        text._decide_docs = [np.random.default_rng(4).integers(0, 49, 120)]
+        race = text._concept_usage(net)                        # the share of the concepts in use the race looks at
+        used, gates = text.race_measures(net.export())         # what the page shows
+        self.assertEqual(used, [share * k for share, k in zip(race, (8, 16))])
+        self.assertEqual(gates, text._gates(net))
+        # all the decision text is counted, not a piece of it: the same masses as one reading of every document
+        many = [np.random.default_rng(5 + i).integers(0, 49, 600) for i in range(10)]
+        text._decide_docs = many
+        found = None
+        for doc in many:
+            layers = []; net.export().states(doc, layers)
+            sums = [t.sum(0) for t in layers]
+            found = sums if found is None else [a + b for a, b in zip(found, sums)]
+        for share, mass in zip(text._concept_shares(net), found):
+            np.testing.assert_allclose(share, mass / mass.sum(-1, keepdims=True), rtol=1e-5)
+        text._decide_docs = None
+        self.assertEqual(text.race_measures(net.export()), (None, None))
+
     def test_wider_more_groups_and_a_longer_window_read_as_before(self):
         import torch
         from acan.lm.concept_net_training import Network, output_groups
@@ -375,17 +372,10 @@ class NetTextTest(unittest.TestCase):
         self.assertEqual(len(model.generate(doc[:5], 8, temperature=.7, seed=1)), 8)
         self.assertEqual(model.concepts(), [4])
 
-    def test_the_queue_accepts_the_network_alone_as_a_choice(self):
-        from acan.lm.research_options import validate_options
-        base = dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1')
-        self.assertFalse(validate_options(base)['concept_network_only'])
-        self.assertTrue(validate_options(dict(base, concept_network_only=True))['concept_network_only'])
-        with self.assertRaises(ValueError):
-            validate_options(dict(base, concept_network_only='sì'))
-
 
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class NetTextPathTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_path_of_an_answer_says_memory_levels_words_and_concepts(self):
         from acan.lm.net_text import NetText
         from acan.vis.long_training import answer_walk_view
@@ -447,7 +437,7 @@ class NetTextGrowthTest(unittest.TestCase):
         self.assertEqual(restored.model.net.shape(0)[0], 2)
         np.testing.assert_allclose(restored.logp(ids[0]), model.logp(ids[0]), atol=1e-6)
 
-    def test_growth_starts_with_one_concept_and_tests_layers_in_turn(self):
+    def test_growth_starts_with_one_concept_and_races_every_layer_together(self):
         from unittest.mock import patch
         from acan.lm.concept_lm import from_checkpoint_arrays
         from acan.lm.net_text import NetText
@@ -475,7 +465,8 @@ class NetTextGrowthTest(unittest.TestCase):
         validating = next(entry for entry in reported if entry['race_round'] == 1 and entry['race'] == 4
                           and entry['race_evaluating'])
         self.assertEqual(validating['race_scores'], [4., 4., 3.])
-        self.assertEqual(validating['race_candidates'][3:], ['concetti · strato 1', 'teste'])
+        # one more layer and the concepts of every layer split, all in the same race (no order imposed among layers)
+        self.assertEqual(validating['race_candidates'][2:], ['strato', 'concetti · strato 1', 'concetti · strato 2', 'teste'])
         self.assertEqual(validating['network']['groups'], [[1, 1], [1, 1]])
         self.assertEqual(validating['candidate_network']['groups'], [[1, 2], [1, 1]])
         second_round = next(entry for entry in reported if entry['race_round'] == 2)
@@ -483,7 +474,7 @@ class NetTextGrowthTest(unittest.TestCase):
         third_round = next(entry for entry in reported if entry['race_round'] == 3)
         self.assertEqual(third_round['network'], model.model.net.footprint())
         for race in model.races:
-            final = next(entry for entry in reported if entry['race_round'] == race['round'] and len(entry['race_scores']) == 5)
+            final = next(entry for entry in reported if entry['race_round'] == race['round'] and len(entry['race_scores']) == 6)
             self.assertEqual(final['race_projection']['held_out'], race['held_out'])
             self.assertEqual(final['race_projection']['grows'], race['choice'] != "com'è")
             self.assertEqual(final['race_projection']['retained'], race['retained'])
@@ -557,7 +548,8 @@ class NetTextGrowthTest(unittest.TestCase):
             expected = previous.copy()
             expected[split['layer']-1] *= 2
             self.assertEqual(split['concepts'], expected)
-        self.assertTrue(all(entry['race_total'] == 5 for entry in reported if 'race' in entry))
+        # as it is, width, one more layer, heads, and one split per layer of the network that races
+        self.assertTrue(all(entry['race_total'] == 4 + len(entry['network']['groups']) for entry in reported if 'race' in entry))
         doc = ids[:ids.tolist().index(eos) + 1]
         q = model.logp(doc)
         cursor = model.prediction_cursor(())

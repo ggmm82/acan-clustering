@@ -1,8 +1,8 @@
-"""Train, validate and checkpoint the concept model of text (acan/lm/pair_text.py) from the long queue.
+"""Train, validate and checkpoint the concept network of text (acan/lm/net_text.py) from the long queue.
 
-The generative model is the tabular concept model: every position of the text is a row whose known
-columns are ordered pairs of concepts of the preceding tokens, and the next token is the column to
-complete (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
+The generative model is the concept network: every position of the text belongs to concepts of every layer, each
+concept adds its content to the state, and the network predicts the next token; concepts, layers and points of view
+grow with the data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
 """
 import json
 import math
@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import checkpoints
-from .data import PreparationPaused
+from .corpus_data import PreparationPaused
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -31,12 +31,6 @@ def training_contract(config):
     return contract(config['routing_profile'])
 
 
-MEASURES = ('validation_nll', 'validation_perplexity', 'training_nll')
-
-
-def measure_every(total_steps):
-    """Steps between two measures of the error on unseen text: about twenty measures per text."""
-    return max(1, int(total_steps)//20)
 
 
 def piece_tokens(config):
@@ -140,10 +134,15 @@ def piece_from_bundles(train, bundles, offsets, start, stop):
     return np.concatenate(parts) if parts else np.empty(0, np.int64)
 
 
-def measure(model, pieces):
-    """Mean error (nats per token) on pieces of text the model never counted, every position read causally."""
-    values = np.concatenate([model.logp(piece, np.arange(1, len(piece))) for piece in pieces])
-    return float(-values.mean())
+def measure(model, pieces, kinds=None, state=None):
+    """Mean error (nats per token) on pieces of text the model never counted, every position read causally. With the
+    kinds of the tokens, the error of each kind (text, conversation markers, images and videos, audio) goes in the state."""
+    values = [model.logp(piece, np.arange(1, len(piece))) for piece in pieces]
+    every = np.concatenate(values)
+    if kinds is not None and state is not None:
+        from .media import error_by_kind
+        state['nll_by_kind'] = error_by_kind(every, np.concatenate([np.asarray(piece)[1:] for piece in pieces]), kinds)
+    return float(-every.mean())
 
 
 def record_answers(directory, model, tokenizer, state, questions=None, new_tokens=64):
@@ -182,6 +181,8 @@ def apply_growth_options(model, config):
     model.growth = bool(config.get('concept_network_growth', True))
     kinds = config.get('concept_growth_kinds')
     model.kinds_allowed = None if kinds is None else set(kinds)
+    model.split_usage = max(0, min(100, int(config.get('concept_split_usage') or 0)))
+    model.layer_usage = max(0, min(100, int(config.get('concept_layer_usage') or 0)))
     model.limits = model._clean_limits(dict(max_dim=config.get('concept_max_dim'), max_layers=config.get('concept_max_layers'),
                                             max_heads=config.get('concept_max_heads'), max_concepts=config.get('concept_max_concepts')))
 
@@ -218,9 +219,9 @@ def run_training(root, identifier, stop_event=None):
     from threadpoolctl import threadpool_limits
     from transformers import AutoTokenizer
     from .concept_lm import default_budget, load, save
-    from .native import resolve
+    from .tokenizer import resolve
     from .net_text import NetText
-    from .research_data import Blocks, prepare
+    from .corpus_data import Blocks, prepare
     from .retention import retain_with_milestones
     store = Store(root)
     job = store.job(identifier)
@@ -274,8 +275,7 @@ def run_training(root, identifier, stop_event=None):
         if previous:
             model, state = load(previous, identity, budget)
             model.max_context = config.get('concept_context', 512)   # used if the scales are not learned yet
-            if isinstance(model, NetText):
-                model.limits = model._clean_limits(limits)
+            model.limits = model._clean_limits(limits)
             with store.db() as db:
                 db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, state['step']))
         else:
@@ -285,9 +285,6 @@ def run_training(root, identifier, stop_event=None):
                 start, _ = load(source, budget_bytes=budget)
                 if start.vocabulary != len(tokenizer) or start.eos != tokenizer.eos_token_id:
                     raise ValueError('La coda contiene un checkpoint con un vocabolario diverso.')
-            if start is not None and not isinstance(start, NetText):
-                raise ValueError('Il testo precedente della coda è stato imparato con il modello dei conteggi: '
-                                 'la rete a concetti non può ripartire da lì. Crea una coda nuova.')
             if start is not None:
                 start.prepare_warm_start(growth=growth, limits=limits)
                 model = start
@@ -302,7 +299,7 @@ def run_training(root, identifier, stop_event=None):
                     if limits['max_concepts'] > 0:
                         n_lvl = fixed_net.get('layers', NetText.NETWORK['layers'])
                         k_max = limits['max_concepts']
-                        fixed_net['concepts'] = ([max(2, k_max // (2 ** (n_lvl - 1 - i))) for i in range(n_lvl)]
+                        fixed_net['concepts'] = ([k_max] * n_lvl                 # every layer alike, as when it grows
                                                  if n_lvl > 1 and k_max >= 4 else k_max)
                     fixed_net = fixed_net or None
                 # the model of a text is the concept network alone: its concepts learned along the gradient
@@ -316,8 +313,7 @@ def run_training(root, identifier, stop_event=None):
             model.tail = np.empty(0, np.int64)                   # a new text starts with an empty prefix
             state = dict(step=0, tokens_trained=0, device=device, identity=identity, model_contract=contract(profile), profile=profile,
                          dataset={key: tokens[key] for key in ('tokens', 'documents', 'duplicates', 'sha256')},
-                         graft=dict(profile=profile, vocabulary=len(tokenizer), replaced_layers=[], total_layers=0,
-                                    slots=0, window=0, fraction=1.))
+                         reading=dict(profile=profile, vocabulary=len(tokenizer)))
             if start is not None:
                 state['warm_start'] = dict(checkpoint=source.name, job=source.parent.parent.name, tokens=start.tokens)
             state['baseline_nll'] = measure(model, judge)       # before reading this text
@@ -326,18 +322,26 @@ def run_training(root, identifier, stop_event=None):
             state.update(quantities(model, config))
             previous = save(root_checkpoints, model, state, identity)
             store.record(identifier, 0, dict(state))           # the chart starts from the error before reading
+        from .media import token_kinds
+        kinds = token_kinds(tokenizer)
         sample_docs = [p[:512] for p in tune[:8] if len(p) >= 2]
         quick_docs = [p[:256] for p in tune[:4] if len(p) >= 2]
 
-        def refresh_graph(net, dest=None, quick=False):
+        def refresh_graph(net, dest=None, quick=False, measurer=None):
             docs = quick_docs if quick else sample_docs
             if net is None or not docs:
                 return
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
-            # Concepts each level really uses (effective number, mean over its heads): kept step by step.
-            target['concepts_used'] = [round(sum(layer['active']) / max(len(layer['active']), 1), 1)
-                                       for layer in target['network_concepts']]
+            # The concepts every layer has in use and the gates of the layers, measured as the races measure them: the
+            # same count on the same decision text, so the page shows what the next race will see
+            source = measurer if measurer is not None else model    # the copy that is learning knows the decision text
+            used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
+            if used is None:                                    # no decision text yet: the concepts of the validation text
+                used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
+                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+            target['concepts_used'] = [round(u, 1) for u in used]
+            target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
 
         model.device = state['device'] = device
@@ -352,7 +356,7 @@ def run_training(root, identifier, stop_event=None):
         model.watch = judge                                     # the chart inside a step: the same text as its validation
         model.decide_on = decision_text(blocks, config['validation_batches'], eos=tokenizer.eos_token_id)
         bundles, bundle_offsets = (corpus_bundles(train, read, tokenizer.eos_token_id, config['seed'])
-                                   if isinstance(model, NetText) and config['total_steps'] > 1
+                                   if config['total_steps'] > 1
                                    else ([(0, read)], np.array([0, read], dtype=np.int64)))
         import os as _os
         threads = max(2, min(_os.cpu_count() or 2, 4))
@@ -366,8 +370,7 @@ def run_training(root, identifier, stop_event=None):
         last_save = time.monotonic()
         saved_step = state['step']
         while state['step'] < config['total_steps'] and not should_pause():
-            if isinstance(model, NetText):                      # growth options changed from the page apply from this piece
-                apply_growth_options(model, store.job(identifier)['config'])
+            apply_growth_options(model, store.job(identifier)['config'])   # growth options changed from the page apply from this piece
             begin = state['step']*piece
             ids = piece_from_bundles(train, bundles, bundle_offsets, begin, min(begin+piece, read))
             # Commit a whole piece or keep the previous sums intact on pause.
@@ -388,10 +391,10 @@ def run_training(root, identifier, stop_event=None):
                 live_net = (grower.learner.network if grower is not None
                             and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0 else None)
                 if live_net is not None and (need_first or race_done or now_mono - last_live_graph[0] >= 20.):
-                    refresh_graph(live_net.export(), live_extra, quick=True)
+                    refresh_graph(live_net.export(), live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
                 elif need_first and getattr(getattr(updated, 'model', None), 'net', None) is not None:
-                    refresh_graph(updated.model.net, live_extra, quick=True)
+                    refresh_graph(updated.model.net, live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
                 store.update(identifier, progress=dict(state, **live_extra, structure=live, network_trace=list(updated.trace)))
 
@@ -414,20 +417,17 @@ def run_training(root, identifier, stop_event=None):
             state['tokens_per_second'] = (state['tokens_trained']-initial)/max(time.monotonic()-started, 1e-6)
             due = state['step'] % config['save_steps'] == 0 or time.monotonic()-last_save >= config['save_seconds']
             last = due or should_pause() or state['step'] == config['total_steps']
-            measured = last or isinstance(model, NetText) or state['step'] % measure_every(config['total_steps']) == 0
-            if measured:                                         # the error on unseen text, about twenty times per text
-                model.judge(tune, final=state['step'] == config['total_steps'])
-                state['validation_nll'] = measure(model, judge)
-                state['validation_perplexity'] = math.exp(state['validation_nll']) if state['validation_nll'] < 700 else None
-                next_begin = state['step']*piece
-                following = piece_from_bundles(train, bundles, bundle_offsets, next_begin, min(next_begin+4096, read))
-                if len(following) > 1:                           # the text it is about to read: unseen, as validation
-                    state['training_nll'] = float(-model.logp(following, np.arange(1, len(following))).mean())
-                state['best_validation_nll'] = min(state.get('best_validation_nll', state['validation_nll']), state['validation_nll'])
-                state.update(quantities(model, config))
-            elif model.model is not None:
-                state['network'] = model.model.net.footprint()
-            if (measured or not (state.get('network_graph') or {}).get('nodes')) and getattr(model.model, 'net', None) is not None:
+            # the error on unseen text, at every piece
+            model.judge(tune, final=state['step'] == config['total_steps'])
+            state['validation_nll'] = measure(model, judge, kinds, state)
+            state['validation_perplexity'] = math.exp(state['validation_nll']) if state['validation_nll'] < 700 else None
+            next_begin = state['step']*piece
+            following = piece_from_bundles(train, bundles, bundle_offsets, next_begin, min(next_begin+4096, read))
+            if len(following) > 1:                           # the text it is about to read: unseen, as validation
+                state['training_nll'] = float(-model.logp(following, np.arange(1, len(following))).mean())
+            state['best_validation_nll'] = min(state.get('best_validation_nll', state['validation_nll']), state['validation_nll'])
+            state.update(quantities(model, config))
+            if getattr(model.model, 'net', None) is not None:
                 # What the concepts of the network hold, on validation text, for the page
                 refresh_graph(model.model.net)
                 state['network_stopped'] = bool(model.network_done)
@@ -439,9 +439,8 @@ def run_training(root, identifier, stop_event=None):
                 if config.get('chat_probes'):
                     record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
                 last_save = time.monotonic()
-            # A step without a measure does not repeat the last one: the chart draws only what was measured.
-            row = {key: value for key, value in state.items() if key not in ('network_trace', 'network_races', 'network_graph', 'network_concepts')
-                   and (measured or key not in MEASURES)}
+            row = {key: value for key, value in state.items()
+                   if key not in ('network_trace', 'network_races', 'network_graph', 'network_concepts')}
             store.record(identifier, state['step'], row, progress=state)
         if state['step'] != saved_step:                          # paused between two saves: keep what was read
             model.judge(tune)
@@ -449,7 +448,7 @@ def run_training(root, identifier, stop_event=None):
             if getattr(model.model, 'net', None) is not None:
                 refresh_graph(model.model.net)
                 state['network_stopped'] = bool(model.network_done)
-            state['validation_nll'] = measure(model, judge)
+            state['validation_nll'] = measure(model, judge, kinds, state)
             state['validation_perplexity'] = math.exp(state['validation_nll'])
             state['best_validation_nll'] = min(state['best_validation_nll'], state['validation_nll'])
             previous = save(root_checkpoints, model, state, identity)
@@ -496,20 +495,27 @@ def generate(store, job, request, directory):
 def evaluate(store, job, request, directory, check):
     """The error on the test documents (never counted, never used to choose the weights)."""
     from .concept_lm import load
-    from .research_data import Blocks
+    from .corpus_data import Blocks
     model, state = load(directory)
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
     limit = int(request.get('test_batches', 32))
-    values, correct = [], 0
+    values, targets = [], []
     for index in blocks.evaluation_indices('test', limit):
         check()
         piece = np.asarray(blocks._block('test', index), np.int64)
         values.append(model.logp(piece, np.arange(1, len(piece))))
+        targets.append(piece[1:])
     every = np.concatenate(values)
     nll = float(-every.mean())
     quality = dict(nll=nll, perplexity=math.exp(nll) if nll < 700 else None, tokens=len(every), batches=len(values),
                    block_indices=blocks.evaluation_indices('test', limit), step=state['step'], concept_model=True)
+    tokenizer_path = folder/'tokenizer'
+    if tokenizer_path.exists():                                 # the error of text, images and videos, audio apart
+        from transformers import AutoTokenizer
+        from .media import error_by_kind, token_kinds
+        kinds = token_kinds(AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True))
+        quality['by_kind'] = error_by_kind(every, np.concatenate(targets), kinds)
     performance = []
     tokens = blocks.tokens['test']  # keep multi-GB test files memory-mapped
     for length in request.get('context_lengths', ()):
