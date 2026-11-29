@@ -30,8 +30,8 @@ def profile(cuda, size=None):
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
-                concept_max_dim=64, concept_max_layers=32, concept_max_heads=64, concept_max_concepts=1024, concept_start_dim=32,
-                concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16, concept_split_usage=80, concept_layer_usage=50)
+                concept_max_dim=32, concept_max_layers=0, concept_max_heads=1, concept_max_concepts=0, concept_start_dim=32,
+                concept_start_layers=1, concept_start_heads=1, concept_start_concepts=32, concept_split_usage=90, concept_layer_usage=90)
 
 
 def reading(progress):
@@ -342,10 +342,10 @@ def _concepts_used_tile(used, shape, threshold=0):
     """How many of its concepts each layer has in use (a concept counts when it holds at least a tenth of the share
     of a fair split, as the race of the concepts counts them), mean over the heads."""
     if not used:
-        return _tile('Concetti usati', '—', 'si misura sul testo di validazione, al prossimo salvataggio')
+        return _tile('Concetti usati', '—', 'si misura sul testo della decisione, come la gara')
     have = [concepts for _, concepts in (shape or {}).get('groups', [])]
     parts = [f'{u:.0f} di {have[i]}' if i < len(have) else f'{u:.0f}' for i, u in enumerate(used)]
-    note = 'concetti in uso per testa, strato per strato'
+    note = 'concetti in uso per testa, strato per strato, contati come la gara sullo stesso testo'
     if threshold and have:
         racing = [i + 1 for i, u in enumerate(used) if i < len(have) and u >= threshold / 100 * have[i]]
         note += (f' · la gara dei concetti parte dal {threshold}%: '
@@ -915,21 +915,21 @@ layout = html.Div([
                         className='text-muted d-block mb-2'),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza iniziale'), dbc.Input(id='lm-long-start-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati iniziali'), dbc.Input(id='lm-long-start-layers', type='number', value=2, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste iniziali'), dbc.Input(id='lm-long-start-heads', type='number', value=4, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali'), dbc.Input(id='lm-long-start-concepts', type='number', value=16, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati iniziali'), dbc.Input(id='lm-long-start-layers', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste iniziali'), dbc.Input(id='lm-long-start-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali'), dbc.Input(id='lm-long-start-concepts', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
              dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-max-dim', type='number', value=64, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-max-layers', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=64, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=1024, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-max-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-max-layers', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
-                                              dbc.Input(id='lm-long-split-usage', type='number', value=80, min=0, max=100, step=1),
+                                              dbc.Input(id='lm-long-split-usage', type='number', value=90, min=0, max=100, step=1),
                                               dbc.InputGroupText('%')]), md=6, className='mb-1'),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
-                                              dbc.Input(id='lm-long-layer-usage', type='number', value=50, min=0, max=100, step=1),
+                                              dbc.Input(id='lm-long-layer-usage', type='number', value=90, min=0, max=100, step=1),
                                               dbc.InputGroupText('% delle altre')]), md=6, className='mb-1')], className='mb-1'),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
                         "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
@@ -982,10 +982,10 @@ layout = html.Div([
                       dbc.Col(dbc.Button('Aggiungi in fondo alla coda', id='lm-long-add', outline=True, color='primary'), md=4)], className='mb-2'),
              dbc.Checkbox(id='lm-long-add-growth', value=True, label='Continua a far crescere il grafo di concetti sul nuovo testo', className='small mb-1'),
              dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-add-max-dim', type='number', value=64, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-add-max-layers', type='number', value=32, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-add-max-heads', type='number', value=64, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-add-max-concepts', type='number', value=1024, min=0, step=1)], size='sm'), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-add-max-dim', type='number', value=32, min=0, step=1)], size='sm'), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-add-max-layers', type='number', value=0, min=0, step=1)], size='sm'), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-add-max-heads', type='number', value=1, min=0, step=1)], size='sm'), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-add-max-concepts', type='number', value=0, min=0, step=1)], size='sm'), md=3, className='mb-1'),
              ], className='mb-2'),
              html.Small(f'Oppure un documento dal computer ({FORMATS}): viene caricato, convertito in testo e aggiunto in fondo alla coda scelta. '
                         'Usa il vocabolario della coda, imparato all\'avvio («0» = automatico dai dati senza tetto utente).', className='text-muted d-block'),

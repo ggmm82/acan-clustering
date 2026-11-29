@@ -285,6 +285,24 @@ class DirectionsTest(unittest.TestCase):
         np.testing.assert_allclose(restored.export().document(ids), old.document(ids), atol=1e-5)
         self.assertTrue(all(float(layer.content.detach().abs().max()) == 0. for layer in restored.layers))
 
+    def test_the_page_counts_the_concepts_in_use_as_the_race_does(self):
+        import torch
+        from acan.lm.concept_net_training import Network
+        from acan.lm.net_text import NetText
+        torch.manual_seed(0)
+        net = Network(config(heads=2, concepts=[8, 16]))
+        with torch.no_grad():
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * .3)
+        text = NetText(50, 49, 1 << 22, growth=True)
+        text._decide_docs = [np.random.default_rng(4).integers(0, 49, 120)]
+        race = text._concept_usage(net)                        # the share of the concepts in use the race looks at
+        used, gates = text.race_measures(net.export())         # what the page shows
+        self.assertEqual(used, [share * k for share, k in zip(race, (8, 16))])
+        self.assertEqual(gates, text._gates(net))
+        text._decide_docs = None
+        self.assertEqual(text.race_measures(net.export()), (None, None))
+
     def test_wider_more_groups_and_a_longer_window_read_as_before(self):
         import torch
         from acan.lm.concept_net_training import Network, output_groups

@@ -441,7 +441,8 @@ class GradualTabularEMTest(unittest.TestCase):
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
         from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
-        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16)
+        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16, concept_start_heads=4,
+                     concept_max_dim=64, concept_max_heads=0)
         self.assertEqual(validate_options(queue)['concept_start_dim'], 16)
         for bad in (-8, 128, 30):                                 # negative, above the ceiling, not divisible by the 4 heads
             with self.assertRaisesRegex(ValueError, 'arghezza iniziale'):
@@ -574,10 +575,10 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertGreater(d7[7], d7[9] * 3.)
         self.assertGreater(d9[9], d9[7] * 3.)
 
-        # 3. Automatic growth priorities and multi-view 320-concept pyramid start on real language vocabularies.
+        # 3. On real language vocabularies the network starts small (one layer, one head, 32 concepts) and grows by races.
         lang_growing = NetText(4096, 0, 1 << 22, growth=True)
         self.assertEqual((lang_growing.network['layers'], lang_growing.network['heads'], lang_growing.network['concepts']),
-                         (2, 4, [16, 16]))
+                         (1, 1, [32]))
         growing = NetText(32, 31, 1 << 22, growth=True,
                           limits=dict(max_dim=64, max_layers=0, max_heads=0, max_concepts=0))
         start_net = Network(dict(growing.network, vocabulary=32))

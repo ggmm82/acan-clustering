@@ -327,17 +327,21 @@ def run_training(root, identifier, stop_event=None):
         sample_docs = [p[:512] for p in tune[:8] if len(p) >= 2]
         quick_docs = [p[:256] for p in tune[:4] if len(p) >= 2]
 
-        def refresh_graph(net, dest=None, quick=False):
+        def refresh_graph(net, dest=None, quick=False, measurer=None):
             docs = quick_docs if quick else sample_docs
             if net is None or not docs:
                 return
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
-            # Concepts each level really uses (effective number, mean over its heads): kept step by step.
-            # Concepts each layer has in use (as the race of the concepts counts them), mean over its heads
-            target['concepts_used'] = [round(sum(layer['in_use']) / max(len(layer['in_use']), 1), 1)
-                                       for layer in target['network_concepts']]
-            target['layer_gates'] = [round(float(np.abs(net.p[f'layers.{i}.gate']).mean()), 3) for i in range(net.layers)]
+            # The concepts every layer has in use and the gates of the layers, measured as the races measure them: the
+            # same count on the same decision text, so the page shows what the next race will see
+            source = measurer if measurer is not None else model    # the copy that is learning knows the decision text
+            used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
+            if used is None:                                    # no decision text yet: the concepts of the validation text
+                used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
+                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+            target['concepts_used'] = [round(u, 1) for u in used]
+            target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
 
         model.device = state['device'] = device
@@ -387,10 +391,10 @@ def run_training(root, identifier, stop_event=None):
                 live_net = (grower.learner.network if grower is not None
                             and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0 else None)
                 if live_net is not None and (need_first or race_done or now_mono - last_live_graph[0] >= 20.):
-                    refresh_graph(live_net.export(), live_extra, quick=True)
+                    refresh_graph(live_net.export(), live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
                 elif need_first and getattr(getattr(updated, 'model', None), 'net', None) is not None:
-                    refresh_graph(updated.model.net, live_extra, quick=True)
+                    refresh_graph(updated.model.net, live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
                 store.update(identifier, progress=dict(state, **live_extra, structure=live, network_trace=list(updated.trace)))
 

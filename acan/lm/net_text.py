@@ -51,7 +51,7 @@ class NetText:
     # With growth: small synthetic vocabularies start minimal; full language vocabularies start with a multi-view pyramid
     GROWING = dict(dim=32, layers=1, heads=1, concepts=1, window=2,
                    grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
-    LANGUAGE_GROWING = dict(dim=32, layers=2, heads=4, concepts=[16, 16], window=1, view_window=16, cache=16,
+    LANGUAGE_GROWING = dict(dim=32, layers=1, heads=1, concepts=[32], window=1, view_window=16, cache=16,
                             grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
     KINDS = ("com'è", 'larghezza', 'strato', 'concetti', 'teste')
     MAX_ROUNDS = 4
@@ -173,15 +173,15 @@ class NetText:
         return before <= 0 or gates[-1] * 100 >= share * before
 
     def _concept_shares(self, network):
-        """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1).
-        None without decision text."""
+        """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1),
+        for the network that learns or for its numpy reading (ConceptNet). None without decision text."""
         docs = [np.asarray(doc[:512], np.int64) for doc in (getattr(self, '_decide_docs', None) or [])[:8] if len(doc) >= 2]
         if not docs:
             return None
         key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
         if getattr(self, '_shares_key', None) == key:
             return self._shares
-        net = network.export()
+        net = network if hasattr(network, 'p') else network.export()
         found = None
         for doc in docs:
             layers = []
@@ -205,6 +205,17 @@ class NetText:
             return None
         self._usage = [float((share >= .1 / share.shape[1]).mean()) for share in shares]
         return self._usage
+
+    def race_measures(self, net):
+        """What the races look at, for the page: the concepts every layer has in use (mean over its heads, counted as
+        the race of the concepts counts them, on the same decision text) and the gate of every layer. ``net`` is a
+        ConceptNet. (None, None) without decision text."""
+        shares = self._concept_shares(net)
+        if shares is None:
+            return None, None
+        used = [float((share >= .1 / share.shape[1]).sum(-1).mean()) for share in shares]
+        gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+        return used, gates
 
     # ---- learning ------------------------------------------------------------------------------------
     def _held(self, pieces, longest=1 << 30):

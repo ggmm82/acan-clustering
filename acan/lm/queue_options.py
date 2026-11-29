@@ -63,7 +63,7 @@ def validate_options(options):
             raise ValueError(f'{label}: 0 (automatico) oppure almeno {lo}.')
         if value and extra[ceiling] and value>extra[ceiling]:
             raise ValueError(f'{label}: non può superare il massimo.')
-    heads=extra['concept_start_heads'] or 4
+    heads=extra['concept_start_heads'] or 1
     if (start or 32)%heads:
         raise ValueError('La larghezza iniziale deve essere divisibile per le teste iniziali.')
     if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network_growth')):
