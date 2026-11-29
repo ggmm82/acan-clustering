@@ -1,8 +1,8 @@
-# ACAN 10 · Modello Algebrico Unificato a Concetti per Dati Tabulari e Linguaggio
+# ACAN 11 · Modello Algebrico Unificato a Concetti per Dati Tabulari e Linguaggio
 
 ## Matematica
 
-ACAN 10 formula l'apprendimento non supervisionato, predittivo e generativo — tanto su tabelle relazionali eterogenee quanto su sequenze simboliche di lunghezza arbitraria — all'interno di un'unica teoria probabilistica e geometrica fondata sulle **statistiche sufficienti additive di miscele esponenziali fattorizzate** e sul **gradiente naturale d'informazione di Fisher**.
+ACAN 11 formula l'apprendimento non supervisionato, predittivo e generativo — tanto su tabelle relazionali eterogenee quanto su sequenze simboliche di lunghezza arbitraria — all'interno di un'unica teoria probabilistica e geometrica fondata sulle **statistiche sufficienti additive di miscele esponenziali fattorizzate** e sul **gradiente naturale d'informazione di Fisher**.
 
 ---
 
@@ -54,7 +54,7 @@ Dato lo stato contestuale normalizzato $h_t \in \mathbb{R}^D$ prodotto dalla ret
 $$\log p(w_{t+1} = v \mid h_t) = \ell_v - \frac{\tau^2}{2}\,\|h_t - e_v\|_2^2 - \log Z(h_t) = \underbrace{\left(\ell_v - \frac{\tau^2}{2}\,\|e_v\|_2^2\right)}_{b_v} + \tau^2\,\langle h_t,\, e_v\rangle - \frac{\tau^2}{2}\,\|h_t\|_2^2 - \log Z(h_t)$$
 Poiché il termine $-\frac{\tau^2}{2}\|h_t\|_2^2$ è indipendente da $v$, esso si semplifica con la costante di normalizzazione $\log Z(h_t)$, unificando in un'unica identità geometrica l'immersione d'ingresso $e_v$ e la verosimiglianza generativa d'uscita.
 
-Quando il vocabolario $V$ è ampio (ad esempio $V = 32.000$), la valutazione diretta dei $V$ concetti richiederebbe $\mathcal{O}(V D)$ operazioni per posizione. A partire dai profili di informazione mutua puntuale positiva sulle co-occorrenze contestuali destre e sinistre, ACAN 10 ricava le coordinate distributive iniziali dei simboli e li raggruppa mediante iterazioni chiuse di Fisher-EM in **concetti lessicali semantici** (eventualmente suddivisi per fascia di frequenza quando superano la capienza massima per blocco), formando $G$ gruppi $\mathcal{G}_1, \dots, \mathcal{G}_G$ semanticamente omogenei. Ogni gruppo possiede una massa aggregata $\bar{\ell}_g = \log \sum_{v \in \mathcal{G}_g} \exp(\ell_v)$ e un baricentro ponderato:
+Quando il vocabolario $V$ è ampio (ad esempio $V = 32.000$), la valutazione diretta dei $V$ concetti richiederebbe $\mathcal{O}(V D)$ operazioni per posizione. A partire dai profili di informazione mutua puntuale positiva sulle co-occorrenze contestuali destre e sinistre, ACAN 11 ricava le coordinate distributive iniziali dei simboli e li raggruppa mediante iterazioni chiuse di Fisher-EM in **concetti lessicali semantici** (eventualmente suddivisi per fascia di frequenza quando superano la capienza massima per blocco), formando $G$ gruppi $\mathcal{G}_1, \dots, \mathcal{G}_G$ semanticamente omogenei. Ogni gruppo possiede una massa aggregata $\bar{\ell}_g = \log \sum_{v \in \mathcal{G}_g} \exp(\ell_v)$ e un baricentro ponderato:
 $$\bar{e}_g = \sum_{v \in \mathcal{G}_g} \frac{\exp(\ell_v)}{\exp(\bar{\ell}_g)}\,e_v \in \mathbb{R}^D$$
 La probabilità del simbolo successivo si fattorizza in modo esatto in due scelte di complessità $\mathcal{O}(\sqrt{V}\,D)$ ciascuna — prima il concetto lessicale $g(v)$, poi il simbolo specifico all'interno del solo gruppo osservato:
 $$\log p(v \mid h_t) = \log p\big(g(v) \mid h_t\big) + \log p\big(v \;\big|\; g(v),\, h_t\big)$$
@@ -114,7 +114,7 @@ $$S_k^{(t+1)} = (1 - \rho_t)\,S_k^{(t)} + \rho_t\,\widehat{S}_k(B_t)$$
 
 Questa unica legge governa l'intero sistema:
 - **Regime batch esatto ($\rho_t = 1$, apprendimento tabulare e lessicale):** sostituendo $\rho_t = 1$ si ottiene $S_k^{(t+1)} = \widehat{S}_k(X)$, ossia il passo di massimizzazione esatta di Expectation-Maximization su tabelle intere o suddivise in blocchi additivi e sulla formazione dei concetti lessicali, con aumento monotono garantito della log-verosimiglianza marginale $\mathcal{L}(\theta^{(t+1)}) \ge \mathcal{L}(\theta^{(t)})$.
-- **Regime stocastico accoppiato ($0 < \rho_t < 1$, apprendimento generativo profondo):** sulle sequenze lunghe, dove le coordinate residualizzate $(q_{t,h}^{(\ell)}, k_{t,h}^{(\ell)})$ dipendono dalle rappresentazioni sottostanti, ad ogni mini-lotto $B_t$ ACAN 10 esegue congiuntamente:
+- **Regime stocastico accoppiato ($0 < \rho_t < 1$, apprendimento generativo profondo):** sulle sequenze lunghe, dove le coordinate residualizzate $(q_{t,h}^{(\ell)}, k_{t,h}^{(\ell)})$ dipendono dalle rappresentazioni sottostanti, ad ogni mini-lotto $B_t$ ACAN 11 esegue congiuntamente:
   1. un passo del primo ordine precondizionato (con tasso di apprendimento $\eta_t$ governato da riscaldamento lineare iniziale e decadimento di Robbins-Monro $\eta_t = \eta_0 \min(1, t/T_w)\,\max(\eta_{\min}, (1 + \max(0, t-T_w)/T_0)^{-1/2})$) sulle viste $(W_Q, W_K, W_V, \beta_h)$, sui centri, sulle dispersioni e sui contenuti dei concetti e sui concetti del vocabolario, guidato dal gradiente analitico esatto della log-verosimiglianza causale $-\sum_{t} \log p(w_{t+1} \mid h_{1:t})$;
   2. un passo chiuso di gradiente naturale di Fisher $S_k^{(t+1)} = (1 - \rho_t)S_k^{(t)} + \rho_t \widehat{S}_k(B_t)$ accumulato direttamente sulle appartenenze di ciascun livello con passo accoppiato alla medesima scala del gradiente ($\rho_t = \min(\rho_{\max},\, \beta\,\eta_t)$, $\beta = \frac{1}{2}$, per $K_\ell \ge 2$), in modo che l'adattamento metrico delle masse, dei centri e delle dispersioni mantenga centinaia o migliaia di concetti e sotto-concetti ben distribuiti sulla varietà dei residui senza collassi degeneri;
   3. un decadimento regolarizzativo selettivo applicato esclusivamente alle mappe lineari proiettive attive (escludendo masse a priori, dispersioni, profili posizionali $\beta_h$, normalizzazioni, valvole residue e proiezioni d'interrogazione/chiave finché $K_\ell = 1$).
@@ -123,7 +123,7 @@ Questa unica legge governa l'intero sistema:
 
 ### 5 · Morfogenesi strutturale guidata dai dati: agglomerazione e raffinamento concettuale
 
-ACAN 10 non richiede di fissare arbitrariamente il numero di concetti: in entrambi i domini la gerarchia concettuale emerge dai dati tramite operatori che rispettano la geometria della verosimiglianza.
+ACAN 11 non richiede di fissare arbitrariamente il numero di concetti: in entrambi i domini la gerarchia concettuale emerge dai dati tramite operatori che rispettano la geometria della verosimiglianza.
 
 1. **Riduzione gerarchica e convalida analitica leave-one-out (dominio tabulare):**
    - A partire da una sovra-partizione fine, ad ogni scala vengono fusi i concetti affini sommando direttamente le loro statistiche sufficienti ($\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$) e rifinendo la partizione con $\rho = 1$.
@@ -180,7 +180,7 @@ Infine, quando il numero di esempi disponibili $n$ è piccolo rispetto a un elev
 
 ## Informatica
 
-ACAN 10 realizza la teoria matematica precedente in un'architettura software modulare progettata per operare in modo affidabile sia su normali processori multicore (CPU) sia su acceleratori vettoriali (GPU), garantendo riprendibilità transazionale, memoria controllata e inferenza autonoma leggera.
+ACAN 11 realizza la teoria matematica precedente in un'architettura software modulare progettata per operare in modo affidabile sia su normali processori multicore (CPU) sia su acceleratori vettoriali (GPU), garantendo riprendibilità transazionale, memoria controllata e inferenza autonoma leggera.
 
 ---
 
@@ -251,7 +251,7 @@ In fase di generazione e di interrogazione tramite API, il modello opera attrave
 
 Indicando con $n$ il numero di righe e $m$ il numero di colonne di una tabella, e per il modello sequenziale con $T$ la lunghezza del documento, $D$ la dimensione compatta delle coordinate ($32 \le D \le 64$), $L$ il numero di livelli concettuali, $H$ il numero di teste di attenzione ($d$ coordinate per testa), $K$ i concetti per testa ($F \le 32$ famiglie della memoria), $W_{\mathrm{vista}}$ la finestra prospettica locale, $V$ la cardinalità del vocabolario ($S \approx \lceil\sqrt{V}\rceil$) e $N_b$ il numero di simboli in un mini-lotto:
 
-| Operazione | Dominio tabulare ($n$ righe, $m$ attributi) | Dominio generativo a concetti ACAN 10 (zero $K^2$) | Attenzione densa quadratica standard |
+| Operazione | Dominio tabulare ($n$ righe, $m$ attributi) | Dominio generativo a concetti ACAN 11 (zero $K^2$) | Attenzione densa quadratica standard |
 |---|---|---|---|
 | Apprendimento per epoca / lotto | $\mathcal{O}(n K m)$ (somme sufficienti esatte, $\rho = 1$) | $\mathcal{O}\!\big(N_b(L D^2 + L W_{\mathrm{vista}} D + L H K\,d + S D) + G_{\mathrm{attivi}} S D\big)$ | $\mathcal{O}\!\big(N_b(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})\big)$ |
 | Selezione della struttura | Convalida leave-one-out analitica in $\mathcal{O}(n K m)$ | Candidati quasi-isometrici sull'intero pezzo nuovo (regola 1-SE) | Ricerca esterna con riaddestramenti completi |
@@ -260,11 +260,11 @@ Indicando con $n$ il numero di righe e $m$ il numero di colonne di una tabella, 
 
 ---
 
-### 6 · Caratterizzazione sperimentale della versione 10
+### 6 · Caratterizzazione sperimentale della versione 11
 
 #### 6.1 · Apprendimento tabulare continuo, graduale e generativo sequenziale
 
-La tabella seguente riassume l'accuratezza predittiva fuori campione (media su partizioni indipendenti 80/20) ottenuta da ACAN 10 sui benchmark relazionali classici in tre regimi della medesima algebra: aggiornamento esatto $\rho = 1$, aggiornamento graduale $\rho = 0{,}5$ e codifica sequenziale simbolica letta dalla rete generativa a concetti con pesatura bilanciata del bersaglio ($w_y = m - 1$):
+La tabella seguente riassume l'accuratezza predittiva fuori campione (media su partizioni indipendenti 80/20) ottenuta da ACAN 11 sui benchmark relazionali classici in tre regimi della medesima algebra: aggiornamento esatto $\rho = 1$, aggiornamento graduale $\rho = 0{,}5$ e codifica sequenziale simbolica letta dalla rete generativa a concetti con pesatura bilanciata del bersaglio ($w_y = m - 1$):
 
 | Dataset | Osservazioni / attributi | Valutazione multi-split standard ($\rho = 1$) | Regime continuo esatto ($\rho = 1$) | Regime continuo graduale ($\rho = 0{,}5$) | Regime generativo sequenziale |
 |---|---:|---:|---:|---:|---:|
