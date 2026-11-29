@@ -47,12 +47,12 @@ class NetCursor:
 
 class NetText:
     NETWORK = dict(dim=32, layers=3, heads=4, concepts=[16, 16, 16], window=1, view_window=16, cache=16,
-                   grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
+                   grouped=True, sentinel=True)
     # With growth: small synthetic vocabularies start minimal; full language vocabularies start with a multi-view pyramid
     GROWING = dict(dim=32, layers=1, heads=1, concepts=1, window=2,
-                   grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
+                   grouped=True, sentinel=True)
     LANGUAGE_GROWING = dict(dim=32, layers=1, heads=1, concepts=[32], window=1, view_window=16, cache=16,
-                            grouped=True, tabular_hierarchy=True, linear_concepts=True, sentinel=True)
+                            grouped=True, sentinel=True)
     KINDS = ("com'è", 'larghezza', 'strato', 'concetti', 'teste')
     MAX_ROUNDS = 4
 
@@ -454,9 +454,6 @@ class NetText:
         else:
             batch = min(grower.batch, max(1, size // 64) if size >= 16384 else max(1, math.isqrt(size)))
         warmup = base.warmup if grower.learned else min(base.warmup, max(1, -(-size // batch)))
-        for layer in layers:                                     # a layer of a single concept: where to split it, from the text
-            if layer is not None and base.network.layers[layer].g.shape[1] == 1:
-                base.network.concepts_to_split(layer, docs)
         labels = [f'concetti · strato {layer + 1}' if kind == 'concetti' else kind for kind, layer in zip(kinds, layers)]
         results, trials = [], []
         w = getattr(self, 'weight', None)
@@ -791,7 +788,7 @@ class NetText:
         if net is not None:
             text.model = SimpleNamespace(net=net, tables={})
             text.network = {k: net.config[k] for k in ('dim', 'layers', 'heads', 'concepts', 'window', 'view_window',
-                                                       'grouped', 'tabular_hierarchy', 'pure_concepts', 'cache',
+                                                       'grouped', 'cache',
                                                        'sentinel', 'res_var_div')
                             if k in net.config}
         return text

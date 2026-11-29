@@ -1209,8 +1209,10 @@ def register(app):
                         concept_start_layers=max(0, int(start_layers or 0)),
                         concept_start_heads=max(0, int(start_heads or 0)),
                         concept_start_concepts=max(0, int(start_concepts or 0)),
-                        concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None else 80))),
-                        concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None else 50))),
+                        concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None
+                                                                else profile(cuda)['concept_split_usage']))),
+                        concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None
+                                                                else profile(cuda)['concept_layer_usage']))),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)
@@ -1285,8 +1287,10 @@ def register(app):
             payload = dict(concept_network_growth=bool(grows), concept_growth_kinds=list(kinds or []),
                            concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
                            concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
-                           concept_split_usage=max(0, min(100, int(split_usage or 0))),
-                           concept_layer_usage=max(0, min(100, int(layer_usage or 0))))
+                           concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None
+                                                                   else profile(False)['concept_split_usage']))),
+                           concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None
+                                                                   else profile(False)['concept_layer_usage']))))
             result = backend(workspace, f'/queues/{queue}/growth', 'POST', payload)
             texts = '1 testo' if result['changed'] == 1 else f"{result['changed']} testi"
             return (f"Applicato a {texts} della coda: vale dal prossimo pezzo." if result['changed']

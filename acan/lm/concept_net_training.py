@@ -154,90 +154,42 @@ def causal_read(weight, t, v, chunk):
 
 
 class ConceptAttention(nn.Module):
-    def __init__(self, dim, heads, concepts, window, head_dim=None, prev_concepts=0,
-                 pure_concepts=False, tabular=True, linear_concepts=True, subconcept_top_m=4,
-                 view_window=32, res_var_div=1., families=None):
+    def __init__(self, dim, heads, concepts, window, head_dim=None, view_window=32, res_var_div=1., families=None):
         super().__init__()
         self.families = int(families or concepts)          # the families the memory of the document keeps
         self.h, self.d = heads, int(head_dim or max(1, dim // max(heads, 1)))
-        self.pure_concepts = bool(pure_concepts)
-        self.tabular = bool(tabular)
-        self.linear_concepts = bool(linear_concepts) and self.tabular
-        self.subconcept_top_m = int(subconcept_top_m)
         self.view_window = max(1, int(view_window))
         self.res_var_div = float(res_var_div)
         self.g = nn.Parameter(torch.randn(heads, concepts, self.d) * .5)
         self.log_s = nn.Parameter(torch.zeros(heads, concepts, self.d))
         self.log_c = nn.Parameter(torch.zeros(heads, concepts))
-        if self.linear_concepts:
-            self.register_parameter('parent', None)
-            self.register_parameter('A', None)
-        else:
-            if prev_concepts > 0:
-                self.parent = nn.Parameter(torch.zeros(heads, prev_concepts, concepts))
-            else:
-                self.register_parameter('parent', None)
-            eye = torch.eye(concepts).unsqueeze(0).expand(heads, -1, -1).clone() if concepts > 1 else torch.zeros(heads, 1, 1)
-            self.A = nn.Parameter(1.5 * eye)
         self.query = nn.Linear(dim, heads * self.d, bias=False)
         self.value = nn.Linear(dim, heads * self.d, bias=False)
-        if self.tabular:
-            self.key = nn.Linear(dim, heads * self.d, bias=False)
-            slope = torch.linspace(-1.5, 0., self.view_window).unsqueeze(0).repeat(heads, 1)
-            self.pos_bias = nn.Parameter(slope)
-            out_in = 3 * heads * self.d + dim
-        else:
-            self.register_parameter('key', None)
-            self.register_parameter('pos_bias', None)
-            out_in = heads * self.d if self.pure_concepts else heads * self.d + dim
+        self.key = nn.Linear(dim, heads * self.d, bias=False)
+        slope = torch.linspace(-1.5, 0., self.view_window).unsqueeze(0).repeat(heads, 1)
+        self.pos_bias = nn.Parameter(slope)
+        out_in = 3 * heads * self.d + dim
         self.write = nn.Parameter(torch.zeros(heads, dim))  # one content-dependent write strength per head
         # What every concept adds to the state of the positions that belong to it, weighted by how much they belong: a
         # concept is then a content and not only an address, and the two halves of a split concept can come to mean two
         # different things. It starts at zero, so a network without it reads as before.
-        if self.tabular:
-            self.content = nn.Parameter(torch.zeros(heads, concepts, dim))
-        else:
-            self.register_parameter('content', None)
+        self.content = nn.Parameter(torch.zeros(heads, concepts, dim))
         self.near = nn.Parameter(torch.randn(window, dim, dim) * .02)
         self.out = nn.Linear(out_in, dim)
-        if self.tabular:
-            with torch.no_grad():
-                self.out.weight[:, 2 * heads * self.d:3 * heads * self.d].zero_()
+        with torch.no_grad():
+            self.out.weight[:, 2 * heads * self.d:3 * heads * self.d].zero_()
         self.norm1, self.norm2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
         # how open the layer is: an existing layer is open (1); a layer just added starts closed (0) and opens by gradient.
         self.gate = nn.Parameter(torch.ones(()))
         self.window = window
-        self.chunk = 128 if self.linear_concepts else 64
+        self.chunk = 128
         self._em_stats = None
-
-    def _local(self, h):
-        if not self.pure_concepts or self.tabular:
-            return h
-        T = h.shape[1]
-        return h + sum(F.pad(h, (0, 0, w, 0))[:, :T] @ self.near[w - 1] for w in range(1, self.window + 1))
-
-    def _logits(self, q, t_prev=None):
-        logits = memberships_logits(q, self.g, self.log_s, self.log_c)
-        if self.parent is not None and t_prev is not None and t_prev.shape[-2:] == (self.h, self.parent.shape[1]):
-            lift = torch.einsum('bthp,hpk->bthk', t_prev, torch.exp(self.parent.clamp(-10., 10.)))
-            logits = logits + torch.log(lift.clamp_min(1e-12))
-        return logits
 
     def _above_stats(self, t_prob):
         g_bar = torch.einsum('...hk,hkd->...hd', t_prob, self.g)
         var = torch.einsum('...hk,hkd->...hd', t_prob, torch.exp(2. * self.log_s) / self.res_var_div)
         s_bar = torch.sqrt(var + 1e-4)
         return g_bar, s_bar
-
-    def query_state(self, h, prev_ctx=None):
-        B, T, _ = h.shape
-        if self.tabular:
-            h_norm = self.norm1(h)
-            q0 = self.query(h_norm).view(B, T, self.h, self.d)
-            if prev_ctx is not None and prev_ctx[0].shape[-2:] == (self.h, self.d):
-                return q0 + (prev_ctx[0] - prev_ctx[1]) / prev_ctx[2]
-            return q0
-        return self.query(self._local(h)).view(B, T, self.h, self.d)
 
     def _view_read(self, q0, k, v, mask):
         B, T, H, d = q0.shape
@@ -297,69 +249,32 @@ class ConceptAttention(nn.Module):
     def forward(self, h, mask, prev_ctx=None, return_context=False):
         B, T, D = h.shape
         near = sum(F.pad(h, (0, 0, w, 0))[:, :T] @ self.near[w - 1] for w in range(1, self.window + 1))
-        if self.linear_concepts:
-            H, d, K = self.h, self.d, self.g.shape[1]
-            h_norm = self.norm1(h)
-            w_qkv = torch.cat([self.query.weight, self.key.weight, self.value.weight], 0)
-            q0, k0, v = F.linear(h_norm, w_qkv).view(B, T, 3, H, d).unbind(2)
-            q = q0 + (prev_ctx[0] - prev_ctx[1]) / prev_ctx[2] if (prev_ctx is not None and prev_ctx[0].shape[-2:] == (H, d)) else q0
-            direction = F.normalize(h, dim=-1) * math.sqrt(D)
-            strength = .5 + torch.sigmoid(F.linear(direction, self.write))
-            # every position belongs to every concept (the posterior over all of them): it gives the prototype, the
-            # residual for the layer below and the content; the memory of the document keeps one sum per family of
-            # concepts (a family: consecutive concepts, the children of one concept of before; every concept while
-            # the layer has few), so a split leaves the memory as it was.
-            t_prob = torch.softmax(memberships_logits(q, self.g, self.log_s, self.log_c), -1)
-            t = t_prob * mask[:, :, None, None]
-            if self.training:
-                self._record_em_dense(q, t, mask)
-            t_mem = t.view(B, T, H, self.families, K // self.families).sum(-1) if self.families < K and K % self.families == 0 else t
-            written = t_mem * strength[..., None]
-            mass = torch.cumsum(written, 1) + 1e-6
-            read = causal_read(t_mem / mass, written, v, self.chunk).reshape(B, T, H * d)
-            g_bar, s_bar = self._above_stats(t_prob)
-            added = torch.einsum('bthk,hkD->btD', t, self.content)
-            view = self._view_read(q0, k0, v, mask).reshape(B, T, H * d)
-            proto = (g_bar * mask[:, :, None, None]).reshape(B, T, H * d)
-            delta = self.norm2(self.out(torch.cat([read, view, proto, near], -1)))
-            out_h = h + self.gate * (delta + added)
-            return (out_h, (q, g_bar, s_bar, None)) if return_context else out_h
-
-        t_prev = prev_ctx[3] if prev_ctx is not None else None
-        if self.tabular:
-            h_norm = self.norm1(h)
-            q0 = self.query(h_norm).view(B, T, self.h, self.d)
-            k = self.key(h_norm).view(B, T, self.h, self.d)
-            v = self.value(h_norm).view(B, T, self.h, self.d)
-            if prev_ctx is not None and prev_ctx[0].shape[-2:] == (self.h, self.d):
-                q = q0 + (prev_ctx[0] - prev_ctx[1]) / prev_ctx[2]
-            else:
-                q = q0
-        else:
-            h_in = h + near if self.pure_concepts else h
-            q = self.query(h_in).view(B, T, self.h, self.d)
-            v = self.value(h_in).view(B, T, self.h, self.d)
-        t_prob = torch.softmax(self._logits(q, t_prev), -1)
+        H, d, K = self.h, self.d, self.g.shape[1]
+        h_norm = self.norm1(h)
+        w_qkv = torch.cat([self.query.weight, self.key.weight, self.value.weight], 0)
+        q0, k0, v = F.linear(h_norm, w_qkv).view(B, T, 3, H, d).unbind(2)
+        q = q0 + (prev_ctx[0] - prev_ctx[1]) / prev_ctx[2] if (prev_ctx is not None and prev_ctx[0].shape[-2:] == (H, d)) else q0
+        direction = F.normalize(h, dim=-1) * math.sqrt(D)
+        strength = .5 + torch.sigmoid(F.linear(direction, self.write))
+        # every position belongs to every concept (the posterior over all of them): it gives the prototype, the
+        # residual for the layer below and the content; the memory of the document keeps one sum per family of
+        # concepts (a family: consecutive concepts, the children of one concept of before; every concept while
+        # the layer has few), so a split leaves the memory as it was.
+        t_prob = torch.softmax(memberships_logits(q, self.g, self.log_s, self.log_c), -1)
         t = t_prob * mask[:, :, None, None]
         if self.training:
             self._record_em_dense(q, t, mask)
-        direction = F.normalize(h, dim=-1) * math.sqrt(D)
-        strength = .5 + torch.sigmoid(F.linear(direction, self.write))
-        written = t * strength[..., None]
+        t_mem = t.view(B, T, H, self.families, K // self.families).sum(-1) if self.families < K and K % self.families == 0 else t
+        written = t_mem * strength[..., None]
         mass = torch.cumsum(written, 1) + 1e-6
-        weight = torch.einsum('bthk,hkj->bthj', t, torch.softmax(self.A, -1)) / mass
-        read = causal_read(weight, written, v, self.chunk).reshape(B, T, self.h * self.d)
+        read = causal_read(t_mem / mass, written, v, self.chunk).reshape(B, T, H * d)
         g_bar, s_bar = self._above_stats(t_prob)
-        if self.tabular:
-            view = self._view_read(q0, k, v, mask).reshape(B, T, self.h * self.d)
-            proto = (g_bar * mask[:, :, None, None]).reshape(B, T, self.h * self.d)
-            delta = self.norm2(self.out(torch.cat([read, view, proto, near], -1)))
-            out_h = h + self.gate * (delta + torch.einsum('bthk,hkD->btD', t, self.content))
-        else:
-            out_proj = self.out(read) if self.pure_concepts else self.out(torch.cat([read, near], -1))
-            new = self.norm2(self.norm1(h + out_proj))
-            out_h = h + self.gate * (new - h)
-        return (out_h, (q, g_bar, s_bar, t_prob)) if return_context else out_h
+        added = torch.einsum('bthk,hkD->btD', t, self.content)
+        view = self._view_read(q0, k0, v, mask).reshape(B, T, H * d)
+        proto = (g_bar * mask[:, :, None, None]).reshape(B, T, H * d)
+        delta = self.norm2(self.out(torch.cat([read, view, proto, near], -1)))
+        out_h = h + self.gate * (delta + added)
+        return (out_h, (q, g_bar, s_bar, None)) if return_context else out_h
 
 
 class Network(nn.Module):
@@ -380,24 +295,18 @@ class Network(nn.Module):
         concepts = config['concepts'] if isinstance(config['concepts'], list) else [config['concepts']] * config['layers']
         self.config['concepts'] = list(concepts)
         self.config.setdefault('head_dim', max(1, dim // max(int(config['heads']), 1)))
-        tabular = bool(config.get('tabular_hierarchy', True))
-        pure = bool(config.get('pure_concepts', False)) and not tabular
-        linear_concepts = bool(config.get('linear_concepts', True)) and tabular
-        subconcept_top_m = int(config.get('subconcept_top_m', 4))
-        default_view = int(config['window']) if (pure or config.get('cache', dim) == 0) else 24
+        default_view = int(config['window']) if config.get('cache', dim) == 0 else 24
         view_window = max(1, int(config.get('view_window', default_view)))
         res_var_div = float(config.get('res_var_div', 1.))
-        self.config.update(tabular_hierarchy=tabular, pure_concepts=pure, linear_concepts=linear_concepts,
-                           subconcept_top_m=subconcept_top_m, view_window=view_window, res_var_div=res_var_div)
+        for retired in ('tabular_hierarchy', 'pure_concepts', 'linear_concepts', 'subconcept_top_m'):
+            self.config.pop(retired, None)                    # older architectures, no longer part of the network
+        self.config.update(view_window=view_window, res_var_div=res_var_div)
         families = config.get('families')
         self.config['families'] = [int(families[i]) if families and i < len(families) and families[i] else start_families(k)
                                    for i, k in enumerate(concepts)]
         self.layers = nn.ModuleList([
             ConceptAttention(dim, config['heads'], k, config['window'], self.config['head_dim'],
-                             prev_concepts=(concepts[idx - 1] if idx > 0 else 0),
-                             pure_concepts=pure, tabular=tabular, linear_concepts=linear_concepts,
-                             subconcept_top_m=subconcept_top_m, view_window=view_window, res_var_div=res_var_div,
-                             families=self.config['families'][idx])
+                             view_window=view_window, res_var_div=res_var_div, families=self.config['families'][idx])
             for idx, k in enumerate(concepts)
         ])
         self.final = nn.Linear(dim, dim)
@@ -405,7 +314,7 @@ class Network(nn.Module):
         # the token that followed it; a position reads the tokens that followed the addresses most like its own. One
         # more address, "none is like mine" (its likeness learned from the state), stands for the reading of the
         # network: the memory counts only as far as some address is more alike than that one.
-        self.config.setdefault('cache', 0 if pure else min(dim, 16 if linear_concepts else dim))
+        self.config.setdefault('cache', min(dim, 16))
         self.config.setdefault('sentinel', True)
         c = self.config['cache']
         if c:
@@ -493,229 +402,49 @@ class Network(nn.Module):
     # ---- growth: a bigger network that reads exactly as the smaller one did -----------------------------------------
     def split_concepts(self, i, scale=.16):
         """Every concept of layer i becomes two with half the mass each, moment-matched around the parent so the reading
-        at step zero stays nearly identical while narrower dispersions and antipodal shifts pull the two halves apart."""
+        at step zero stays nearly identical while narrower dispersions and antipodal shifts pull the two halves apart.
+        The two children are consecutive (2k, 2k+1): each family keeps exactly its mass, mean and total variance."""
         layer = self.layers[i]
-        was_single = layer.g.shape[1] == 1
         with torch.no_grad():
-            base_g, base_log_s = layer.g, layer.log_s
-            if was_single and scale and getattr(layer, '_k1_stats', None) is not None:
-                mean_q, log_std_q = layer._k1_stats
-                base_g = mean_q.to(device=self.device, dtype=layer.g.dtype).unsqueeze(1).clone()
-                base_log_s = log_std_q.to(device=self.device, dtype=layer.log_s.dtype).unsqueeze(1).clone()
-            K = base_g.shape[1]
+            K = layer.g.shape[1]
             if scale:
                 step = float(scale) / math.sqrt(max(layer.d, 1))
-                u = (torch.randn_like(base_g) * step).clamp(-.45, .45)
-                e = u * torch.exp(base_log_s)
-                child_log_s = base_log_s + .5 * torch.log1p(-u.square())
+                u = (torch.randn_like(layer.g) * step).clamp(-.45, .45)
+                e = u * torch.exp(layer.log_s)
+                child_log_s = layer.log_s + .5 * torch.log1p(-u.square())
             else:
-                e = torch.zeros_like(base_g)
-                child_log_s = base_log_s
-            if layer.A is None:
-                # Interleave children (2k, 2k+1) so each macro-cluster preserves exact mass, mean, and total variance!
-                g = torch.stack([base_g + e, base_g - e], dim=2).reshape(layer.h, 2 * K, layer.d)
-                content = None if layer.content is None else \
-                    torch.stack([layer.content, layer.content], dim=2).reshape(layer.h, 2 * K, -1)
-                log_s = torch.stack([child_log_s, child_log_s], dim=2).reshape(layer.h, 2 * K, layer.d)
-                log_c = torch.stack([layer.log_c, layer.log_c], dim=2).reshape(layer.h, 2 * K) - math.log(2)
-                A = new_parent = next_parent = None
-            else:
-                g = torch.cat([base_g + e, base_g - e], 1)
-                content = None if layer.content is None else torch.cat([layer.content, layer.content], 1)
-                log_s = torch.cat([child_log_s, child_log_s], 1)
-                log_c = torch.cat([layer.log_c, layer.log_c], 1) - math.log(2)
-                A = torch.cat([torch.cat([layer.A, layer.A], 2)] * 2, 1) - math.log(2)
-                if scale:
-                    p_self = .5 + min(.5 * float(scale), .12)
-                    idx = torch.arange(K, device=self.device)
-                    stay, cross = math.log(2. * p_self), math.log(2. * (1. - p_self))
-                    A[:, idx, idx] += stay
-                    A[:, idx + K, idx + K] += stay
-                    A[:, idx, idx + K] += cross
-                    A[:, idx + K, idx] += cross
-                new_parent = None
-                if layer.parent is not None:
-                    p_eps = torch.randn_like(layer.parent) * (float(scale) * .04) if scale else 0.
-                    new_parent = torch.cat([layer.parent + p_eps, layer.parent - p_eps], 2)
-                next_parent = None
-                if i + 1 < len(self.layers) and self.layers[i + 1].parent is not None:
-                    nxt_p = self.layers[i + 1].parent
-                    next_parent = torch.cat([nxt_p, nxt_p], 1)
-        layer.g, layer.log_s, layer.log_c = (nn.Parameter(x.contiguous()) for x in (g, log_s, log_c))
-        if content is not None:
-            layer.content = nn.Parameter(content.contiguous())
-        if A is not None:
-            layer.A = nn.Parameter(A.contiguous())
-        if new_parent is not None:
-            layer.parent = nn.Parameter(new_parent.contiguous())
-        if next_parent is not None:
-            self.layers[i + 1].parent = nn.Parameter(next_parent.contiguous())
-            if scale:
-                self.layers[i + 1]._parent_boost = True
+                e = torch.zeros_like(layer.g)
+                child_log_s = layer.log_s
+            g = torch.stack([layer.g + e, layer.g - e], dim=2).reshape(layer.h, 2 * K, layer.d)
+            content = torch.stack([layer.content, layer.content], dim=2).reshape(layer.h, 2 * K, -1)
+            log_s = torch.stack([child_log_s, child_log_s], dim=2).reshape(layer.h, 2 * K, layer.d)
+            log_c = torch.stack([layer.log_c, layer.log_c], dim=2).reshape(layer.h, 2 * K) - math.log(2)
+        layer.g, layer.log_s, layer.log_c, layer.content = (nn.Parameter(x.contiguous()) for x in (g, log_s, log_c, content))
         if scale:
             layer._awakened = True
         layer.families = split_families(K, layer.families)
         self.config['families'][i] = layer.families
         self.config['concepts'][i] = int(g.shape[1])
 
-    def split_one(self, layer_index, selected, noise=.06):
-        """Split one concept per head in a single layer, preserving its mass and attention."""
-        layer = self.layers[layer_index]
-        prefix = f'layers.{layer_index}.'
-        next_prefix = f'layers.{layer_index + 1}.'
-        with torch.no_grad():
-            raw = dict(layer.state_dict(prefix=prefix))
-            if layer_index + 1 < len(self.layers) and self.layers[layer_index + 1].parent is not None:
-                raw[next_prefix + 'parent'] = self.layers[layer_index + 1].parent.detach().clone()
-            if layer.g.shape[1] == 1 and noise and getattr(layer, '_k1_stats', None) is not None:
-                mean_q, log_std_q = layer._k1_stats
-                raw[prefix+'g'] = mean_q.to(device=self.device, dtype=layer.g.dtype).unsqueeze(1).clone()
-                raw[prefix+'log_s'] = log_std_q.to(device=self.device, dtype=layer.log_s.dtype).unsqueeze(1).clone()
-            values = self._copy_split(raw, layer_index, selected)
-            heads = torch.arange(layer.h, device=self.device)
-            mass = torch.zeros_like(values[prefix+'log_c'])
-            mass[heads, selected] = mass[:, -1] = math.log(2)
-            values[prefix+'log_c'] -= mass
-            if prefix + 'A' in values:
-                values[prefix+'A'] -= mass[:, None, :]
-            if noise:
-                scale = values[prefix+'log_s'][heads, selected].exp()
-                offset = torch.randn_like(values[prefix+'g'][heads, selected]) * scale * noise
-                values[prefix+'g'][heads, selected] += offset
-                values[prefix+'g'][:, -1] -= offset
-                values[prefix+'log_s'][heads, selected] -= .15
-                values[prefix+'log_s'][:, -1] -= .15
-                if prefix + 'A' in values:
-                    nudge = min(float(noise) * 4., .25)
-                    values[prefix+'A'][heads, selected, selected] += nudge
-                    values[prefix+'A'][heads, selected, -1] -= nudge
-                    values[prefix+'A'][heads, -1, -1] += nudge
-                    values[prefix+'A'][heads, -1, selected] -= nudge
-        was_single = layer.g.shape[1] == 1
-        for name in ('g', 'log_s', 'log_c', 'content'):
-            if prefix + name in values:
-                setattr(layer, name, nn.Parameter(values[prefix+name].contiguous()))
-        if layer.A is not None and prefix + 'A' in values:
-            layer.A = nn.Parameter(values[prefix+'A'].contiguous())
-        if layer.parent is not None and prefix + 'parent' in values:
-            layer.parent = nn.Parameter(values[prefix + 'parent'].contiguous())
-        if layer_index + 1 < len(self.layers) and next_prefix + 'parent' in values:
-            self.layers[layer_index + 1].parent = nn.Parameter(values[next_prefix + 'parent'].contiguous())
-        if was_single and noise:
-            layer._awakened = True
-        if layer.families == layer.g.shape[1] - 1:              # a layer that kept every concept: the new one too
-            layer.families += 1
-            self.config['families'][layer_index] = layer.families
-        self.config['concepts'][layer_index] += 1
-
-    def _copy_split(self, values, layer_index, selected):
-        """Duplicate the chosen slices of both parameters and optimizer moments."""
-        layer = self.layers[layer_index]
-        prefix = f'layers.{layer_index}.'
-        heads = torch.arange(layer.h, device=self.device)
-        order = torch.arange(layer.g.shape[1], device=self.device).expand(layer.h, -1)
-        order = torch.cat((order, selected[:, None]), dim=1)
-        copied = dict(values)
-        for name in ('g', 'log_s', 'log_c', 'content'):
-            key = prefix+name
-            if key in values:
-                copied[key] = values[key][heads[:, None], order]
-        key = prefix+'A'
-        if key in values:
-            copied[key] = values[key][heads[:, None, None], order[:, :, None], order[:, None, :]]
-        pkey = prefix + 'parent'
-        if pkey in values:
-            prev_idx = torch.arange(values[pkey].shape[1], device=self.device)[None, :, None]
-            copied[pkey] = values[pkey][heads[:, None, None], prev_idx, order[:, None, :]]
-        nkey = f'layers.{layer_index + 1}.parent'
-        if nkey in values:
-            next_idx = torch.arange(values[nkey].shape[2], device=self.device)[None, None, :]
-            copied[nkey] = values[nkey][heads[:, None, None], order[:, :, None], next_idx]
-        return copied
-
-    @torch.no_grad()
-    def concepts_to_split(self, layer_index, docs):
-        """Use the most occupied concept of each head on a spread of training documents."""
-        layer = self.layers[layer_index]
-        if layer.g.shape[1] == 1:
-            if docs:
-                sum_q = torch.zeros(layer.h, layer.d, device=self.device)
-                sum_q2 = torch.zeros(layer.h, layer.d, device=self.device)
-                count = 0
-                for index in np.linspace(0, len(docs)-1, min(8, len(docs)), dtype=int):
-                    if len(docs[index]) < 2:
-                        continue
-                    tokens, mask = _pad([docs[index][:-1]], self.device)
-                    hidden = self.centre(tokens)
-                    prev_ctx = None
-                    for previous in self.layers[:layer_index]:
-                        hidden, prev_ctx = previous(hidden, mask, prev_ctx=prev_ctx, return_context=True)
-                    q = layer.query_state(hidden, prev_ctx).reshape(-1, layer.h, layer.d)
-                    sum_q += q.sum(0)
-                    sum_q2 += q.square().sum(0)
-                    count += int(q.shape[0])
-                if count > 1:
-                    mean_q = sum_q / count
-                    var_q = (sum_q2 / count - mean_q.square()).clamp_min(1e-4)
-                    layer._k1_stats = (mean_q.detach(), (.5 * var_q.log()).clamp(-4., 3.).detach())
-            return torch.zeros(layer.h, dtype=torch.long, device=self.device)
-
-        usage = torch.zeros_like(layer.log_c)
-        for index in np.linspace(0, len(docs)-1, min(8, len(docs)), dtype=int):
-            tokens, mask = _pad([docs[index][:-1]], self.device)
-            hidden = self.centre(tokens)
-            prev_ctx = None
-            for previous in self.layers[:layer_index]:
-                hidden, prev_ctx = previous(hidden, mask, prev_ctx=prev_ctx, return_context=True)
-            q = layer.query_state(hidden, prev_ctx)
-            t_prev = prev_ctx[3] if (prev_ctx is not None and len(prev_ctx) == 4) else None
-            logits = layer._logits(q, t_prev)
-            usage += logits.softmax(-1)[0].sum(0)
-        return usage.argmax(dim=-1)
-
     def add_layer(self):
         """A new sub-concept layer specialized from the layer above: it starts closed, and the gradient opens it."""
         dim, last = self.config['dim'], self.layers[-1]
         prev_k = int(last.g.shape[1])
-        tabular = bool(self.config.get('tabular_hierarchy', True))
-        pure = bool(self.config.get('pure_concepts', False)) and not tabular
-        linear_concepts = bool(self.config.get('linear_concepts', True)) and tabular
         layer = ConceptAttention(dim, self.config['heads'], prev_k, self.config['window'], self.config['head_dim'],
-                                 prev_concepts=prev_k, pure_concepts=pure, tabular=tabular,
-                                 linear_concepts=linear_concepts,
-                                 subconcept_top_m=int(self.config.get('subconcept_top_m', 4)),
                                  view_window=int(self.config.get('view_window', 24)),
                                  res_var_div=float(self.config.get('res_var_div', 1.)),
                                  families=last.families).to(self.device)
         with torch.no_grad():
-            if tabular:
-                # Residualized coordinates (q_prev - g_prev) / s_prev are already centred at 0 per parent concept.
-                nn.init.normal_(layer.query.weight, std=.02)
-                if linear_concepts:
-                    nn.init.normal_(layer.key.weight, std=.02)
-                elif layer.key.weight.shape == last.key.weight.shape:
-                    layer.key.weight.copy_(last.key.weight)
-                if layer.value.weight.shape == last.value.weight.shape:
-                    layer.value.weight.copy_(last.value.weight)
-                nn.init.normal_(layer.g, std=.25)
-                layer.log_s.zero_()
-                layer.log_c.copy_(last.log_c)
-            else:
-                if layer.query.weight.shape == last.query.weight.shape:
-                    layer.query.weight.copy_(last.query.weight)
-                if layer.value.weight.shape == last.value.weight.shape:
-                    layer.value.weight.copy_(last.value.weight)
-                if layer.g.shape == last.g.shape:
-                    jitter = torch.randn_like(last.g) * .01 * (last.g.std() + 1e-6)
-                    layer.g.copy_(last.g + jitter)
-                    layer.log_s.copy_(last.log_s)
-                    layer.log_c.copy_(last.log_c)
+            # it reads the residual of the layer above, (q_prev - g_prev) / s_prev, already centred at 0 per concept
+            nn.init.normal_(layer.query.weight, std=.02)
+            nn.init.normal_(layer.key.weight, std=.02)
+            if layer.value.weight.shape == last.value.weight.shape:
+                layer.value.weight.copy_(last.value.weight)
+            nn.init.normal_(layer.g, std=.25)
+            layer.log_s.zero_()
+            layer.log_c.copy_(last.log_c)
             nn.init.normal_(layer.out.weight, std=.02); layer.out.bias.zero_()
-            if tabular:
-                layer.out.weight[:, 2 * layer.h * layer.d:3 * layer.h * layer.d].normal_(std=.005)
-            if layer.parent is not None and prev_k > 1:
-                eye = torch.eye(prev_k, device=self.device).unsqueeze(0).expand(layer.h, -1, -1).clone()
-                layer.parent.copy_((.5 if tabular else 1.) * eye)
+            layer.out.weight[:, 2 * layer.h * layer.d:3 * layer.h * layer.d].normal_(std=.005)
             layer.gate.zero_()                                         # closed: the state goes through as it is
         layer._layer_boost = True
         self.layers.append(layer)
@@ -832,7 +561,7 @@ class Network(nn.Module):
                 elif part == 'content':
                     value = torch.cat((value * head_scale, value * head_scale), dim=0) if moments else \
                         torch.cat((value * .5, value * .5), dim=0)
-                elif part in ('log_s', 'log_c', 'A', 'parent', 'write', 'pos_bias'):
+                elif part in ('log_s', 'log_c', 'write', 'pos_bias'):
                     value = torch.cat((value * head_scale, value * head_scale), dim=0)
                 elif part == 'out.weight':
                     if value.shape[1] == 3 * read_width + self.config['dim']:
@@ -870,7 +599,7 @@ class Network(nn.Module):
         named = tuple(self.named_parameters())
         layer_params = sum(w.numel() for name, w in named if name.startswith('layers.'))
         concept_params = sum(w.numel() for name, w in named
-                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.A', '.parent', '.content')))
+                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.content')))
         return dict(dim=int(self.config['dim']), layers=len(self.layers),
                     groups=[list(layer.g.shape[:2]) for layer in self.layers],
                     parameters=sum(w.numel() for _, w in named),
@@ -886,19 +615,13 @@ class Network(nn.Module):
     def restore(cls, net):
         """A network that goes on learning from a ConceptNet (the parameters saved in a checkpoint)."""
         groups = net.p['group'].astype(np.int64) if 'group' in net.p else None
-        has_key = 'layers.0.key.weight' in net.p
-        tabular = bool(net.config.get('tabular_hierarchy', has_key)) and has_key
-        has_A = 'layers.0.A' in net.p
-        linear_concepts = bool(net.config.get('linear_concepts', not has_A)) and tabular and not has_A
-        pure_default = (not tabular and 'layers.0.out.weight' in net.p and 'layers.0.g' in net.p
-                        and net.p['layers.0.out.weight'].shape[1] == net.p['layers.0.g'].shape[0] * net.p['layers.0.g'].shape[2])
-        pure = bool(net.config.get('pure_concepts', pure_default)) and not tabular
+        if 'layers.0.A' in net.p or 'layers.0.key.weight' not in net.p:
+            raise ValueError('a network of an older architecture (with A or without the local view): no longer read')
         view_window = (int(net.p['layers.0.pos_bias'].shape[1]) if 'layers.0.pos_bias' in net.p
                        else int(net.config.get('view_window', 64)))
         concepts = [int(net.p[f'layers.{i}.g'].shape[1]) for i in range(int(net.config['layers']))]
         config = dict(net.config, families=[layer_families(net.config, i, k) for i, k in enumerate(concepts)],
-                      tabular_hierarchy=tabular, linear_concepts=linear_concepts,
-                      pure_concepts=pure, view_window=view_window,
+                      view_window=view_window,
                       cache=net.config.get('cache', 0) if 'cache_query.weight' in net.p else 0)
         config.setdefault('sentinel', False)                   # older networks: the memory with its valve
         model = cls(config, groups=groups)
@@ -908,8 +631,6 @@ class Network(nn.Module):
             state.setdefault(f'layers.{i}.write', torch.zeros_like(model.layers[i].write))
             if model.layers[i].content is not None:                  # older networks: concepts without a content
                 state.setdefault(f'layers.{i}.content', torch.zeros_like(model.layers[i].content))
-            if model.layers[i].parent is not None:
-                state.setdefault(f'layers.{i}.parent', torch.zeros_like(model.layers[i].parent))
         if groups is not None:
             state['group'] = torch.as_tensor(groups)
         model.load_state_dict(state)
@@ -1108,14 +829,10 @@ class Learner:
                     target.append(p)
         for layer in network.layers:
             was_awakened = getattr(layer, '_awakened', False)
-            was_parent = getattr(layer, '_parent_boost', False)
             was_layer = getattr(layer, '_layer_boost', False)
-            layer._awakened = layer._parent_boost = layer._layer_boost = False
+            layer._awakened = layer._layer_boost = False
             if was_awakened:
-                cand = (layer.query.weight, layer.g, layer.log_s, layer.log_c, layer.content, layer.A, layer.parent)
-                add_unique(awakened, [p for p in cand if p is not None])
-            elif was_parent and layer.parent is not None:
-                add_unique(awakened, [layer.parent])
+                add_unique(awakened, [layer.query.weight, layer.g, layer.log_s, layer.log_c, layer.content])
             if was_layer:
                 add_unique(grown_params, list(layer.parameters()))
         regular = [p for p in network.parameters() if id(p) not in seen_special]
@@ -1190,8 +907,6 @@ class Learner:
             with torch.no_grad():
                 for layer in self.network.layers:
                     layer.gate.clamp_(-1.5, 1.5)
-                    if layer.parent is not None:
-                        layer.parent.clamp_(-8., 8.)
             self._concept_em_step(step_lr)
             self._pull_back(step_lr)
             total += loss.item() * m.sum().item(); n += m.sum().item()
@@ -1247,38 +962,13 @@ class Learner:
                 values = before.network._widen(values, moments=True)
             elif kind == 'teste':
                 values = before.network._grow_heads(values, moments=True, moments_power=power)
-            elif isinstance(split, tuple):
-                values = before.network._copy_split(values, *split)
-            elif kind == 'concetti':
-                m_scale, a_scale = .5 ** power, .25 ** power
-                def dup_k(v, interleaved):
-                    if interleaved:
-                        return torch.stack([v * m_scale, v * m_scale], dim=2).reshape(v.shape[0], 2 * v.shape[1], *v.shape[2:])
-                    return torch.cat([v * m_scale] * 2, 1)
-                if isinstance(split, int):
-                    prefix = f'layers.{split}.'
-                    interleaved = f'layers.{split}.A' not in old
-                    next_parent = f'layers.{split + 1}.parent'
-                    for name in list(values):
-                        if name == next_parent:
-                            values[name] = torch.cat([values[name] * m_scale] * 2, 1)
-                        elif name.startswith(prefix):
-                            if name.endswith(('.g', '.log_s', '.log_c', '.content')):
-                                values[name] = dup_k(values[name], interleaved)
-                            elif name.endswith('.parent'):
-                                values[name] = torch.cat([values[name] * m_scale] * 2, 2)
-                            elif name.endswith('.A'):
-                                values[name] = torch.cat([torch.cat([values[name] * a_scale] * 2, 2)] * 2, 1)
-                else:
-                    for name in list(values):
-                        if not name.startswith('layers.'):
-                            continue
-                        idx = int(name.split('.', 2)[1])
-                        interleaved = f'layers.{idx}.A' not in old
-                        if name.endswith(('.g', '.log_s', '.log_c', '.content')):
-                            values[name] = dup_k(values[name], interleaved)
-                        elif name.endswith(('.A', '.parent')):
-                            values[name] = torch.cat([torch.cat([values[name] * a_scale] * 2, 2)] * 2, 1)
+            elif kind == 'concetti':                            # layer ``split`` doubled, children 2k, 2k+1
+                half = .5 ** power
+                prefix = f'layers.{split}.'
+                for name in list(values):
+                    if name.startswith(prefix) and name.endswith(('.g', '.log_s', '.log_c', '.content')):
+                        v = values[name] * half
+                        values[name] = torch.stack([v, v], dim=2).reshape(v.shape[0], 2 * v.shape[1], *v.shape[2:])
             maps[moment] = values
         for name, p in self.network.named_parameters():
             v_sq = maps['exp_avg_sq'].get(name)

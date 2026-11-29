@@ -98,32 +98,12 @@ class ConceptNet:
             self._members = np.split(order, np.cumsum(counts)[:-1])
 
     # ---- one layer -------------------------------------------------------------------------------------
-    def _tabular_layer(self, i):
-        return f'layers.{i}.key.weight' in self.p
-
-    def _linear_layer(self, i):
-        return self._tabular_layer(i) and f'layers.{i}.A' not in self.p
-
     def _families(self, i):
         return layer_families(self.config, i, self.p[f'layers.{i}.g'].shape[1])
 
-    def _pure_layer(self, i):
-        H, d, _ = self.shape(i)
-        return not self._tabular_layer(i) and self.p[f'layers.{i}.out.weight'].shape[1] == H * d
-
-    def _view_scale(self, i, d):
-        if self._linear_layer(i):
-            return np.float32((d * float(self.config.get('res_var_div', 1.))) ** -.5)
-        return np.float32(d ** -.5)
-
-    def _memberships(self, i, q, t_prev=None):
+    def _memberships(self, i, q):
         g, log_s, log_c = self.p[f'layers.{i}.g'], self.p[f'layers.{i}.log_s'], self.p[f'layers.{i}.log_c']
-        logits = _gaussian_logits(q, g, log_s, log_c)
-        parent = self.p.get(f'layers.{i}.parent')
-        if parent is not None and t_prev is not None and t_prev.shape[-2:] == (parent.shape[0], parent.shape[1]):
-            lift = np.einsum('...hp,hpk->...hk', t_prev, np.exp(np.clip(parent, -10., 10.)))
-            logits = logits + np.log(np.maximum(lift, 1e-12))
-        return _softmax(logits)
+        return _softmax(_gaussian_logits(q, g, log_s, log_c))
 
     def _added(self, i, t):
         """What the concepts add to the state, each its content weighted by the membership (None: no contents)."""
@@ -151,17 +131,11 @@ class ConceptNet:
         weights = [(name, value) for name, value in self.p.items() if name != 'group']
         layer_params = sum(v.size for name, v in weights if name.startswith('layers.'))
         concept_params = sum(v.size for name, v in weights
-                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.A', '.parent', '.content')))
+                             if name.startswith('layers.') and name.endswith(('.g', '.log_s', '.log_c', '.content')))
         return dict(dim=self.dim, layers=self.layers,
                     groups=[list(self.p[f'layers.{i}.g'].shape[:2]) for i in range(self.layers)],
                     parameters=sum(v.size for _, v in weights), bytes=sum(v.nbytes for _, v in weights),
                     layer_parameters=layer_params, layer_concept_parameters=concept_params)
-
-    def _project(self, i, h):
-        H, d, _ = self.shape(i)
-        q = (h @ self.p[f'layers.{i}.query.weight'].T).reshape(*h.shape[:-1], H, d)
-        v = (h @ self.p[f'layers.{i}.value.weight'].T).reshape(*h.shape[:-1], H, d)
-        return q, v
 
     def _project_tabular(self, i, h, prev_ctx=None):
         H, d, _ = self.shape(i)
@@ -205,17 +179,6 @@ class ConceptNet:
         gate = self.p.get(f'layers.{i}.gate')
         return h + delta if gate is None else h + gate * delta
 
-    def _finish(self, i, h, read, near=None):
-        inp = read if near is None else np.concatenate([read, near], -1)
-        out = inp @ self.p[f'layers.{i}.out.weight'].T + self.p[f'layers.{i}.out.bias']
-        new = _layer_norm(h + out, self.p[f'layers.{i}.norm1.weight'], self.p[f'layers.{i}.norm1.bias'])
-        new = _layer_norm(new, self.p[f'layers.{i}.norm2.weight'], self.p[f'layers.{i}.norm2.bias'])
-        gate = self.p.get(f'layers.{i}.gate')                      # how open the layer is (older networks: open)
-        return new if gate is None else h + gate * (new - h)
-
-    def _looked(self, i):
-        return _softmax(self.p[f'layers.{i}.A'])
-
     def _written(self, i, h, membership):
         gate = self.p.get(f'layers.{i}.write')
         if gate is None:                                     # checkpoints made before selective writes
@@ -239,50 +202,21 @@ class ConceptNet:
             for w in range(1, W + 1):
                 if w < T:
                     near[w:] += h[:-w] @ self.p[f'layers.{i}.near'][w - 1]
-            t_prev = prev_ctx[3] if prev_ctx is not None else None
-            if self._linear_layer(i):
-                q0, q, k0, v = self._project_tabular(i, h, prev_ctx)
-                g, log_s, log_c = self.p[f'layers.{i}.g'], self.p[f'layers.{i}.log_s'], self.p[f'layers.{i}.log_c']
-                t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
-                if memberships is not None:
-                    memberships.append(t)
-                t_mem = self._family_mass(i, t)
-                written = self._written(i, h, t_mem)
-                mass = np.cumsum(written, 0) + EPS_MASS
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0)
-                read = np.einsum('thk,thkd->thd', t_mem / mass, sums).reshape(T, -1)
-                g_bar, s_bar = self._above_stats(i, t)
-                added = self._added(i, t)
-                view, _, _ = self._view_bulk(i, q0, k0, v)
-                h = self._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, added)
-                prev_ctx = (q, g_bar, s_bar, None)
-            elif self._tabular_layer(i):
-                q0, q, k0, v = self._project_tabular(i, h, prev_ctx)
-                t = self._memberships(i, q, t_prev)
-                if memberships is not None:
-                    memberships.append(t)
-                written = self._written(i, h, t)
-                mass = np.cumsum(written, 0) + EPS_MASS
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0)
-                weight = np.einsum('thk,hkj->thj', t, self._looked(i)) / mass
-                read = np.einsum('thj,thjd->thd', weight, sums).reshape(T, -1)
-                view, _, _ = self._view_bulk(i, q0, k0, v)
-                g_bar, s_bar = self._above_stats(i, t)
-                h = self._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, self._added(i, t))
-                prev_ctx = (q, g_bar, s_bar, t)
-            else:
-                pure = self._pure_layer(i)
-                q, v = self._project(i, h + near if pure else h)
-                t = self._memberships(i, q, t_prev)
-                if memberships is not None:
-                    memberships.append(t)
-                written = self._written(i, h, t)
-                mass = np.cumsum(written, 0) + EPS_MASS
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0)
-                weight = np.einsum('thk,hkj->thj', t, self._looked(i)) / mass
-                read = np.einsum('thj,thjd->thd', weight, sums).reshape(T, -1)
-                h = self._finish(i, h, read, None if pure else near)
-                prev_ctx = (q, None, None, t)
+            q0, q, k0, v = self._project_tabular(i, h, prev_ctx)
+            g, log_s, log_c = self.p[f'layers.{i}.g'], self.p[f'layers.{i}.log_s'], self.p[f'layers.{i}.log_c']
+            t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
+            if memberships is not None:
+                memberships.append(t)
+            t_mem = self._family_mass(i, t)
+            written = self._written(i, h, t_mem)
+            mass = np.cumsum(written, 0) + EPS_MASS
+            sums = np.cumsum(written[..., None] * v[:, :, None, :], 0)
+            read = np.einsum('thk,thkd->thd', t_mem / mass, sums).reshape(T, -1)
+            g_bar, s_bar = self._above_stats(i, t)
+            added = self._added(i, t)
+            view, _, _ = self._view_bulk(i, q0, k0, v)
+            h = self._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, added)
+            prev_ctx = (q, g_bar, s_bar, None)
         return h @ self.p['final.weight'].T + self.p['final.bias']
 
     def _logits(self, h, centres, log_mass):
@@ -471,34 +405,26 @@ class ConceptNet:
                                   role=role, mass=float(share[h, k]),
                                   enters=telling(into, everywhere_in, in_labels, in_good),
                                   follows=telling(out, everywhere_out, out_labels, out_good)))
-            if f'layers.{i}.A' in self.p:
-                A = self._looked(i)                                            # H x K x K: k reads k'
-                for h, k in sorted(keep):
-                    for k2 in np.flatnonzero(A[h, k] > 1 / K):
-                        if (h, int(k2)) in keep and k2 != k:
-                            edges.append(dict(source=f'{i + 1}.{h + 1}.{k + 1}', target=f'{i + 1}.{h + 1}.{k2 + 1}',
-                                              weight=float(A[h, k, k2]), kind='legge'))
-            else:
-                g_l, ls_l, lc_l = self.p[f'layers.{i}.g'], self.p[f'layers.{i}.log_s'], self.p[f'layers.{i}.log_c']
-                for h in range(H):
-                    kh = [k for h0, k in sorted(keep) if h0 == h]
-                    if len(kh) <= 1:
-                        continue
-                    idx_h = np.asarray(kh, np.int64)
-                    gh, lsh, lch = g_l[h, idx_h], ls_l[h, idx_h], lc_l[h, idx_h]
-                    invh = np.exp(-2 * lsh)
-                    diff = gh[:, None, :] - gh[None, :, :]
-                    logits_h = lch[None, :] - .5 * (diff * diff * invh[None, :, :]).sum(-1) - lsh.sum(-1)[None, :]
-                    aff = _softmax(logits_h, -1)
-                    even = 1. / len(kh)
-                    for a_idx, k in enumerate(kh):
-                        peers = [b_idx for b_idx, k2 in enumerate(kh) if k2 != k and aff[a_idx, b_idx] > even]
-                        if len(peers) > 3:
-                            peers = sorted(peers, key=lambda b_idx: -float(aff[a_idx, b_idx]))[:3]
-                        for b_idx in peers:
-                            k2 = kh[b_idx]
-                            edges.append(dict(source=f'{i + 1}.{h + 1}.{k + 1}', target=f'{i + 1}.{h + 1}.{k2 + 1}',
-                                              weight=float(aff[a_idx, b_idx]), kind='legge'))
+            g_l, ls_l, lc_l = self.p[f'layers.{i}.g'], self.p[f'layers.{i}.log_s'], self.p[f'layers.{i}.log_c']
+            for h in range(H):
+                kh = [k for h0, k in sorted(keep) if h0 == h]
+                if len(kh) <= 1:
+                    continue
+                idx_h = np.asarray(kh, np.int64)
+                gh, lsh, lch = g_l[h, idx_h], ls_l[h, idx_h], lc_l[h, idx_h]
+                invh = np.exp(-2 * lsh)
+                diff = gh[:, None, :] - gh[None, :, :]
+                logits_h = lch[None, :] - .5 * (diff * diff * invh[None, :, :]).sum(-1) - lsh.sum(-1)[None, :]
+                aff = _softmax(logits_h, -1)
+                even = 1. / len(kh)
+                for a_idx, k in enumerate(kh):
+                    peers = [b_idx for b_idx, k2 in enumerate(kh) if k2 != k and aff[a_idx, b_idx] > even]
+                    if len(peers) > 3:
+                        peers = sorted(peers, key=lambda b_idx: -float(aff[a_idx, b_idx]))[:3]
+                    for b_idx in peers:
+                        k2 = kh[b_idx]
+                        edges.append(dict(source=f'{i + 1}.{h + 1}.{k + 1}', target=f'{i + 1}.{h + 1}.{k2 + 1}',
+                                          weight=float(aff[a_idx, b_idx]), kind='legge'))
         for i in range(self.layers - 1):
             (t1, keep1), (t2, keep2) = kept[i], kept[i + 1]
             list1, list2 = sorted(keep1), sorted(keep2)
@@ -512,19 +438,13 @@ class ConceptNet:
             t1_k = np.stack([t1[:, h, k] for h, k in list1], axis=1)           # positions x |keep1|
             t2_k = np.stack([t2[:, h2, k2] for h2, k2 in list2], axis=1)       # positions x |keep2|
             co_kept = t1_k.T @ t2_k                                            # |keep1| x |keep2|
-            parent_mat = self.p.get(f'layers.{i + 1}.parent')
-            log_c_next = self.p.get(f'layers.{i + 1}.log_c')
-            struct_prob = (_softmax(np.clip(parent_mat, -10., 10.) + log_c_next[:, None, :], axis=-1)
-                           if parent_mat is not None and log_c_next is not None else None)
             for idx1, (h, k) in enumerate(list1):
                 pm = float(parent_mass[h, k])
                 for idx2, (h2, k2) in enumerate(list2):
                     cm = float(co_kept[idx1, idx2])
                     spread_val = cm / pm
                     pshare = float(cm / child_mass[h2, k2])
-                    spec = (float(struct_prob[h, k, k2])
-                            if struct_prob is not None and h == h2 and h < struct_prob.shape[0] else None)
-                    weight = float(.5 * (spec + spread_val) if spec is not None else spread_val)
+                    weight = float(spread_val)
                     lift = float(weight / max(float(base[h2, k2]), 1e-12))
                     if ((K2 == 1 and h == h2)
                             or (weight > 1 / K2 and weight > base[h2, k2])
@@ -598,7 +518,7 @@ class NetCursor:
     def __init__(self, net):
         self.net = net
         shapes = [net.p[f'layers.{i}.g'].shape for i in range(net.layers)]   # groups, concepts, coordinates
-        mem_k = [net._family_mass(i, np.zeros(shapes[i][1], np.float32)).shape[-1] if net._linear_layer(i) else shapes[i][1]
+        mem_k = [net._family_mass(i, np.zeros(shapes[i][1], np.float32)).shape[-1]
                  for i in range(net.layers)]
         self.mass = [np.full((H, mk), EPS_MASS, np.float32) for (H, _, _), mk in zip(shapes, mem_k)]
         self.sums = [np.zeros((H, mk, d), np.float32) for (H, _, d), mk in zip(shapes, mem_k)]
@@ -636,50 +556,21 @@ class NetCursor:
             near = np.zeros_like(h)
             for w in range(1, W + 1):
                 near += padded[W - w:W - w + T] @ net.p[f'layers.{i}.near'][w - 1]
-            t_prev = prev_ctx[3] if prev_ctx is not None else None
-            if net._linear_layer(i):
-                q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
-                g, log_s, log_c = net.p[f'layers.{i}.g'], net.p[f'layers.{i}.log_s'], net.p[f'layers.{i}.log_c']
-                t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
-                t_mem = net._family_mass(i, t)
-                written = net._written(i, h, t_mem)
-                mass = np.cumsum(written, 0) + self.mass[i]
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0) + self.sums[i]
-                read = np.einsum('thk,thkd->thd', t_mem / mass, sums).reshape(T, -1)
-                g_bar, s_bar = net._above_stats(i, t)
-                added = net._added(i, t)
-                view, self.view_k[i], self.view_v[i] = net._view_bulk(i, q0, k0, v, self.view_k[i], self.view_v[i])
-                self.mass[i], self.sums[i] = mass[-1], sums[-1]
-                self.recent[i] = list(padded[-W:])
-                h = net._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, added)
-                prev_ctx = (q, g_bar, s_bar, None)
-            elif net._tabular_layer(i):
-                q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
-                t = net._memberships(i, q, t_prev)
-                written = net._written(i, h, t)
-                mass = np.cumsum(written, 0) + self.mass[i]
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0) + self.sums[i]
-                weight = np.einsum('thk,hkj->thj', t, net._looked(i)) / mass
-                read = np.einsum('thj,thjd->thd', weight, sums).reshape(T, -1)
-                view, self.view_k[i], self.view_v[i] = net._view_bulk(i, q0, k0, v, self.view_k[i], self.view_v[i])
-                g_bar, s_bar = net._above_stats(i, t)
-                self.mass[i], self.sums[i] = mass[-1], sums[-1]
-                self.recent[i] = list(padded[-W:])
-                h = net._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, net._added(i, t))
-                prev_ctx = (q, g_bar, s_bar, t)
-            else:
-                pure = net._pure_layer(i)
-                q, v = net._project(i, h + near if pure else h)
-                t = net._memberships(i, q, t_prev)
-                written = net._written(i, h, t)
-                mass = np.cumsum(written, 0) + self.mass[i]
-                sums = np.cumsum(written[..., None] * v[:, :, None, :], 0) + self.sums[i]
-                weight = np.einsum('thk,hkj->thj', t, net._looked(i)) / mass
-                read = np.einsum('thj,thjd->thd', weight, sums).reshape(T, -1)
-                self.mass[i], self.sums[i] = mass[-1], sums[-1]
-                self.recent[i] = list(padded[-W:])
-                h = net._finish(i, h, read, None if pure else near)
-                prev_ctx = (q, None, None, t)
+            q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
+            g, log_s, log_c = net.p[f'layers.{i}.g'], net.p[f'layers.{i}.log_s'], net.p[f'layers.{i}.log_c']
+            t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
+            t_mem = net._family_mass(i, t)
+            written = net._written(i, h, t_mem)
+            mass = np.cumsum(written, 0) + self.mass[i]
+            sums = np.cumsum(written[..., None] * v[:, :, None, :], 0) + self.sums[i]
+            read = np.einsum('thk,thkd->thd', t_mem / mass, sums).reshape(T, -1)
+            g_bar, s_bar = net._above_stats(i, t)
+            added = net._added(i, t)
+            view, self.view_k[i], self.view_v[i] = net._view_bulk(i, q0, k0, v, self.view_k[i], self.view_v[i])
+            self.mass[i], self.sums[i] = mass[-1], sums[-1]
+            self.recent[i] = list(padded[-W:])
+            h = net._finish_tabular(i, h, read, view.reshape(T, -1), g_bar.reshape(T, -1), near, added)
+            prev_ctx = (q, g_bar, s_bar, None)
         states = h @ net.p['final.weight'].T + net.p['final.bias']
         if net.cached:
             if self.state is not None:
@@ -699,65 +590,29 @@ class NetCursor:
             near = np.zeros_like(h)
             for w, previous in enumerate(reversed(self.recent[i][-W:]), 1):
                 near += previous @ net.p[f'layers.{i}.near'][w - 1]
-            t_prev = prev_ctx[3] if prev_ctx is not None else None
-            if net._linear_layer(i):
-                q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
-                g, log_s, log_c = net.p[f'layers.{i}.g'], net.p[f'layers.{i}.log_s'], net.p[f'layers.{i}.log_c']
-                t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
-                t_mem = net._family_mass(i, t)
-                written = net._written(i, h, t_mem)
-                self.mass[i] += written
-                self.sums[i] += written[..., None] * v[:, None, :]
-                read = np.einsum('hk,hkd->hd', t_mem / self.mass[i], self.sums[i]).reshape(-1)
-                g_bar, s_bar = net._above_stats(i, t)
-                added = net._added(i, t)
-                pos_bias = net.p[f'layers.{i}.pos_bias']
-                W_v = pos_bias.shape[1]
-                self.view_k[i] = (self.view_k[i] + [k0])[-W_v:]
-                self.view_v[i] = (self.view_v[i] + [v])[-W_v:]
-                L_cur = len(self.view_k[i])
-                k_buf = np.stack(self.view_k[i], axis=0)                    # L_cur H d
-                v_buf = np.stack(self.view_v[i], axis=0)                    # L_cur H d
-                scores = np.einsum('hd,whd->hw', q0, k_buf) * np.float32(q0.shape[-1] ** -.5) + pos_bias[:, W_v - L_cur:]
-                attn = _softmax(scores, -1)
-                view = np.einsum('hw,whd->hd', attn, v_buf).reshape(-1)
-                self.recent[i] = (self.recent[i] + [h])[-W:]
-                h = net._finish_tabular(i, h, read, view, g_bar.reshape(-1), near, added)
-                prev_ctx = (q, g_bar, s_bar, None)
-            elif net._tabular_layer(i):
-                q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
-                t = net._memberships(i, q, t_prev)
-                written = net._written(i, h, t)
-                self.mass[i] += written
-                self.sums[i] += written[..., None] * v[:, None, :]
-                weight = np.einsum('hk,hkj->hj', t, net._looked(i)) / self.mass[i]
-                read = np.einsum('hj,hjd->hd', weight, self.sums[i]).reshape(-1)
-                pos_bias = net.p[f'layers.{i}.pos_bias']
-                W_v = pos_bias.shape[1]
-                self.view_k[i] = (self.view_k[i] + [k0])[-W_v:]
-                self.view_v[i] = (self.view_v[i] + [v])[-W_v:]
-                L_cur = len(self.view_k[i])
-                k_buf = np.stack(self.view_k[i], axis=0)                    # L_cur H d
-                v_buf = np.stack(self.view_v[i], axis=0)                    # L_cur H d
-                scores = np.einsum('hd,whd->hw', q0, k_buf) * np.float32(q0.shape[-1] ** -.5) + pos_bias[:, W_v - L_cur:]
-                attn = _softmax(scores, -1)
-                view = np.einsum('hw,whd->hd', attn, v_buf).reshape(-1)
-                g_bar, s_bar = net._above_stats(i, t)
-                self.recent[i] = (self.recent[i] + [h])[-W:]
-                h = net._finish_tabular(i, h, read, view, g_bar.reshape(-1), near, net._added(i, t))
-                prev_ctx = (q, g_bar, s_bar, t)
-            else:
-                pure = net._pure_layer(i)
-                q, v = net._project(i, h + near if pure else h)
-                t = net._memberships(i, q, t_prev)
-                written = net._written(i, h, t)
-                self.mass[i] += written
-                self.sums[i] += written[..., None] * v[:, None, :]
-                weight = np.einsum('hk,hkj->hj', t, net._looked(i)) / self.mass[i]
-                read = np.einsum('hj,hjd->hd', weight, self.sums[i]).reshape(-1)
-                self.recent[i] = (self.recent[i] + [h])[-W:]
-                h = net._finish(i, h, read, None if pure else near)
-                prev_ctx = (q, None, None, t)
+            q0, q, k0, v = net._project_tabular(i, h, prev_ctx)
+            g, log_s, log_c = net.p[f'layers.{i}.g'], net.p[f'layers.{i}.log_s'], net.p[f'layers.{i}.log_c']
+            t = _softmax(_gaussian_logits(q, g, log_s, log_c), -1)
+            t_mem = net._family_mass(i, t)
+            written = net._written(i, h, t_mem)
+            self.mass[i] += written
+            self.sums[i] += written[..., None] * v[:, None, :]
+            read = np.einsum('hk,hkd->hd', t_mem / self.mass[i], self.sums[i]).reshape(-1)
+            g_bar, s_bar = net._above_stats(i, t)
+            added = net._added(i, t)
+            pos_bias = net.p[f'layers.{i}.pos_bias']
+            W_v = pos_bias.shape[1]
+            self.view_k[i] = (self.view_k[i] + [k0])[-W_v:]
+            self.view_v[i] = (self.view_v[i] + [v])[-W_v:]
+            L_cur = len(self.view_k[i])
+            k_buf = np.stack(self.view_k[i], axis=0)                    # L_cur H d
+            v_buf = np.stack(self.view_v[i], axis=0)                    # L_cur H d
+            scores = np.einsum('hd,whd->hw', q0, k_buf) * np.float32(q0.shape[-1] ** -.5) + pos_bias[:, W_v - L_cur:]
+            attn = _softmax(scores, -1)
+            view = np.einsum('hw,whd->hd', attn, v_buf).reshape(-1)
+            self.recent[i] = (self.recent[i] + [h])[-W:]
+            h = net._finish_tabular(i, h, read, view, g_bar.reshape(-1), near, added)
+            prev_ctx = (q, g_bar, s_bar, None)
         self.state = h @ net.p['final.weight'].T + net.p['final.bias']
 
     def distribution(self):

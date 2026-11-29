@@ -270,7 +270,6 @@ class GradualTabularEMTest(unittest.TestCase):
         Learner(net, tokens=64).learn(stream[:600], eos=eos)
         held = documents(stream[600:], eos, 64, begin=True)
         ref = float(-held_out(net, held).mean())
-        net.concepts_to_split(0, held)
         split_net = copy.deepcopy(net); split_net.split_concepts(0)
         layer_net = copy.deepcopy(net); layer_net.add_layer()
         for name, cand in (('larghezza', net.widened()), ('teste', net.more_heads()),
@@ -498,25 +497,21 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.vis.long_training import network_graph_figure, network_graph_info
 
         torch.manual_seed(7)
-        # 1. Zero-K^2 multi-view network: no K^2 A or parent matrices
+        # 1. The multi-view network: concepts, local view, no K^2 matrices between concepts
         pyr = Network(dict(vocabulary=64, dim=32, layers=3, heads=4, concepts=[16, 64, 128],
-                           window=1, view_window=16, tabular_hierarchy=True, grouped=True),
+                           window=1, view_window=16, grouped=True),
                       groups=np.arange(64) // 8)
         self.assertEqual(pyr.config['cache'], 16)
-        self.assertTrue(pyr.config['tabular_hierarchy'])
-        self.assertTrue(pyr.config['linear_concepts'])
         self.assertIsNotNone(pyr.layers[0].key)
         self.assertEqual(tuple(pyr.layers[0].pos_bias.shape), (4, 16))
-        for layer in pyr.layers:
-            self.assertIsNone(layer.A)
-            self.assertIsNone(layer.parent)
+        self.assertFalse(any(name.endswith(('.A', '.parent')) for name, _ in pyr.named_parameters()))
         fp = pyr.footprint()
         self.assertEqual(fp, pyr.export().footprint())
 
         # 2. Torch, NumPy bulk, NetCursor (observe + prefill), restore, and all growth morphisms agree
         #    with every concept in the memory (K <= 32) and with the memory in families (K = 64: 32 families).
         routed = Network(dict(vocabulary=32, dim=16, layers=2, heads=2, concepts=[16, 64],
-                              window=2, view_window=8, tabular_hierarchy=True, grouped=True),
+                              window=2, view_window=8, grouped=True),
                          groups=np.arange(32) // 6)
         with torch.no_grad():
             for p in routed.parameters():
@@ -544,13 +539,11 @@ class GradualTabularEMTest(unittest.TestCase):
         # Gradient and online Fisher-EM on a layer whose memory is in families run cleanly:
         self.assertTrue(np.isfinite(Learner(routed, lr=2e-3, tokens=64).learn(np.r_[ids, 31, ids, 31], eos=31, warmup=2)))
 
-        # Legacy checkpoints with explicit A / parent matrices remain 100% restorable and consistent:
-        legacy = Network(dict(vocabulary=32, dim=16, layers=2, heads=2, concepts=[3, 6],
-                              window=2, view_window=8, tabular_hierarchy=True, linear_concepts=False, grouped=False))
-        self.assertIsNotNone(legacy.layers[0].A)
-        self.assertIsNotNone(legacy.layers[1].parent)
-        leg_restored = Network.restore(ConceptNet.from_arrays(legacy.export().arrays()))
-        np.testing.assert_allclose(leg_restored.export().document(ids), legacy.export().document(ids), atol=1e-5)
+        # A network of an older architecture (a K^2 matrix A between concepts) is refused, not read as another:
+        older = exported.arrays()
+        older[next(k for k in older if k.endswith('layers.0.g')).replace('.g', '.A')] = np.zeros((2, 16, 16), np.float32)
+        with self.assertRaises(ValueError):
+            Network.restore(ConceptNet.from_arrays(older))
 
         # Adding a tabular sub-concept layer starts closed (t=0 exact) and opens cleanly by gradient (no dead gate=0).
         torch.manual_seed(0)                                   # its own start, not what the checks above left

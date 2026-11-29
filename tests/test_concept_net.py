@@ -154,30 +154,6 @@ class GrowthTest(unittest.TestCase):
         again = Network.restore(grown)
         self.assertTrue(np.isfinite(Learner(again, tokens=64).learn(np.tile(ids, 5), eos=49)))
 
-    def test_split_a_single_concept_preserves_reading_and_optimizer_slices(self):
-        import copy
-        import torch
-        from acan.lm.concept_net_training import Learner, Network
-
-        net = Network(config(dim=8, layers=2, heads=2, concepts=3, window=1))
-        tokens = np.tile(np.r_[np.arange(1, 10), 49], 4)
-        base = Learner(net, tokens=32)
-        base.learn(tokens, eos=49)
-        selected = torch.tensor([1, 0])
-        grown = copy.deepcopy(net)
-        grown.split_one(1, selected, noise=0)
-        self.assertEqual(grown.config['concepts'], [3, 4])
-        np.testing.assert_allclose(grown.export().document(tokens[:10]), net.export().document(tokens[:10]),
-                                   atol=1e-6)
-        trial = Learner(grown, tokens=32)
-        trial.carry(base, 'concetti', (1, selected))
-        heads = torch.arange(2)
-        old = base.opt.state[net.layers[1].g]['exp_avg']
-        new = trial.opt.state[grown.layers[1].g]['exp_avg']
-        torch.testing.assert_close(new[:, :-1], old)
-        torch.testing.assert_close(new[:, -1], old[heads, selected])
-        self.assertTrue(np.isfinite(trial.learn(tokens, eos=49)))
-
     def test_added_heads_keep_scaled_adam_moments_and_receive_first_step_gradients(self):
         import torch
         from acan.lm.concept_net_training import Learner, Network, _pad
@@ -193,7 +169,6 @@ class GrowthTest(unittest.TestCase):
         trial = Learner(grown, tokens=32)
         trial.carry(base, 'teste')
         np.testing.assert_allclose(grown.export().document(ids[:10]), net.export().document(ids[:10]), atol=5e-4)
-        self.assertIsNone(net.layers[0].A)
         for name in ('g', 'log_s', 'log_c'):
             old_m = base.opt.state[getattr(net.layers[0], name)]['exp_avg']
             new_m = trial.opt.state[getattr(grown.layers[0], name)]['exp_avg']
