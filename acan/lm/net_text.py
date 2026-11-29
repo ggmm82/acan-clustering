@@ -421,7 +421,8 @@ class NetText:
         """Compare the current network and its growth candidates on the same new piece.
 
         The smallest candidate within one standard error of the best validation score continues.
-        The wider candidate learns at half the learning rate because its coordinates were duplicated.
+        The wider candidate learns the race at half the learning rate because its coordinates were duplicated; the network
+        that goes on learns at the step of the schedule.
         """
         import copy
         import math
@@ -526,6 +527,9 @@ class NetText:
             kind, learner, scores, layer = "com'è", base, previous, None
         else:
             grower.learned += size
+        # the half step of the wider network holds only in the race, while its coordinates still move in pairs: the
+        # network that goes on learns with the step of the schedule, as every other one (and as after a restart)
+        learner.lr = base.lr
         learner.anchor = None
         grower.learner = learner
         while grower.decision <= grower.learned:               # the race was the decision of these tokens
