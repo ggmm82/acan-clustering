@@ -340,7 +340,8 @@ def model_card(job, state, net_config, texts, licence, test):
     nll = state.get('validation_nll')
     lines = ['# Concept language model', '',
              'A language model made of **concepts**, not a transformer: every token '
-             'and every position of the text belong to Gaussian concepts organised in layers; each layer reads the concepts of '
+             'and every position of the text belong to Gaussian concepts organised in layers, and every concept adds its own content to '
+             'the state of the positions that belong to it; each layer reads the concepts of '
              'the layer above, and a memory of the document can copy what followed similar positions. It runs with **numpy '
              'alone**.', '',
              '## Network', '',

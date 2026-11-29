@@ -537,11 +537,11 @@ def concept_footprint_view(item):
                      if layer_p > 0 else None)
     rows = [
         ('Modello', [
-            ('Tipo', 'grafo gerarchico di concetti, astrazioni e sotto-concetti particolari collegati da matrici esplicite'),
+            ('Tipo', 'rete di concetti a livelli: ogni concetto ha un indirizzo (centro, dispersione, massa) e un contenuto proprio che aggiunge allo stato'),
             ('Vocabolario', f"{(progress.get('graft') or {}).get('vocabulary', 0):,} token" if progress.get('graft') else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'tutto il documento, esclusivamente attraverso le somme dei concetti e le loro relazioni'),
+            ('Contesto letto', 'tutto il documento: le somme delle famiglie di concetti (al più 32 per gruppo), la vista sugli ultimi token e la memoria dei token del documento'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -969,7 +969,7 @@ layout = html.Div([
              dbc.Checkbox(id='lm-long-growth', value=True, label='Il grafo di concetti cresce con i dati'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti da scegliere: «0» lascia che concetti, punti di vista "
                         "e livelli di sotto-concetti con più concetti padre siano scelti automaticamente dalla validazione, "
-                        "mantenendo il modello decine di volte più leggero di un LLM (fino a 64 coordinate, senza matrici quadratiche).",
+                        "mantenendo il modello decine di volte più leggero di un LLM (senza matrici quadratiche; i tetti sono solo quelli scritti qui sotto).",
                         className='text-muted d-block mb-2'),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza iniziale'), dbc.Input(id='lm-long-start-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
