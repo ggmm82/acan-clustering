@@ -1,17 +1,17 @@
 """The options of a queue of the concept network, checked before it starts (no hidden range)."""
-import math
 
 BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
 EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
-           early_stop_patience=3,early_stop_min_delta=.01,validation_batches=8,
+           validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
-           concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network=False,concept_network_only=False,concept_network_growth=True,
+           concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,
            concept_max_dim=0,concept_max_layers=0,concept_max_heads=0,concept_max_concepts=0,concept_start_dim=0,concept_start_layers=0,concept_start_heads=0,concept_start_concepts=0,concept_split_usage=0,concept_layer_usage=0,concept_growth_kinds=['larghezza','strato','concetti','teste'])
 # Options of the earlier generative models and of the retired networks grafted into language models: accepted from
 # older clients and saved projects, and ignored.
 RETIRED=('context_refinement','concept_depth','concept_document','concept_paths','graft_fraction','distillation_weight',
          'distillation_temperature','cp_weight','native_size','native_attention','base_model','batch_size','accumulation',
-         'learning_rate','slots','window','lora_rank','gradient_checkpointing','control_of')
+         'learning_rate','slots','window','lora_rank','gradient_checkpointing','control_of','concept_network',
+         'concept_network_only','early_stop_patience','early_stop_min_delta')
 
 
 def validate_options(options):
@@ -24,11 +24,7 @@ def validate_options(options):
                          'i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
     if extra['protocol']!='controlled-v1':
         raise ValueError('Protocollo di training non supportato.')
-    for key,lo,hi in [('early_stop_min_delta',0.,1.)]:
-        value=extra[key]
-        if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not lo<=value<=hi:
-            raise ValueError('Parametro non valido: '+key)
-    for key,lo,hi in [('early_stop_patience',0,20),('validation_batches',1,64)]:
+    for key,lo,hi in [('validation_batches',1,64)]:
         value=extra[key]
         if isinstance(value,bool) or not isinstance(value,int) or not lo<=value<=hi:
             raise ValueError('Parametro non valido: '+key)
@@ -70,8 +66,8 @@ def validate_options(options):
     heads=extra['concept_start_heads'] or 4
     if (start or 32)%heads:
         raise ValueError('La larghezza iniziale deve essere divisibile per le teste iniziali.')
-    if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network','concept_network_only','concept_network_growth')):
-        raise ValueError('Parametro non valido: chat_probes, auto_resume, warm_start, concept_network, concept_network_only o concept_network_growth')
+    if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network_growth')):
+        raise ValueError('Parametro non valido: chat_probes, auto_resume, warm_start o concept_network_growth')
     if isinstance(extra['passes'],bool) or not isinstance(extra['passes'],(int,float)) or not 0<=extra['passes']<=1000:
         raise ValueError('Giri sul testo: da 0 (usa i passi) a 1000.')
     prompts=extra['probe_prompts']

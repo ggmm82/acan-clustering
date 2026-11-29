@@ -29,7 +29,10 @@ REQUIRED_TESTS = {
     'test_interrupted_long_training_resumes_by_itself_but_not_forever',
 }
 MIN_TESTS = 60
-GPU_ONLY = 'requires a CUDA GPU'                 # the reason of the tests a CPU worker cannot run (gpu_verified is false)
+# The tests the image of the worker cannot run, by the reason they give: a GPU (gpu_verified is false), the page and the
+# official client (not installed in the worker: those tests run in the Python jobs, with PyTorch too) and a large disk.
+NOT_IN_WORKER = ('requires a CUDA GPU', 'Requires the ui extra', 'The site is not installed', 'The official client is not installed',
+                 'Requires 2 GB of free disk')
 
 
 def cases(suite):
@@ -53,14 +56,14 @@ def main():
     present = set(cases(suite))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
-    gpu_only = [test.id() for test, reason in result.skipped if reason == GPU_ONLY]
-    skipped = [test.id() for test, reason in result.skipped if reason != GPU_ONLY]
+    elsewhere = [f'{test.id()}: {reason}' for test, reason in result.skipped if reason in NOT_IN_WORKER]
+    skipped = [f'{test.id()}: {reason}' for test, reason in result.skipped if reason not in NOT_IN_WORKER]
     verified = result.wasSuccessful() and not skipped and REQUIRED_TESTS.issubset(present)
     passed = verified and result.testsRun >= MIN_TESTS
     report = dict(status='passed' if passed else 'failed', profile=PROFILE, contract=contract(),
                   controlled_protocol=PROTOCOL, controls_verified=verified, required_controls=sorted(REQUIRED_TESTS),
                   missing_controls=sorted(REQUIRED_TESTS - present), gpu_verified=False,
-                  tests_run=result.testsRun, skipped=len(skipped), skipped_tests=skipped, gpu_tests_not_run=gpu_only,
+                  tests_run=result.testsRun, skipped=len(skipped), skipped_tests=skipped, not_run_in_worker=elsewhere,
                   torch=torch.__version__, transformers=transformers.__version__,
                   commit=os.environ.get('ACAN_SOURCE_COMMIT') or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                   run_id=int(os.environ.get('GITHUB_RUN_ID', 0)),
@@ -70,7 +73,7 @@ def main():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2)+'\n')
     print(stream.getvalue())
-    print(json.dumps({key: report[key] for key in ('status', 'profile', 'tests_run', 'skipped', 'missing_controls', 'gpu_verified')}))
+    print(json.dumps({key: report[key] for key in ('status', 'profile', 'tests_run', 'skipped', 'skipped_tests', 'missing_controls', 'gpu_verified')}))
     if not passed:
         raise SystemExit(1)
 

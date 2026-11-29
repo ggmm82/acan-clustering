@@ -28,10 +28,17 @@ def profile(cuda, size=None):
     """The settings of the concept language model: a hierarchical graph of concepts, abstractions and sub-concepts.
     ``size`` is accepted for earlier callers and ignored."""
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
-                distillation_weight=0., early_stop_patience=0, validation_batches=16, save_seconds=300, device='auto',
+                validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=64, concept_max_layers=32, concept_max_heads=64, concept_max_concepts=1024, concept_start_dim=32,
                 concept_start_layers=2, concept_start_heads=4, concept_start_concepts=16, concept_split_usage=80, concept_layer_usage=50)
+
+
+def reading(progress):
+    """What the queue knows of the tokens of its text once they are ready (profile and vocabulary); empty before.
+    Saved projects of earlier versions kept it under another name."""
+    progress = progress or {}
+    return progress.get('reading') or progress.get('graft') or {}
 
 
 def queues(jobs):
@@ -411,7 +418,7 @@ def _race_live(network):
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
     """The few numbers that say how the concept model is doing, as tiles: progress, time, speed, error, size, concepts."""
     step, total = progress.get('step', 0), config.get('total_steps') or 0
-    ready = bool(progress.get('graft'))
+    ready = bool(reading(progress))
     speed = progress.get('tokens_per_second')
     piece = config.get('concept_piece', 1_000_000)
     remaining = (total-step)*piece/speed if speed and ready and status not in ('completed',) else None
@@ -455,8 +462,8 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
                 inside = (f" · gara di crescita al {100 * (race - 1 + part) / candidates:.0f}%{round_label} · "
                           f"{race}° di {candidates}, {label}")
             else:
-                reading = 'rilegge tutto il testo' if network.get('again') else 'impara il pezzo'
-                inside = f" · la rete {reading}: {network.get('learned', 0):,} token imparati"
+                doing = 'rilegge tutto il testo' if network.get('again') else 'impara il pezzo'
+                inside = f" · la rete {doing}: {network.get('learned', 0):,} token imparati"
             if network.get('held_milli'):
                 inside += f", validazione migliore {network['held_milli'] / 1000:.3f}"
             if network.get('seconds'):
@@ -537,7 +544,7 @@ def concept_footprint_view(item):
     rows = [
         ('Modello', [
             ('Tipo', 'rete di concetti a livelli: ogni concetto ha un indirizzo (centro, dispersione, massa) e un contenuto proprio che aggiunge allo stato'),
-            ('Vocabolario', f"{(progress.get('graft') or {}).get('vocabulary', 0):,} token" if progress.get('graft') else
+            ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
             ('Contesto letto', 'tutto il documento: le somme delle famiglie di concetti (al più 32 per gruppo), la vista sugli ultimi token e la memoria dei token del documento'),
@@ -548,7 +555,7 @@ def concept_footprint_view(item):
             ('Dimensione dei parametri', _bytes(size) if size else '—')]),
         ('Avanzamento e velocità', [
             ('Dispositivo di addestramento', (progress.get('device') or '—').upper()),
-            ('Passo', f'{step:,} di {total:,}' if progress.get('graft') else '— (il totale si conosce quando i token del testo sono pronti)'),
+            ('Passo', f'{step:,} di {total:,}' if reading(progress) else '— (il totale si conosce quando i token del testo sono pronti)'),
             ('Token letti', f"{progress.get('tokens_trained', 0):,}"),
             ('Velocità', f'{speed:,.0f} token al secondo' if speed else '—'),
             ('Tempo che manca, stima', '—' if remaining is None else f'{remaining/3600:,.1f} ore' if remaining > 3600 else f'{remaining/60:,.0f} minuti'),
@@ -593,7 +600,7 @@ def graph_section(item):
     graph = network_graph_view(progress.get('network_graph'))
     if graph is None:
         waiting = ('Il grafo ispezionabile di concetti, astrazioni e sotto-concetti compare appena i token sono pronti e la rete legge il primo brano.'
-                   if item.get('status') in ('queued', 'preparing') or not progress.get('graft') else
+                   if item.get('status') in ('queued', 'preparing') or not reading(progress) else
                    'Il grafo ispezionabile di concetti, astrazioni e sotto-concetti si sta popolando sul testo di validazione…')
         return html.Div([html.H6('Il grafo ispezionabile di concetti, astrazioni e sotto-concetti', className='mt-3'),
                          html.P(waiting, className='small text-muted')])
@@ -1013,7 +1020,7 @@ def guide(state, builds):
         job = current_item(items)
         order = (job['config'].get('series') or {}).get('order', 0)+1
         progress = job['progress'] or {}
-        if job['status'] in ('queued', 'preparing') or not progress.get('graft'):
+        if job['status'] in ('queued', 'preparing') or not reading(progress):
             now = f"La coda sta preparando i token del testo {order} di {len(items)} ({job['config']['series'].get('label', '')}): poi comincia a imparare da sola."
         else:
             now = f"La coda sta imparando il testo {order} di {len(items)}: passo {progress.get('step', 0):,} di {job['config']['total_steps']:,}."
@@ -1344,8 +1351,8 @@ def register(app):
     def shown_item(items, workspace):
         # The model of the queue to show: the one learning, or the last learned while the next prepares its tokens.
         current = current_item(items)
-        learned = [job for job in items if job['checkpoint'] and (job['progress'] or {}).get('graft')]
-        if not (current['progress'] or {}).get('graft') and learned:
+        learned = [job for job in items if job['checkpoint'] and reading(job['progress'])]
+        if not reading(current['progress']) and learned:
             return current, learned[-1], backend(workspace, f"/jobs/{learned[-1]['id']}/footprint?graph=1")
         return current, None, backend(workspace, f"/jobs/{current['id']}/footprint?graph=1")
 
@@ -1359,7 +1366,7 @@ def register(app):
             return None, None
         current = current_item(items)
         progress = current['progress'] or {}
-        key = [current['id'], current['status'], current.get('checkpoint'), progress.get('step'), bool(progress.get('graft'))]
+        key = [current['id'], current['status'], current.get('checkpoint'), progress.get('step'), bool(reading(progress))]
         if key == shown:
             return dash.no_update, dash.no_update
         try:
@@ -1375,8 +1382,8 @@ def register(app):
             return html.P('Compaiono quando il primo testo comincia a imparare.', className='small text-muted')
         current = current_item(items)
         try:
-            learned = [job for job in items if job['checkpoint'] and (job['progress'] or {}).get('graft')]
-            if not (current['progress'] or {}).get('graft') and learned:
+            learned = [job for job in items if job['checkpoint'] and reading(job['progress'])]
+            if not reading(current['progress']) and learned:
                 # The next text is still preparing its tokens: the model is the one learned so far.
                 previous = learned[-1]
                 order = lambda job: (job['config'].get('series') or {}).get('order', 0)+1

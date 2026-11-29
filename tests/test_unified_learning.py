@@ -8,6 +8,7 @@ import numpy as np
 from acan.concept_algebra import centre_variance, natural_em_dict, natural_em_parameters, natural_em_step
 
 TORCH = importlib.util.find_spec('torch') is not None
+UI = importlib.util.find_spec('dash') is not None          # the page: not in the image of the worker
 
 
 class UnifiedLearningAlgebraTest(unittest.TestCase):
@@ -347,6 +348,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(sorted(rebuilt.tolist()), sorted(stream.tolist()))
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_parametric_ceilings_bounded_race_gap_and_resume_warm_start_continuity(self):
         from acan.lm.concept_lm import from_checkpoint_arrays
         from acan.lm.net_text import NetText
@@ -437,7 +439,7 @@ class GradualTabularEMTest(unittest.TestCase):
                          [1024, 1024, 1024])                                     # no hidden ceiling: 0 means none
         self.assertEqual(NetText(4096, eos, 1 << 22, growth=True, limits=dict(max_concepts=1024),
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
         queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16)
         self.assertEqual(validate_options(queue)['concept_start_dim'], 16)
@@ -485,6 +487,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(restored._learner.learner.lr, 3e-3)
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_hierarchical_abstraction_subconcept_graph_and_pure_concept_share(self):
         import copy
         import torch

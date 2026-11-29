@@ -63,7 +63,7 @@ def _ensure_concept_graph(store, job):
         from .concept_lm import default_budget, load
         from .concept_trainer import judged_pieces
         from .tokenizer import resolve
-        from .research_data import Blocks
+        from .corpus_data import Blocks
         tok_path, _ = resolve(store, job, job['config'])
         tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=False, local_files_only=True)
         budget = int(job['config'].get('concept_memory_mb') or 0) * (1 << 20) or default_budget()
@@ -126,7 +126,7 @@ def create_app(root=None, token=None):
         for job in jobs:
             detailed=not summaries or job['id']==selected
             if not detailed:
-                job['progress']={key:job['progress'][key] for key in ('step','tokens_trained','validation_nll','best_validation_nll','tokens_per_second','graft') if key in job['progress']}
+                job['progress']={key:job['progress'][key] for key in ('step','tokens_trained','validation_nll','best_validation_nll','tokens_per_second','reading','graft') if key in job['progress']}
             else:                                               # polled every few seconds: the graph of concepts goes with the footprint
                 job['progress']={key:value for key,value in job['progress'].items() if key!='network_graph'}
             job['snapshots'] = snapshots(store, job) if detailed else []
@@ -204,7 +204,7 @@ def create_app(root=None, token=None):
         options=request.get_json()
         if not isinstance(options,dict):
             raise ValueError('Configurazione di training non valida.')
-        from .research_options import validate_options as controlled_options
+        from .queue_options import validate_options as controlled_options
         config=controlled_options(options)
         store.corpus(config['corpus_id'],request.workspace,ready=True)
         return jsonify(store.create_job(request.workspace, config))
@@ -265,7 +265,7 @@ def create_app(root=None, token=None):
         return jsonify(store.job(job['id'], request.workspace))
 
     def queue_item(base, corpus_id, queue, order):
-        from .research_options import validate_options as controlled_options
+        from .queue_options import validate_options as controlled_options
         corpus = store.corpus(corpus_id, request.workspace, ready=True)
         config = controlled_options(dict(base, corpus_id=corpus['id'], warm_start=order > 0,
                                          name=f"{base.get('name', 'Coda')} · {order+1} · {corpus['name']}"))
@@ -276,7 +276,7 @@ def create_app(root=None, token=None):
     def queue_growth(queue):
         """Growth options of a queue while it learns: whether it grows, which growths may race and the ceilings.
         They apply to the text learning now, from its next piece, and to the texts still to learn."""
-        from .research_options import validate_options
+        from .queue_options import validate_options
         payload = request.get_json() or {}
         members = [job for job in store.jobs(request.workspace) if (job['config'].get('series') or {}).get('id') == queue]
         if not members:

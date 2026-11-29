@@ -179,7 +179,7 @@ def test_error(store, job, model, tokenizer_dir, limit=64):
     import numpy as np
     from transformers import AutoTokenizer
     from .media import error_by_kind, token_kinds
-    from .research_data import Blocks
+    from .corpus_data import Blocks
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
     values, targets = [], []

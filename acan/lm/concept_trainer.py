@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import checkpoints
-from .research_data import PreparationPaused
+from .corpus_data import PreparationPaused
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -221,7 +221,7 @@ def run_training(root, identifier, stop_event=None):
     from .concept_lm import default_budget, load, save
     from .tokenizer import resolve
     from .net_text import NetText
-    from .research_data import Blocks, prepare
+    from .corpus_data import Blocks, prepare
     from .retention import retain_with_milestones
     store = Store(root)
     job = store.job(identifier)
@@ -313,8 +313,7 @@ def run_training(root, identifier, stop_event=None):
             model.tail = np.empty(0, np.int64)                   # a new text starts with an empty prefix
             state = dict(step=0, tokens_trained=0, device=device, identity=identity, model_contract=contract(profile), profile=profile,
                          dataset={key: tokens[key] for key in ('tokens', 'documents', 'duplicates', 'sha256')},
-                         graft=dict(profile=profile, vocabulary=len(tokenizer), replaced_layers=[], total_layers=0,
-                                    slots=0, window=0, fraction=1.))
+                         reading=dict(profile=profile, vocabulary=len(tokenizer)))
             if start is not None:
                 state['warm_start'] = dict(checkpoint=source.name, job=source.parent.parent.name, tokens=start.tokens)
             state['baseline_nll'] = measure(model, judge)       # before reading this text
@@ -492,7 +491,7 @@ def generate(store, job, request, directory):
 def evaluate(store, job, request, directory, check):
     """The error on the test documents (never counted, never used to choose the weights)."""
     from .concept_lm import load
-    from .research_data import Blocks
+    from .corpus_data import Blocks
     model, state = load(directory)
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])

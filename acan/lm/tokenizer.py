@@ -37,7 +37,7 @@ def _texts(path, limit=SAMPLE_BYTES):
 
 def _training_texts(path, name, limit):
     """Use the same document boundaries, deduplication and split as the token files."""
-    from .research_data import document
+    from .corpus_data import document
     seen = set()
     with open(path, 'rb') as stream:
         while stream.tell() < limit:

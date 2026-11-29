@@ -6,6 +6,7 @@ import numpy as np
 from acan.lm.concept_net import ConceptNet
 
 TORCH = importlib.util.find_spec('torch') is not None
+UI = importlib.util.find_spec('dash') is not None          # the page: not in the image of the worker
 
 
 def config(**kw):
@@ -89,19 +90,9 @@ class ConceptNetTest(unittest.TestCase):
         self.assertFalse(np.allclose(restored.export().document(ids[:-1]), before))
 
 
-@unittest.skipUnless(TORCH, 'the queue options load the trainer, which needs torch')
-class QueueOptionTest(unittest.TestCase):
-    def test_the_queue_can_learn_the_network_and_refuses_anything_but_a_choice(self):
-        from acan.lm.research_options import validate_options
-        base = dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1')
-        self.assertFalse(validate_options(base)['concept_network'])
-        self.assertTrue(validate_options(dict(base, concept_network=True))['concept_network'])
-        with self.assertRaises(ValueError):
-            validate_options(dict(base, concept_network='sì'))
-
-
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class DescribeTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_graph_names_the_concepts_and_keeps_edges_that_say_something(self):
         net = ConceptNetTest.network(self, False).export()
         docs = [np.random.default_rng(i).integers(0, 50, 40) for i in range(4)]
@@ -378,17 +369,10 @@ class NetTextTest(unittest.TestCase):
         self.assertEqual(len(model.generate(doc[:5], 8, temperature=.7, seed=1)), 8)
         self.assertEqual(model.concepts(), [4])
 
-    def test_the_queue_accepts_the_network_alone_as_a_choice(self):
-        from acan.lm.research_options import validate_options
-        base = dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1')
-        self.assertFalse(validate_options(base)['concept_network_only'])
-        self.assertTrue(validate_options(dict(base, concept_network_only=True))['concept_network_only'])
-        with self.assertRaises(ValueError):
-            validate_options(dict(base, concept_network_only='sì'))
-
 
 @unittest.skipUnless(TORCH, 'torch is needed to learn the network')
 class NetTextPathTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_path_of_an_answer_says_memory_levels_words_and_concepts(self):
         from acan.lm.net_text import NetText
         from acan.vis.long_training import answer_walk_view

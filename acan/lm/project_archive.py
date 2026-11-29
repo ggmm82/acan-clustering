@@ -13,7 +13,7 @@ import zipfile
 from . import checkpoints
 from .concept_trainer import PROFILE, training_contract
 from .tokenizer import _hashes
-from .research_data import ROLES
+from .corpus_data import ROLES
 from .retention import protect
 from .store import ACTIVE, atomic_json, digest_file
 
@@ -180,7 +180,7 @@ def _extract(store, archive, folder):
 
 def _register(store, owner, folder, data):
     from safetensors import safe_open
-    from .research_options import validate_options
+    from .queue_options import validate_options
 
     source_config = data['config']
     if source_config.get('routing_profile') != PROFILE or source_config.get('architecture') != 'concepts':

@@ -39,7 +39,7 @@ class ConceptLongLearningTests(unittest.TestCase):
     def _exercise_queue(self, profile):
         from acan.lm.concept_trainer import evaluate, generate, run_training
         from acan.lm.net_text import NetText
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.lm.store import Store, owner_key
         words = 'il gatto dorme sul tetto e la luna guarda la città mentre il cane abbaia piano'.split()
         rng = np.random.default_rng(0)

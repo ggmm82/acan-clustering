@@ -119,7 +119,7 @@ def continue_series(store, identifier):
     series = job['config'].get('series')
     if not series:
         return None
-    ended = job['status'] == 'completed' or (job['status'] == 'paused' and job['progress'].get('early_stop_reason'))
+    ended = job['status'] == 'completed'
     if not ended:
         return None
     waiting = [other for other in store.jobs(job['owner']) if (other['config'].get('series') or {}).get('id') == series['id']

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 SERVICE = all(importlib.util.find_spec(name) for name in ('flask', 'torch', 'transformers'))
+UI = importlib.util.find_spec('dash') is not None          # the page: not in the image of the worker
 
 
 class DocumentsTest(unittest.TestCase):
@@ -166,7 +167,7 @@ class LongTrainingPageTest(unittest.TestCase):
     def test_sizes_and_answers(self):
         from acan.vis.long_training import answers_view, footprint_view
         progress = dict(step=200, tokens_trained=102400, tokens_per_second=24., validation_nll=3.2, best_validation_nll=3.1,
-                        baseline_nll=3.6, process_peak_rss_kib=1_500_000, graft=dict(vocabulary=32000))
+                        baseline_nll=3.6, process_peak_rss_kib=1_500_000, reading=dict(vocabulary=32000))
         item = dict(progress=progress, config=self.job(0, 'running')['config'], status='running', checkpoint_bytes=30*1024**2,
                     checkpoints=dict(step=dict(count=3, bytes=90*1024**2), milestone=dict(count=1, bytes=30*1024**2), best=dict(count=1, bytes=30*1024**2)),
                     token_bytes=4*1024**2, corpus_bytes=10*1024**2, disk_free=3*1024**3, disk_total=100*1024**3)
@@ -254,8 +255,9 @@ class MediaTest(unittest.TestCase):
 
 @unittest.skipUnless(SERVICE, 'Requires LM service dependencies')
 class QueueOptionsTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_page_learns_the_concept_network_and_other_models_are_refused(self):
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
         for cuda in (False, True):
             config = validate_options(dict(profile(cuda), corpus_id='a'*32))
@@ -300,6 +302,7 @@ class FfmpegOnDemandTest(unittest.TestCase):
 
 
 class StructureProgressTest(unittest.TestCase):
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_the_structure_shows_how_far_it_is_and_what_is_left(self):
         from acan.vis.long_training import concept_summary, structure_progress
         start = dict(phase='tokens', width=1, seconds=0., step=1, steps=4)
@@ -310,7 +313,7 @@ class StructureProgressTest(unittest.TestCase):
         self.assertEqual(structure_progress(dict(phase='subconcepts', width=8, seconds=120., step=4, steps=4))[0], 1.)
         self.assertAlmostEqual(structure_progress(dict(phase='topics', width=0, seconds=60., step=4, steps=4,
                                                        part_permille=750))[0], .75)   # as learned, never back
-        progress = dict(graft=dict(vocabulary=8), step=0,
+        progress = dict(reading=dict(vocabulary=8), step=0,
                         structure=dict(phase='scale', width=4, seconds=60., step=3, steps=4, concepts=10, start=100))
         text = str(concept_summary(progress, dict(total_steps=45), status='running'))
         self.assertIn('struttura', text)
@@ -326,7 +329,7 @@ class StructureProgressTest(unittest.TestCase):
         text = str(concept_summary(progress, dict(total_steps=45), status='running'))
         self.assertIn('4° di 5, concetti · strato 2', text)
         # Perplexity and the concepts each level really uses, out of those it has.
-        measured = dict(graft=dict(vocabulary=8), step=20, validation_nll=4.95, validation_perplexity=141.2, baseline_nll=10.37,
+        measured = dict(reading=dict(vocabulary=8), step=20, validation_nll=4.95, validation_perplexity=141.2, baseline_nll=10.37,
                         network=dict(dim=64, layers=3, groups=[[8, 32], [8, 64], [8, 64]], parameters=2318542, bytes=9_000_000),
                         concepts_used=[19.3, 44.1, 25.0], layer_gates=[1.5, 0.84, 0.42])
         text = str(concept_summary(measured, dict(total_steps=45), status='running'))
@@ -347,6 +350,7 @@ class StructureProgressTest(unittest.TestCase):
                                         dict(layer=2, active=[20., 24.], in_use=[40., 48.], tied=None, concepts=[])]
         self.assertIn('19 di 32 · 44 di 64', str(concept_summary(measured, dict(total_steps=45), status='paused')))
 
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_growth_panel_shows_completed_scores_and_what_would_happen(self):
         from acan.vis.long_training import concept_summary
 
@@ -356,7 +360,7 @@ class StructureProgressTest(unittest.TestCase):
                        network=dict(dim=32, layers=1, groups=[[1, 16]], parameters=2048, bytes=8192),
                        candidate_network=dict(dim=32, layers=1, groups=[[1, 17]], parameters=2304, bytes=9216),
                        race_projection=dict(candidate='larghezza', held_out=5.993, grows=True, retained=False))
-        progress = dict(graft=dict(vocabulary=8), structure=network)
+        progress = dict(reading=dict(vocabulary=8), structure=network)
         config = dict(total_steps=45)
         text = str(concept_summary(progress, config, status='running'))
         for detail in ('tornata 2', 'In testa per NLL', '5.993', 'In prova · 75%', 'il doppio delle teste', 'In attesa',
@@ -374,7 +378,7 @@ class StructureProgressTest(unittest.TestCase):
         self.assertNotIn('In testa per NLL', str(concept_summary(progress, config, status='paused')))
 
         from acan.vis.long_training import concept_footprint_view, graph_section
-        item = dict(progress=dict(step=0, graft=dict(vocabulary=8)),
+        item = dict(progress=dict(step=0, reading=dict(vocabulary=8)),
                     config=dict(architecture='concepts', total_steps=10),
                     status='running', checkpoint_bytes=1024,
                     checkpoints={k: dict(count=0, bytes=0) for k in ('step', 'milestone', 'best')},

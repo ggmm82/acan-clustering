@@ -261,11 +261,11 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 ])
 
 
-def native_config(corpus, name, steps, length, save_steps, validation):
+def manual_config(corpus, name, steps, length, save_steps, validation):
     """A project of the manual form: the concept network."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
-                distillation_weight=0., early_stop_patience=0, validation_batches=int(validation or 8), device='auto',
+                validation_batches=int(validation or 8), device='auto',
                 chat_probes=True)
 
 
@@ -675,7 +675,7 @@ def register(app):
             action = dash.ctx.triggered_id
             if action == 'lm-start':
                 name = unique_name(name, (state or {}).get('jobs', []))
-                config = native_config(corpus, name, steps, length, save_steps, validation)
+                config = manual_config(corpus, name, steps, length, save_steps, validation)
                 job = backend(workspace, '/jobs', 'POST', config)['id']
                 backend(workspace, f'/jobs/{job}/start', 'POST')
                 return job, f'Addestramento di «{name}» avviato; puoi chiudere la pagina.'
@@ -793,8 +793,6 @@ def register(app):
             if best is not None and validation > best + .05:
                 detail.append(dbc.Alert(f'La validazione è risalita di {validation-best:.3f} rispetto al migliore mentre il training continua a scendere: '
                                         'il modello sta memorizzando il corpus. Usa il checkpoint migliore conservato.', color='warning'))
-        if metrics.get('early_stop_reason'):
-            detail.append(dbc.Alert(metrics['early_stop_reason']+' Puoi provare il migliore conservato; riprendi solo per un esperimento consapevole.',color='warning'))
         if metrics.get('dataset'):
             data=metrics['dataset'];unique=data['tokens']['train']
             validation_tokens=min(data['tokens']['validation']//(job['config']['sequence_length']+1),job['config'].get('validation_batches',8))*job['config']['sequence_length']
