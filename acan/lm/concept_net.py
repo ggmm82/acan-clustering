@@ -365,7 +365,7 @@ class ConceptNet:
             probs = self.probabilities(h[i:i + block])
             p = probs[np.arange(len(probs)), nxt[i:i + block]]
             if self.cached:                                  # the memory of the document, a block at a time
-                B, end = len(p), i + len(p)
+                end = i + len(p)
                 s = q[i:end] @ k[:end].T / np.sqrt(q.shape[1])                     # B x end
                 earlier = np.arange(end)[None, :] < np.arange(i, end)[:, None]
                 s = np.where(earlier, s, -np.inf)

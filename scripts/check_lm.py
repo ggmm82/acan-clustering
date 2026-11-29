@@ -49,7 +49,7 @@ def main():
     args = parser.parse_args()
     import torch, transformers
     from acan.lm.checkpoints import contract
-    torch.set_num_threads(1)
+    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))     # the cores of the CI runner: the tests compare with a tolerance
     suite = unittest.TestSuite()
     for pattern in SUITES:
         suite.addTests(unittest.defaultTestLoader.discover(str(ROOT/'tests'), pattern=pattern))

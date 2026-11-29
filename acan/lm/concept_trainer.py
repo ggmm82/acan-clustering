@@ -496,7 +496,7 @@ def evaluate(store, job, request, directory, check):
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
     limit = int(request.get('test_batches', 32))
-    values, targets, correct = [], [], 0
+    values, targets = [], []
     for index in blocks.evaluation_indices('test', limit):
         check()
         piece = np.asarray(blocks._block('test', index), np.int64)

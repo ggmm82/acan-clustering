@@ -283,7 +283,7 @@ class DirectionsTest(unittest.TestCase):
         restored = Network.restore(ConceptNet(old_config, old.p))
         self.assertEqual(restored.config['families'], [16, 8])     # the sixteen families an older network kept
         np.testing.assert_allclose(restored.export().document(ids), old.document(ids), atol=1e-5)
-        self.assertTrue(all(float(layer.content.abs().max()) == 0. for layer in restored.layers))
+        self.assertTrue(all(float(layer.content.detach().abs().max()) == 0. for layer in restored.layers))
 
     def test_wider_more_groups_and_a_longer_window_read_as_before(self):
         import torch

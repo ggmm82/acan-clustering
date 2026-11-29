@@ -743,7 +743,6 @@ class Network(nn.Module):
         """The map of ``widened`` on a dictionary of tensors named as the parameters: the parameters themselves, or
         (``moments``) the statistics the optimizer keeps for them."""
         D, H, d = self.config['dim'], self.config['heads'], self.config['head_dim']
-        linear_c = bool(self.config.get('linear_concepts', True)) and bool(self.config.get('tabular_hierarchy', True))
         half = (lambda W: W) if moments else (lambda W: W / 2)
         def apart(W, dim):                                     # two copies along dim, perturbed in opposite ways
             e = 0. if moments or not noise else torch.randn_like(W) * noise * (W.std() + 1e-6)

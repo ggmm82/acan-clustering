@@ -135,7 +135,7 @@ jobs:
             reports/paper-audit.json
             reports/paper-benchmarks.zip
   generative:
-    name: Generative causal/resume contracts and worker image
+    name: Generative concept network and worker image
     needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 25

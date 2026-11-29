@@ -258,7 +258,7 @@ def answer_walk_view(data, walk):
         return dbc.Alert('Questo modello non ha il percorso delle risposte: compare al prossimo salvataggio.', color='info',
                          className='small py-2'), None, None
     path, trail = paths[index], walk.get('trail') or []
-    words, start = path['words'], path['prompt_length']
+    words = path['words']
     current = trail[-1] if trail else None
     tokens = [dbc.Button(_word(words, step['position']), id={'type': 'lm-walk-go', 'index': f"token:{step['position']}"},
                          size='sm', className='me-1 mb-1', color='primary',
