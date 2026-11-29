@@ -448,9 +448,7 @@ class ConceptNet:
 
         nodes, edges, kept = [], [], []
         for i in range(self.layers):
-            role = ('concetto' if self.layers == 1 else
-                    ('astrazione' if i == 0 else
-                     ('sotto-concetto particolare' if i == self.layers - 1 else 'concetto intermedio')))
+            role = f'concetto dello strato {i + 1}'              # which layer is more general, the races decide
             t = np.concatenate(found[i])                                       # positions x H x K
             H, K = t.shape[1:]
             share = t.sum(0) / np.maximum(t.sum((0, 2))[:, None], 1e-12)       # H x K

@@ -566,7 +566,7 @@ def concept_footprint_view(item):
             ('Migliore finora', number(progress.get('best_validation_nll'))),
             ('Prima di leggere questo testo', number(progress.get('baseline_nll')))]),
         *([('Grafo dei concetti', [
-            ('Apprendimento', 'si è fermata: la validazione non migliorava più' if progress.get('network_stopped') else 'raffina concetti e sotto-concetti a ogni pezzo'),
+            ('Apprendimento', 'si è fermata: la validazione non migliorava più' if progress.get('network_stopped') else 'raffina i concetti di ogni strato a ogni pezzo'),
             *[(f"Crescita a {race['tokens']:,} token" + (f" · tornata {race['round']}" if race.get('round') else ''), _race_summary(race))
               for race in progress.get('network_races') or []],
             *[(f"Livello {layer['layer']}",
@@ -599,10 +599,10 @@ def graph_section(item):
     progress = item['progress'] or {}
     graph = network_graph_view(progress.get('network_graph'))
     if graph is None:
-        waiting = ('Il grafo ispezionabile di concetti, astrazioni e sotto-concetti compare appena i token sono pronti e la rete legge il primo brano.'
+        waiting = ('Il grafo dei concetti, strato per strato, compare appena i token sono pronti e la rete legge il primo brano.'
                    if item.get('status') in ('queued', 'preparing') or not reading(progress) else
-                   'Il grafo ispezionabile di concetti, astrazioni e sotto-concetti si sta popolando sul testo di validazione…')
-        return html.Div([html.H6('Il grafo ispezionabile di concetti, astrazioni e sotto-concetti', className='mt-3'),
+                   'Il grafo dei concetti, strato per strato, si sta popolando sul testo di validazione…')
+        return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
                          html.P(waiting, className='small text-muted')])
     return graph
 
@@ -611,13 +611,12 @@ MAX_GRAPH_CONCEPTS_PER_LEVEL = 8
 
 
 def _level_label(layer, total):
+    # no order of generality is assumed: how many concepts every layer has, and which is more general, the races decide
     if total <= 1:
-        return f'Livello {layer} · Concetti'
+        return f'Strato {layer} · legge i token'
     if layer == 1:
-        return 'Livello 1 · Astrazioni generali'
-    if layer == total:
-        return f'Livello {layer} · Sotto-concetti particolari'
-    return f'Livello {layer} · Concetti intermedi'
+        return 'Strato 1 · legge i token'
+    return f'Strato {layer} · legge lo scarto dello strato {layer - 1}'
 
 
 def _short_word(words):
@@ -652,12 +651,13 @@ def network_graph_view(graph):
     ], className='align-items-center mb-1') if len(heads) > 1 else
         html.Div(dbc.RadioItems(id='lm-network-head', options=[dict(label='Vista 1', value=default_head)],
                                 value=default_head, style={'display': 'none'})))
-    note = html.P("Dall'alto verso il basso: dal livello delle astrazioni generali fino ai sotto-concetti particolari (come nel grafo tabulare). "
-                  "Ogni nodo indica «contesto riconosciuto → token predetto» e la sua quota nella vista. "
-                  "Le linee blu mostrano l'ereditarietà padre → sotto-concetto (anche da più concetti padre contemporaneamente). "
-                  "Clicca su un nodo per vedere tutti i suoi concetti padre (% padre), i sotto-concetti figli e i legami contestuali.",
+    note = html.P("Dall'alto verso il basso, gli strati nell'ordine in cui la rete li legge: il primo legge i token, ogni strato dopo "
+                  "legge lo scarto che lo strato precedente non spiega. Quanti concetti ha ogni strato, e quale è più generale, lo "
+                  "decidono le gare. Ogni nodo indica «contesto riconosciuto → token predetto» e la sua quota nella vista. "
+                  "Le linee blu legano un concetto ai concetti dello strato dopo in cui cadono le stesse posizioni (anche più d'uno). "
+                  "Clicca su un nodo per vedere da quali concetti dello strato prima arrivano le sue posizioni, dove vanno nello strato dopo e i legami contestuali.",
                   className='small text-muted mt-1')
-    return html.Div([html.H6('Il grafo ispezionabile di concetti, astrazioni e sotto-concetti', className='mt-3'),
+    return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
                      selector,
                      dcc.Graph(id='lm-network-graph', figure=network_graph_figure(graph, head=default_head),
                                config={'displayModeBar': False}),
@@ -800,7 +800,7 @@ def network_graph_figure(graph, selected=None, head=1):
 
 
 def network_graph_info(graph, selected):
-    """What a chosen concept is: its abstraction/sub-concept role, multiple parents, specializations, and predicted tokens."""
+    """What a chosen concept is: its layer, where its positions come from and go to in the layers around, and its tokens."""
     by = {n['id']: n for n in graph['nodes']}
     if selected not in by:
         return None
@@ -808,9 +808,9 @@ def network_graph_info(graph, selected):
     out = sorted([e for e in graph['edges'] if e['source'] == selected], key=lambda e: -e['weight'])
     into = sorted([e for e in graph['edges'] if e['target'] == selected],
                   key=lambda e: -(e.get('parent_share', e['weight'])))
-    out_label = lambda e: 'specializza in sotto-concetto' if e['kind'] == 'porta a' else 'legge nel contesto'
-    in_label = lambda e: 'concetto padre' if e['kind'] == 'porta a' else 'è letto da'
-    in_metric = lambda e: (f"{e['parent_share']:.0%} padre" if e['kind'] == 'porta a' and 'parent_share' in e
+    out_label = lambda e: 'le sue posizioni vanno nello strato dopo in' if e['kind'] == 'porta a' else 'legge nel contesto'
+    in_label = lambda e: 'le sue posizioni arrivano dallo strato prima da' if e['kind'] == 'porta a' else 'è letto da'
+    in_metric = lambda e: (f"{e['parent_share']:.0%} delle posizioni" if e['kind'] == 'porta a' and 'parent_share' in e
                            else f"{e['weight']:.2f}")
     rows = [html.Tr([html.Td(in_label(e)), html.Td(f"{e['source']} · {_concept_name(by[e['source']])}"), html.Td(in_metric(e))])
             for e in into if e['source'] in by] + \

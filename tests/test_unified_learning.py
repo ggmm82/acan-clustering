@@ -597,7 +597,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(len(set(lex_groups[4:10]) & set(lex_groups[10:16])), 0)
 
         g_data = pyr.export().graph([np.arange(1, 30), np.arange(5, 35)])
-        self.assertTrue({n['role'] for n in g_data['nodes']} <= {'astrazione', 'concetto intermedio', 'sotto-concetto particolare'})
+        self.assertTrue({n['role'] for n in g_data['nodes']} <= {f'concetto dello strato {i}' for i in (1, 2, 3)})   # no generality assumed
         self.assertIsNotNone(network_graph_figure(g_data, head=1))
         if g_data['nodes']:
             self.assertIsNotNone(network_graph_info(g_data, g_data['nodes'][0]['id']))
