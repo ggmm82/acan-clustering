@@ -480,8 +480,10 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(restored.limits['max_dim'], 32)
         restored.add(stream[300:600], stream[300:900], held, lambda: None)
         self.assertGreaterEqual(restored._learner.learner.steps, 12_345)
-        # a step halved by an older version (1.5e-3 saved) is not inherited: the schedule of the steps decides it
-        self.assertEqual(restored._learner.learner.lr, 3e-3)
+        # a step halved by an older version (1.5e-3 saved) is not inherited: the schedule of the steps decides it; only a
+        # wider network won in a race goes on at half the step, its coordinates moving in pairs
+        wider = sum(1 for race in restored.races if race['choice'] == 'larghezza' and not race['retained'])
+        self.assertEqual(restored._learner.learner.lr, 3e-3 / 2 ** wider)
 
     @unittest.skipUnless(TORCH, 'PyTorch required')
     def test_hierarchical_abstraction_subconcept_graph_and_pure_concept_share(self):
@@ -493,7 +495,7 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.vis.long_training import network_graph_figure, network_graph_info
 
         torch.manual_seed(7)
-        # 1. Zero-K^2 multi-view pyramid (Regime A + Regime B routed sub-concepts): no K^2 A or parent matrices!
+        # 1. Zero-K^2 multi-view network: no K^2 A or parent matrices
         pyr = Network(dict(vocabulary=64, dim=32, layers=3, heads=4, concepts=[16, 64, 128],
                            window=1, view_window=16, tabular_hierarchy=True, grouped=True),
                       groups=np.arange(64) // 8)
@@ -509,7 +511,7 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertEqual(fp, pyr.export().footprint())
 
         # 2. Torch, NumPy bulk, NetCursor (observe + prefill), restore, and all growth morphisms agree
-        #    on BOTH Regime A (K <= 32) and Regime B (K = 64 routed Top-m sub-concepts)!
+        #    with every concept in the memory (K <= 32) and with the memory in families (K = 64: 32 families).
         routed = Network(dict(vocabulary=32, dim=16, layers=2, heads=2, concepts=[16, 64],
                               window=2, view_window=8, tabular_hierarchy=True, grouped=True),
                          groups=np.arange(32) // 6)
@@ -524,7 +526,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(np.log(exported.targets(ids)), expected, atol=2e-4)
         whole = exported.document(ids)
         cursor = exported.cursor()
-        self.assertEqual(cursor.mass[1].shape, (2, 16))  # O(1) macro-cluster memory even when K_2 = 64!
+        self.assertEqual(cursor.mass[1].shape, (2, 32))  # the memory keeps 32 families even when K_2 = 64
         cursor.prefill(ids[:11])
         for tok in ids[11:-1]:
             cursor.observe(tok)
@@ -536,7 +538,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(heads_zero.export().document(ids), whole, atol=1e-5)
         restored = Network.restore(ConceptNet.from_arrays(exported.arrays()))
         np.testing.assert_allclose(restored.export().document(ids), whole, atol=1e-5)
-        # Verify analytical backward + online Fisher-EM on routed sub-concepts runs cleanly:
+        # Gradient and online Fisher-EM on a layer whose memory is in families run cleanly:
         self.assertTrue(np.isfinite(Learner(routed, lr=2e-3, tokens=64).learn(np.r_[ids, 31, ids, 31], eos=31, warmup=2)))
 
         # Legacy checkpoints with explicit A / parent matrices remain 100% restorable and consistent:
@@ -548,6 +550,7 @@ class GradualTabularEMTest(unittest.TestCase):
         np.testing.assert_allclose(leg_restored.export().document(ids), legacy.export().document(ids), atol=1e-5)
 
         # Adding a tabular sub-concept layer starts closed (t=0 exact) and opens cleanly by gradient (no dead gate=0).
+        torch.manual_seed(0)                                   # its own start, not what the checks above left
         layered = Network(dict(vocabulary=24, dim=16, layers=1, heads=2, concepts=4, window=2, view_window=8))
         qa_stream = []
         rng = np.random.default_rng(11)
