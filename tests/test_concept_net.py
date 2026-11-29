@@ -270,23 +270,41 @@ class DirectionsTest(unittest.TestCase):
             for p in net.parameters():
                 p.add_(torch.randn_like(p) * .3)
         text = NetText(50, 49, 1 << 22, growth=True)
-        text._decide_docs = [np.random.default_rng(4).integers(0, 49, 120)]
-        race = text._concept_usage(net)                        # the share of the concepts in use the race looks at
-        used, gates = text.race_measures(net.export())         # what the page shows
-        self.assertEqual(used, [share * k for share, k in zip(race, (8, 16))])
-        self.assertEqual(gates, text._gates(net))
-        # all the decision text is counted, not a piece of it: the same masses as one reading of every document
+        self.assertEqual(text.race_measures(net.export()), (None, None))   # nothing learned yet: nothing counted
+        # the count is the memberships of what the network learned, summed: here one pass over ten documents
         many = [np.random.default_rng(5 + i).integers(0, 49, 600) for i in range(10)]
-        text._decide_docs = many
+        net.train()
+        with torch.no_grad():
+            for doc in many:
+                x = torch.as_tensor(doc[None, :-1])
+                net.target_log_probs(x, torch.ones_like(x, dtype=torch.float32), torch.as_tensor(doc[None, 1:]))
         found = None
         for doc in many:
-            layers = []; net.export().states(doc, layers)
+            layers = []; net.export().states(doc[:-1], layers)
             sums = [t.sum(0) for t in layers]
             found = sums if found is None else [a + b for a, b in zip(found, sums)]
         for share, mass in zip(text._concept_shares(net), found):
-            np.testing.assert_allclose(share, mass / mass.sum(-1, keepdims=True), rtol=1e-5)
-        text._decide_docs = None
-        self.assertEqual(text.race_measures(net.export()), (None, None))
+            np.testing.assert_allclose(share, mass / mass.sum(-1, keepdims=True), rtol=1e-4)
+        race = text._concept_usage(net)                        # the share of the concepts in use the race looks at
+        text._piece_shares = text._counted(net)                # what the page reads once the piece is learned
+        used, gates = text.race_measures(net.export())         # what the page shows
+        self.assertEqual(used, [share * k for share, k in zip(race, (8, 16))])
+        self.assertEqual(gates, text._gates(net))
+        from types import SimpleNamespace
+        # the count of the last piece is saved with the queue and read back
+        text.model = SimpleNamespace(net=net.export(), tables={})
+        text.network_done = False
+        back = NetText.from_arrays(text.arrays())
+        for a, b in zip(back._piece_shares, text._concept_shares(text.model.net)):
+            np.testing.assert_allclose(a, b)
+        self.assertEqual(len(back._piece_shares), 2)
+        # a split gives each child half of what its parent used; a new layer starts its count from nothing
+        before = net.layers[1].used.clone()
+        net.split_concepts(1, scale=0)
+        torch.testing.assert_close(net.layers[1].used[:, 0::2], before / 2)
+        torch.testing.assert_close(net.layers[1].used[:, 1::2], before / 2)
+        net.add_layer()
+        self.assertIsNone(net.layers[-1].used)
 
     def test_wider_more_groups_and_a_longer_window_read_as_before(self):
         import torch

@@ -184,6 +184,9 @@ class ConceptAttention(nn.Module):
         self.window = window
         self.chunk = 128
         self._em_stats = None
+        # How much every concept was used in what the layer learned since the count began (heads x concepts): the
+        # memberships the EM computes anyway, summed. The races read in it which concepts the layer really uses.
+        self.used = None
 
     def _above_stats(self, t_prob):
         g_bar = torch.einsum('...hk,hkd->...hd', t_prob, self.g)
@@ -237,6 +240,7 @@ class ConceptAttention(nn.Module):
             tf = td.flatten(0, 1).permute(1, 2, 0)
             xf = xd.flatten(0, 1).transpose(0, 1)
             bc = tf.sum(-1)
+            self.used = bc.clone() if self.used is None or self.used.shape != bc.shape else self.used + bc
             bu = torch.bmm(tf, xf)
             x2 = xf.square()
             bq = torch.bmm(tf, x2)
@@ -420,6 +424,8 @@ class Network(nn.Module):
             log_s = torch.stack([child_log_s, child_log_s], dim=2).reshape(layer.h, 2 * K, layer.d)
             log_c = torch.stack([layer.log_c, layer.log_c], dim=2).reshape(layer.h, 2 * K) - math.log(2)
         layer.g, layer.log_s, layer.log_c, layer.content = (nn.Parameter(x.contiguous()) for x in (g, log_s, log_c, content))
+        if layer.used is not None:                             # each child has used half of what its parent did
+            layer.used = torch.stack([layer.used / 2, layer.used / 2], dim=2).reshape(layer.h, 2 * K)
         if scale:
             layer._awakened = True
         layer.families = split_families(K, layer.families)
@@ -466,6 +472,8 @@ class Network(nn.Module):
                            cache=2 * (self.config.get('cache') or 0),
                            res_var_div=2. * float(self.config.get('res_var_div', 1.)))
         grown.load_state_dict(self._widen({k: v.detach().clone() for k, v in self.state_dict().items()}, noise=noise))
+        for old, new in zip(self.layers, grown.layers):        # the same concepts: the same use
+            new.used = None if old.used is None else old.used.clone()
         return grown
 
     def _widen(self, values, moments=False, noise=0.):
@@ -534,6 +542,8 @@ class Network(nn.Module):
         gradients from the first batch."""
         grown = self._like(heads=2 * self.config['heads'])
         grown.load_state_dict(self._grow_heads({k: v.detach().clone() for k, v in self.state_dict().items()}, noise=noise))
+        for old, new in zip(self.layers, grown.layers):        # every head and its copy: the use of the head
+            new.used = None if old.used is None else torch.cat([old.used, old.used], 0)
         return grown
 
     def _grow_heads(self, values, moments=False, moments_power=1, noise=0.):
@@ -592,6 +602,8 @@ class Network(nn.Module):
         new = {k: (torch.cat([v, torch.zeros_like(v)], 0) if k.endswith('.near') else v)
                for k, v in self.state_dict().items()}
         grown.load_state_dict(new)
+        for old, layer in zip(self.layers, grown.layers):
+            layer.used = None if old.used is None else old.used.clone()
         return grown
 
     def footprint(self):

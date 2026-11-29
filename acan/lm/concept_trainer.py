@@ -334,10 +334,10 @@ def run_training(root, identifier, stop_event=None):
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
             # The concepts every layer has in use and the gates of the layers, measured as the races measure them: the
-            # same count on the same decision text, so the page shows what the next race will see
-            source = measurer if measurer is not None else model    # the copy that is learning knows the decision text
+            # same count, on the piece learned, so the page shows what the next race will see
+            source = measurer if measurer is not None else model    # the copy that is learning has the count
             used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
-            if used is None:                                    # no decision text yet: the concepts of the validation text
+            if used is None:                                    # nothing learned yet: the concepts of the validation text
                 used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
                 gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
             target['concepts_used'] = [round(u, 1) for u in used]

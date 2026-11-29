@@ -112,6 +112,7 @@ class NetText:
         self.trace = []                                        # [steps learned, validation NLL] whenever it is measured
         self.watch = None                                      # the pieces the chart is measured on (the queue's validation)
         self.piece = 0
+        self._piece_shares = None                              # the use of the concepts in the last piece learned
 
     def prepare_warm_start(self, growth=None, limits=None):
         """Realign queue-relative counters and optional growth ceilings when starting a new corpus from an earlier model."""
@@ -172,36 +173,45 @@ class NetText:
         before = sum(gates[:-1]) / len(gates[:-1])
         return before <= 0 or gates[-1] * 100 >= share * before
 
-    def _concept_shares(self, network):
-        """The mass of every concept of every layer on the decision text (heads x concepts, each head summing to 1),
-        for the network that learns or for its numpy reading (ConceptNet). None without decision text. All the decision
-        text is read: a shorter piece would miss the rare concepts, and the more concepts a layer has the more it would
-        undercount them, holding back the largest layers."""
-        docs = [np.asarray(doc, np.int64) for doc in (getattr(self, '_decide_docs', None) or []) if len(doc) >= 2]
-        if not docs:
+    @staticmethod
+    def _counted(network):
+        """The use of every concept of every layer in what the network learned since its count began (heads x
+        concepts, each head summing to 1): the memberships the learning computes anyway, summed. None when a layer has
+        not counted anything yet."""
+        if network is None or hasattr(network, 'p'):             # a numpy reading has not learned anything itself
             return None
-        key = (id(network), int(self.tokens), len(self.races), tuple(network.config['concepts']))
-        if getattr(self, '_shares_key', None) == key:
-            return self._shares
-        net = network if hasattr(network, 'p') else network.export()
-        found = None
-        for doc in docs:
-            layers = []
-            net.states(doc, layers)
-            found = [[] for _ in layers] if found is None else found
-            for i, t in enumerate(layers):
-                found[i].append(t)
+        layers = list(network.layers)
+        if not layers:
+            return None
         shares = []
-        for ts in found:
-            t = np.concatenate(ts).sum(0)                       # heads x concepts
-            shares.append(t / np.maximum(t.sum(-1, keepdims=True), 1e-12))
-        self._shares_key, self._shares = key, shares
+        for layer in layers:
+            used = getattr(layer, 'used', None)
+            if used is None or float(used.sum()) <= 0.:
+                return None
+            u = used.detach().double().cpu().numpy()
+            shares.append(u / np.maximum(u.sum(-1, keepdims=True), 1e-300))
         return shares
 
+    def _concept_shares(self, network):
+        """The share of every concept of every layer in the text the network learned (heads x concepts, each head
+        summing to 1), for the network that learns or for its numpy reading (ConceptNet). It is counted on the
+        memberships of the learning itself: the piece just read (the network that learns, while it reads a piece, and
+        the races of a piece after the first round), else the whole piece read before. A million tokens see also the
+        rare concepts, and the count grows with the text, not with a fixed sample. None before anything was learned."""
+        if hasattr(network, 'p'):                                # the numpy reading: the network that learns it
+            learning = self._learner.learner.network if getattr(self, '_learner', None) is not None else None
+            shapes = [tuple(network.p[f'layers.{i}.g'].shape[:2]) for i in range(network.layers)]
+        else:
+            learning, shapes = network, [tuple(layer.g.shape[:2]) for layer in network.layers]
+        for shares in (self._counted(learning) if learning is not None else None, getattr(self, '_piece_shares', None)):
+            if shares is not None and [tuple(x.shape) for x in shares] == shapes:
+                return shares
+        return None
+
     def _concept_usage(self, network):
-        """The share of its concepts every layer really uses on the decision text: a concept counts when it holds at
+        """The share of its concepts every layer really uses in the text it learned: a concept counts when it holds at
         least a tenth of the share it would have if all were alike (language uses its concepts unevenly, as its words:
-        a measure of evenness would stay low with every concept in use). Mean over the heads; None without text."""
+        a measure of evenness would stay low with every concept in use). Mean over the heads; None before learning."""
         shares = self._concept_shares(network)
         if shares is None:
             return None
@@ -210,8 +220,8 @@ class NetText:
 
     def race_measures(self, net):
         """What the races look at, for the page: the concepts every layer has in use (mean over its heads, counted as
-        the race of the concepts counts them, on the same decision text) and the gate of every layer. ``net`` is a
-        ConceptNet. (None, None) without decision text."""
+        the race of the concepts counts them) and the gate of every layer. ``net`` is a ConceptNet. (None, None)
+        before anything was learned."""
         shares = self._concept_shares(net)
         if shares is None:
             return None, None
@@ -272,6 +282,13 @@ class NetText:
                 self._learner.learner.lr = saved_lr
                 while self._learner.decision <= self._learner.learned:
                     self._learner.decision *= 2
+        # the use of the concepts in the piece just read is what the races of this piece look at; the count begins
+        # again for this piece
+        counted = self._counted(self._learner.learner.network)
+        if counted is not None:
+            self._piece_shares = counted
+        for layer in self._learner.learner.network.layers:
+            layer.used = None
         if self.decide_on is not None:                          # all the validation of the queue: small gains are seen
             if getattr(self, '_decide_docs', None) is None:
                 self._decide_docs = self._held([self.decide_on], self._learner.learner.longest)   # as long as in learning
@@ -769,6 +786,9 @@ class NetText:
                 "tail": np.asarray(self.tail, np.int64)}
         if self.model is not None:
             data.update(self.model.net.arrays('net.'))
+            shares = self._concept_shares(self.model.net)         # the use of the concepts the races will look at
+            for i, share in enumerate(shares or ()):
+                data[f'used.{i}'] = np.asarray(share, np.float64)
         return data
 
     @classmethod
@@ -787,6 +807,8 @@ class NetText:
         net = ConceptNet.from_arrays(data, 'net.')
         if net is not None:
             text.model = SimpleNamespace(net=net, tables={})
+            if all(f'used.{i}' in data for i in range(net.layers)):
+                text._piece_shares = [np.asarray(data[f'used.{i}'], np.float64) for i in range(net.layers)]
             text.network = {k: net.config[k] for k in ('dim', 'layers', 'heads', 'concepts', 'window', 'view_window',
                                                        'grouped', 'cache',
                                                        'sentinel', 'res_var_div')

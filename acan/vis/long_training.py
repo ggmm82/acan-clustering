@@ -342,7 +342,7 @@ def _concepts_used_tile(used, shape, threshold=0):
     """How many of its concepts each layer has in use (a concept counts when it holds at least a tenth of the share
     of a fair split, as the race of the concepts counts them), mean over the heads."""
     if not used:
-        return _tile('Concetti usati', '—', 'si misura sul testo della decisione, come la gara')
+        return _tile('Concetti usati', '—', 'si conta sul pezzo imparato, come la gara')
     have = [concepts for _, concepts in (shape or {}).get('groups', [])]
     parts = [f'{u:.0f} di {have[i]}' if i < len(have) else f'{u:.0f}' for i, u in enumerate(used)]
     note = 'concetti in uso per testa, strato per strato, contati come la gara sullo stesso testo'

@@ -386,7 +386,13 @@ class GradualTabularEMTest(unittest.TestCase):
         from acan.lm.concept_net_training import Network as _Net
         gated = NetText(31, eos, 1 << 22, max_context=32, growth=True)
         two = _Net(dict(vocabulary=31, dim=16, layers=2, heads=2, concepts=[4, 8], window=1))
-        gated._decide_docs = [stream[:40], stream[40:90]]
+        def read(network, ids):                                              # a pass of learning, without a step
+            x = torch.as_tensor(np.asarray(ids)[None, :-1]); network.train()
+            with torch.no_grad():
+                network.target_log_probs(x, torch.ones_like(x, dtype=torch.float32), torch.as_tensor(np.asarray(ids)[None, 1:]))
+        import torch
+        self.assertIsNone(gated._concept_usage(two))                            # nothing learned: nothing counted
+        read(two, stream[:90])
         usage = gated._concept_usage(two)
         self.assertTrue(len(usage) == 2 and all(0 < u <= 1 for u in usage))
         gated.split_usage = 0                                                   # 0: every layer races, as before
@@ -416,7 +422,7 @@ class GradualTabularEMTest(unittest.TestCase):
         sparse = _Net(dict(vocabulary=31, dim=16, layers=1, heads=2, concepts=[8], window=1))
         with torch.no_grad():
             sparse.layers[0].log_c[:, 4:] = -30.                         # four concepts of every head hold nothing
-        gated._decide_docs = [stream[:200], stream[200:400]]
+        read(sparse, stream[:400])
         self.assertEqual(NetText._concept_usage(gated, sparse), [.5])    # (the instance one is replaced above)
 
         # The width it starts from, chosen apart from the ceiling: it starts there and can still widen.
