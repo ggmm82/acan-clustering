@@ -108,13 +108,36 @@ def _export_concepts(directory, snapshot, name, receipt, job):
     return destination
 
 
-def hub_code_files():
-    """The files transformers loads with trust_remote_code: configuration, model and the numpy network, named neutrally."""
+def neutral_source(text):
+    """The source as it goes to the Hub: the model carries no reference to this package, so the folder works on its own."""
     import re
+    text = text.replace('acan.concept_algebra', 'concept_algebra')
+    text = re.sub(r'acan/[\w/.]+', 'the model documentation', text)
+    return re.sub(r'\bacan\b', lambda match: 'Concept' if match.group(0).isupper() else 'concept', text, flags=re.IGNORECASE)
+
+
+def _standalone(text, source, module='acan.concept_algebra'):
+    """``text`` with its import of ``module`` replaced by the code in ``source``: transformers copies the modules a
+    modeling file imports directly, and no deeper, so the network travels as one file."""
+    import ast
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module:
+            return text.replace(ast.get_source_segment(text, node), source, 1)
+    return text
+
+
+def hub_code_files():
+    """The files transformers loads with trust_remote_code: configuration, model and the numpy networks (the unified one
+    and the earlier concept network), named neutrally. The unified network carries the algebra it uses inside itself."""
     here = Path(__file__).resolve().parent
-    network = re.sub(r'acan/[\w/.]+', 'the model documentation', (here/'concept_net.py').read_text())
-    return {'configuration_concept_lm.py': (here/'hub'/'configuration_concept_lm.py').read_bytes(),
-            'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes(), 'concept_net.py': network.encode()}
+    algebra = (here.parent/'concept_algebra.py').read_text(encoding='utf-8').splitlines()
+    unified = _standalone((here/'unified_concept_lm.py').read_text(encoding='utf-8'),
+                          '\n'.join(line for line in algebra if not line.startswith('from __future__ import'))+'\n')
+    code = {'configuration_concept_lm.py': (here/'hub'/'configuration_concept_lm.py').read_bytes(),
+            'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes()}
+    code.update({name: neutral_source(text).encode() for name, text in
+                 {'concept_net.py': (here/'concept_net.py').read_text(encoding='utf-8'), 'unified_concept_lm.py': unified}.items()})
+    return code
 
 
 CHAT_TEMPLATE = ("{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
@@ -145,7 +168,8 @@ def hub_files(weights, tokenizer_dir, net_config, eos, context, card, facts):
             content = json.dumps(dict(json.loads(content), chat_template=CHAT_TEMPLATE), indent=2).encode()
         payloads[item.name] = content
     payloads.update(hub_code_files())
-    payloads['LICENSE-code'] = b'MIT License: the code of this repository (configuration_concept_lm.py, modeling_concept_lm.py, concept_net.py).\n'
+    payloads['LICENSE-code'] = (b'MIT License: the code of this repository (configuration_concept_lm.py, modeling_concept_lm.py,\n'
+                                b'unified_concept_lm.py, concept_net.py).\n')
     return payloads
 
 
@@ -229,7 +253,7 @@ def model_card(job, state, net_config, texts, licence, test):
              'print(chat([{"role": "user", "content": "Ciao! Chi sei?"}], max_new_tokens=128)[0]["generated_text"][-1]["content"])', '```', '',
              'or with `AutoModelForCausalLM.from_pretrained("<user>/<model>", trust_remote_code=True)` and `generate`. '
              'Requirements: `transformers`, `torch`, `numpy`, `safetensors`. The network is computed with numpy; the code '
-             '(`modeling_concept_lm.py`, `concept_net.py`) is under the MIT licence.', '',
+             '(`modeling_concept_lm.py`, `unified_concept_lm.py`, `concept_net.py`) is under the MIT licence.', '',
              '## Measures', '']
     if nll is not None:
         lines.append(f"- validation error {nll:.3f} nats per token (perplexity {math.exp(nll):,.1f})")
