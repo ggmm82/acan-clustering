@@ -29,7 +29,7 @@ def profile(cuda, size=None):
     ``size`` is accepted for earlier callers and ignored."""
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
-                chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
+                chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=250_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
                 concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
                 concept_growth_kinds=['concetti', 'strato'])
@@ -907,7 +907,7 @@ layout = html.Div([
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Un passo è un pezzo di al massimo un milione di token nuovi. Alla fine, la rete rilegge tutto il testo finché la validazione migliora. "
+             html.Small("Un passo è un pezzo di testo nuovo (250.000 token al massimo con le impostazioni proposte). Alla fine, la rete rilegge tutto il testo finché la validazione migliora. "
                         "Si salva anche ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Il grafo di concetti cresce con i dati'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti da scegliere: «0» lascia che concetti, punti di vista "
