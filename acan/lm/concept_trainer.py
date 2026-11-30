@@ -1,8 +1,8 @@
-"""Train, validate and checkpoint the concept network of text (acan/lm/net_text.py) from the long queue.
+"""Train, validate and checkpoint the concept language model from the long queue.
 
-The generative model is the concept network: every position of the text belongs to concepts of every layer, each
-concept adds its content to the state, and the network predicts the next token; concepts, layers and points of view
-grow with the data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
+The generative model is the concept network: every position of the text belongs to concepts of every level, each
+concept adds its content to the state, and the network predicts the next token; concepts and levels grow with the
+data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
 """
 import json
 import math
@@ -14,6 +14,7 @@ import numpy as np
 
 from . import checkpoints
 from .corpus_data import PreparationPaused
+from .queue_options import growth_kinds
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -177,14 +178,19 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
 
 
 def apply_growth_options(model, config):
-    """The growth options of the queue, as they are now: whether it grows, which growths may race, the ceilings."""
+    """The growth options of the queue, as they are now: whether it grows, which growths may race, the ceilings.
+
+    The unified concept model knows two growths, its concepts and its layers: the names an older project used are
+    read as those two, so a saved project grows instead of staying still. The network of before still receives the
+    names as they are, for its own races."""
     model.growth = bool(config.get('concept_network_growth', True))
     kinds = config.get('concept_growth_kinds')
-    model.kinds_allowed = None if kinds is None else set(kinds)
-    model.split_usage = max(0, min(100, int(config.get('concept_split_usage') or 0)))
-    model.layer_usage = max(0, min(100, int(config.get('concept_layer_usage') or 0)))
-    model.limits = model._clean_limits(dict(max_dim=config.get('concept_max_dim'), max_layers=config.get('concept_max_layers'),
-                                            max_heads=config.get('concept_max_heads'), max_concepts=config.get('concept_max_concepts')))
+    if hasattr(model, '_run_morphogenesis'):
+        model.kinds_allowed = set(growth_kinds(kinds))
+    else:
+        model.kinds_allowed = None if kinds is None else set(kinds)
+    model.limits = model._clean_limits(dict(max_layers=config.get('concept_max_layers'),
+                                            max_concepts=config.get('concept_max_concepts')))
 
 
 def answer_path(model, ids, produced, tokenizer, state):
@@ -268,9 +274,7 @@ def run_training(root, identifier, stop_event=None):
         budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
         growth = bool(config.get('concept_network_growth', True))
-        limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
-                      max_layers=int(config.get('concept_max_layers') or 0),
-                      max_heads=int(config.get('concept_max_heads') or 0),
+        limits = dict(max_layers=int(config.get('concept_max_layers') or 0),
                       max_concepts=int(config.get('concept_max_concepts') or 0))
         if previous:
             model, state = load(previous, identity, budget)
@@ -295,9 +299,7 @@ def run_training(root, identifier, stop_event=None):
                     len(tokenizer), tokenizer.eos_token_id, budget,
                     max_context=config.get('concept_context', 512),
                     growth=growth, limits=limits,
-                    start=dict(dim=int(config.get('concept_start_dim') or 0),
-                               layers=int(config.get('concept_start_layers') or 0),
-                               heads=int(config.get('concept_start_heads') or 0),
+                    start=dict(layers=int(config.get('concept_start_layers') or 0),
                                concepts=int(config.get('concept_start_concepts') or 0)),
                     seed=int(config.get('seed', 42)),
                 )
@@ -324,15 +326,13 @@ def run_training(root, identifier, stop_event=None):
                 return
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
-            # The concepts every layer has in use and the gates of the layers, measured as the races measure them: the
-            # same count, on the piece learned, so the page shows what the next race will see
+            # The concepts every level has in use, measured as the races measure them: the same count, on the piece
+            # learned, so the page shows what the next race will see
             source = measurer if measurer is not None else model    # the copy that is learning has the count
-            used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
+            used = source.race_measures(net)[0] if hasattr(source, 'race_measures') else None
             if used is None:                                    # nothing learned yet: the concepts of the validation text
                 used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
-                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)] if hasattr(net, 'p') else [1.0] * len(used)
             target['concepts_used'] = [round(u, 1) for u in used]
-            target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
 
         model.device = state['device'] = device
@@ -371,9 +371,10 @@ def run_training(root, identifier, stop_event=None):
             live_extra = {k: state[k] for k in ('network_graph', 'network_concepts') if k in state}
             last_live_graph = [0.]
 
-            def structure(phase, width, seconds, **facts):
-                live = dict(phase=phase, width=int(width), seconds=float(seconds),
-                            **facts)
+            def structure(phase, unused, seconds, **facts):
+                """What the step is doing, for the page. The model says how much of the piece it has read, how long it
+                has been counting and what it measured; the second argument stays for the network of before."""
+                live = dict(phase=phase, seconds=float(seconds), **facts)
                 now_mono = time.monotonic()
                 race_done = (facts.get('race_projection') is not None
                              and len(facts.get('race_scores') or ()) == facts.get('race_total'))

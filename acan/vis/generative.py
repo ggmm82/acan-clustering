@@ -70,9 +70,8 @@ def inside_figure(trace, uirevision=None):
     points = [point for point in trace if step < point[0] <= step + 1 or (point[0] == step and len(point) == 2)]
     if len(points) < 2:
         return None
-    names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'larghezza': 'Gara · il doppio della larghezza',
-             'strato': 'Morfogenesi · livello residuo', 'concetti': 'Morfogenesi · split selettivo concetti',
-             'teste': 'Gara · il doppio delle teste'}
+    names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'strato': 'Morfogenesi · livello residuo',
+             'concetti': 'Morfogenesi · split selettivo concetti'}
     racing = any(len(point) > 2 for point in points)
     figure = go.Figure()
     lines = {}
@@ -81,7 +80,7 @@ def inside_figure(trace, uirevision=None):
         round_number = point[3] if len(point) > 3 else None
         lines.setdefault((kind, round_number), []).append(point)
     for (kind, round_number), line in lines.items():
-        label = names.get(kind, f'Gara · {kind}')
+        label = names.get(kind, 'Gara · una variante del passo')
         if round_number is not None:
             label = f'Tornata {round_number} · {label.removeprefix("Gara · ")}'
         figure.add_scatter(x=[100 * (point[0] - step) for point in line], y=[point[1] for point in line],
@@ -817,7 +816,7 @@ def register(app):
             numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
         if shape:
             numbers.append(f"{shape['layers']} strati, {shape['dim']} numeri di stato, "
-                           + ', '.join(f'{g}×{k}' for g, k in shape['groups']) + ' concetti, '
+                           + ', '.join(f'{k:,}' for k in long_training.level_concepts(shape)) + ' concetti, '
                            + f"{shape['parameters']:,} parametri")
         head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
                 html.P(job['error'], className='text-danger') if job['error'] else None]

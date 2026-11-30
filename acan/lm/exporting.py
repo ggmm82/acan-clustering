@@ -235,6 +235,14 @@ def model_card(job, state, net_config, texts, licence, test):
         header += ['datasets:'] + [f'- {dataset}' for dataset in datasets]
     header.append('---')
     nll = state.get('validation_nll')
+    # The unified model of the queue has no heads: its levels are layers of concepts, and the address of a concept is
+    # a fixed number of numbers of state. The network of before is described as it was.
+    per_level = ', '.join(f'{concepts:,}' for concepts in net_config.get('concepts') or [])
+    layout = (f"- {net_config['layers']} layer{'s' if net_config['layers'] != 1 else ''} of concepts, "
+              f"{net_config['dim']} numbers of state, concepts per layer {per_level}"
+              if net_config.get('architecture') == 'unified-concepts' else
+              f"- width {net_config['dim']}, {net_config['layers']} layers, {net_config['heads']} "
+              f"head{'s' if net_config['heads'] != 1 else ''}, concepts per head per layer {net_config['concepts']}")
     lines = ['# Concept language model', '',
              'A language model made of **concepts**, not a transformer: every token '
              'and every position of the text belong to Gaussian concepts organised in layers, and every concept adds its own content to '
@@ -242,8 +250,7 @@ def model_card(job, state, net_config, texts, licence, test):
              'the layer above, and a memory of the document can copy what followed similar positions. It runs with **numpy '
              'alone**.', '',
              '## Network', '',
-             f"- width {net_config['dim']}, {net_config['layers']} layers, {net_config['heads']} head{'s' if net_config['heads'] != 1 else ''}, "
-             f"concepts per head per layer {net_config['concepts']}",
+             layout,
              f"- vocabulary {net_config.get('vocabulary', '?')} tokens (byte-level BPE learned on the training texts; images, sounds "
              'and videos are written with fixed tokens: 256 colours, 256 sound levels)',
              f"- trained on {state.get('tokens_trained', 0):,} tokens", '',

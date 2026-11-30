@@ -922,7 +922,6 @@ class UnifiedConceptLM:
             lags=self.lags,
             decays=list(self.decays),
             layers=len(self.levels),
-            heads=1,
             concepts=[lvl.k for lvl in self.levels],
             vocabulary=self.vocabulary,
             grouped=True,
@@ -1097,9 +1096,9 @@ class UnifiedConceptLM:
                         self.races.append(dict(
                             tokens=int(self.tokens_trained), choice='concetti', round=rnd + 1, retained=False,
                             reference_nll=ref_nll, layer=cur_idx + 1,
-                            dim=self.encoder.dim, layers=len(self.levels), heads=1,
+                            dim=self.encoder.dim, layers=len(self.levels),
                             concepts=[l.k for l in self.levels], held_out=float(-base_lp.mean()),
-                            candidates=[dict(choice='concetti', layer=cur_idx + 1, heads=1,
+                            candidates=[dict(choice='concetti', layer=cur_idx + 1,
                                              concepts=[l.k for l in self.levels], held_out=float(-base_lp.mean()),
                                              parameters=self.footprint()['parameters'])],
                         ))
@@ -1132,9 +1131,9 @@ class UnifiedConceptLM:
                     self.races.append(dict(
                         tokens=int(self.tokens_trained), choice='strato', round=rnd + 1, retained=False,
                         reference_nll=ref_nll, layer=len(self.levels),
-                        dim=self.encoder.dim, layers=len(self.levels), heads=1,
+                        dim=self.encoder.dim, layers=len(self.levels),
                         concepts=[l.k for l in self.levels], held_out=float(-base_lp.mean()),
-                        candidates=[dict(choice='strato', layer=len(self.levels), heads=1,
+                        candidates=[dict(choice='strato', layer=len(self.levels),
                                          concepts=[l.k for l in self.levels], held_out=float(-base_lp.mean()),
                                          parameters=self.footprint()['parameters'])],
                     ))
@@ -1206,11 +1205,40 @@ class UnifiedConceptLM:
         val_docs = val_docs[:32]
         rng = np.random.default_rng(self.seed + int(self.tokens // max(self.piece, 1)))
 
+        def tell(done, **facts):
+            """What the step has read so far: a piece of a million tokens takes minutes of counting, and the queue
+            has to show it moving instead of waiting for its end."""
+            if self.report is None:
+                return
+            elapsed = max(time.monotonic() - started, 1e-6)
+            self.report('network', 0, elapsed, learned=int(self.read + done),
+                        speed=int(done / elapsed) if done else 0, **facts)
+
+        def encode(docs):
+            """The pairs of the documents a block at a time (the same arrays, in the same order): the pause of the
+            queue and the page are heard while a long piece is encoded."""
+            xs, ys, done = [], [], 0
+            for start in range(0, len(docs), 128):
+                x, y = self._encode_pairs(docs[start:start + 128])
+                if len(x):
+                    xs.append(x)
+                    ys.append(y)
+                    done += len(x)
+                if check is not None:
+                    check()
+                tell(done)
+            if not xs:
+                dim = self.encoder.dim if self.encoder is not None else (self.lags + len(self.decays)) * self.embed_dim
+                return np.zeros((0, dim), np.float32), np.zeros(0, np.int64)
+            return np.concatenate(xs, axis=0), np.concatenate(ys, axis=0)
+
         if self.encoder is None:
             sample_src = np.asarray(train[:min(len(train), 4_000_000)], np.int64) if len(train) else ids
+            tell(0)                                             # the step has started: the page counts its minutes
             self._fit_token_space(sample_src)
             self.encoder.fit_normalization(piece_docs)
-            x_tr, y_tr = self._encode_pairs(piece_docs)
+            tell(0)                                             # the token space is ready, the text follows
+            x_tr, y_tr = encode(piece_docs)
             x_va, y_va = self._encode_pairs(val_docs)
             if len(x_tr):
                 y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
@@ -1224,8 +1252,9 @@ class UnifiedConceptLM:
                 self.levels = [lvl0]
                 self.model = SimpleNamespace(net=self, tables={})
                 self._calibrate_kappas(x_va, y_va)
+                tell(len(y_tr))
         else:
-            x_tr, y_tr = self._encode_pairs(piece_docs)
+            x_tr, y_tr = encode(piece_docs)
             x_va, y_va = self._encode_pairs(val_docs)
             if len(x_tr):
                 y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
@@ -1239,6 +1268,7 @@ class UnifiedConceptLM:
                     lvl.em_update(cur_x, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=rho, iters=2, unigram=self.unigram)
                     lvl.merge_redundant()
                     cur_x, _ = lvl.residual(cur_x)
+                    tell(len(y_tr))                        # the levels of the step are counted, one at a time
                 self._calibrate_kappas(x_va, y_va)
 
         if len(x_tr):
@@ -1246,8 +1276,14 @@ class UnifiedConceptLM:
             if self.growth and len(x_va):
                 y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
                 y_tr_grp = self.groups[y_tr]
+
+                def between_rounds():                       # the pause of the queue, and the page, between two races
+                    if check is not None:
+                        check()
+                    tell(len(y_tr))
+
                 self._run_morphogenesis(x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
-                                        growth_rounds=3, split_batch=4, em_iters=2, check=check)
+                                        growth_rounds=3, split_batch=4, em_iters=2, check=between_rounds)
             self._calibrate_cache(val_docs)
 
         self.read += len(ids)
@@ -1439,7 +1475,7 @@ class UnifiedConceptLM:
         return dict(
             dim=int(dim),
             layers=len(self.levels),
-            groups=[[1, lvl.k] for lvl in self.levels],
+            groups=[lvl.k for lvl in self.levels],
             parameters=total_params,
             bytes=self.nbytes(),
             layer_parameters=layer_concept_params,

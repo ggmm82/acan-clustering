@@ -5,18 +5,34 @@ EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architect
            validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
            concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,
-           concept_max_dim=0,concept_max_layers=0,concept_max_heads=0,concept_max_concepts=0,concept_start_dim=0,concept_start_layers=0,concept_start_heads=0,concept_start_concepts=0,concept_split_usage=0,concept_layer_usage=0,concept_growth_kinds=['concetti','strato'])
+           concept_max_layers=0,concept_max_concepts=0,concept_start_layers=0,concept_start_concepts=0,
+           concept_growth_kinds=['concetti','strato'])
 # Options of the earlier generative models and of the retired networks grafted into language models: accepted from
 # older clients and saved projects, and ignored.
 RETIRED=('context_refinement','concept_depth','concept_document','concept_paths','graft_fraction','distillation_weight',
          'distillation_temperature','cp_weight','native_size','native_attention','base_model','batch_size','accumulation',
          'learning_rate','slots','window','lora_rank','gradient_checkpointing','control_of','concept_network',
          'concept_network_only','early_stop_patience','early_stop_min_delta')
+# The width, the heads and the gates of the network of before said how THAT network grew and mean nothing here: they
+# are read from a saved project and dropped, never refused, so a project of before keeps working.
+IGNORED=('concept_max_dim','concept_max_heads','concept_start_dim','concept_start_heads','concept_split_usage',
+         'concept_layer_usage')
+# The growths the unified concept model reads. A project that still asks for the growths of before asks for these.
+GROWTH_KINDS=('concetti','strato')
+LEGACY_GROWTHS=('larghezza','teste')
+ALLOWED_GROWTHS=frozenset(GROWTH_KINDS+LEGACY_GROWTHS)   # what a project or a client may name: the old ones are read
+
+
+def growth_kinds(kinds):
+    """The growths the model reads, out of those a client or a saved project asks for: what it does not know is dropped,
+    and a list left with nothing — which would grow nothing — falls back to both."""
+    chosen=[kind for kind in (kinds or []) if kind in GROWTH_KINDS]
+    return chosen or list(GROWTH_KINDS)
 
 
 def validate_options(options):
     options = dict(options)
-    for key in RETIRED:
+    for key in RETIRED+IGNORED:
         options.pop(key, None)
     extra={key:options.get(key,value) for key,value in EXTRA.items()}
     if extra['architecture']!='concepts' or extra['routing_profile']!='concept-pairs-v1':
@@ -39,33 +55,21 @@ def validate_options(options):
         if isinstance(value,bool) or not isinstance(value,int) or not lo<=value<=hi:
             raise ValueError('Parametro non valido: '+key)
     # Ceilings: only those chosen (0: none), no hidden range; a whole number not below zero.
-    for key in ('concept_max_dim','concept_max_layers','concept_max_heads','concept_max_concepts'):
+    for key in ('concept_max_layers','concept_max_concepts'):
         value=extra[key]
         if isinstance(value,bool) or not isinstance(value,int) or value<0:
             raise ValueError('Parametro non valido: '+key+' (un numero intero, 0 = nessun limite).')
     kinds=extra['concept_growth_kinds']
-    if not isinstance(kinds,list) or any(kind not in ('larghezza','strato','concetti','teste') for kind in kinds):
-        raise ValueError('Crescite ammesse: larghezza, strato, concetti, teste.')
-    for key,label in [('concept_split_usage','Concetti usati per la gara'),('concept_layer_usage','Porta dell\'ultimo strato per la gara')]:
-        usage=extra[key]                               # a percentage (0: the race is always open)
-        if isinstance(usage,bool) or not isinstance(usage,int) or not 0<=usage<=100:
-            raise ValueError(label+': una percentuale da 0 a 100.')
-    start=extra['concept_start_dim']                    # the width the network starts from (0: automatic, 32)
-    if isinstance(start,bool) or not isinstance(start,int) or start<0:
-        raise ValueError('Larghezza iniziale: un numero intero (0 = automatica).')
-    if start and extra['concept_max_dim'] and start>extra['concept_max_dim']:
-        raise ValueError('La larghezza iniziale non può superare la larghezza massima.')
+    if not isinstance(kinds,list) or any(kind not in ALLOWED_GROWTHS for kind in kinds):
+        raise ValueError('Crescite ammesse: ' + ', '.join(GROWTH_KINDS) + '.')
+    extra['concept_growth_kinds']=growth_kinds(kinds)   # what a project of before asked for, as the model reads it
     for key,lo,ceiling,label in [('concept_start_layers',1,'concept_max_layers','Strati iniziali'),
-                                 ('concept_start_heads',1,'concept_max_heads','Teste iniziali'),
                                  ('concept_start_concepts',2,'concept_max_concepts','Concetti iniziali')]:
-        value=extra[key]                                # two concepts at least: with one a head tells nothing apart
+        value=extra[key]                                # two concepts at least: with one a concept tells nothing apart
         if isinstance(value,bool) or not isinstance(value,int) or (value!=0 and value<lo):
             raise ValueError(f'{label}: 0 (automatico) oppure almeno {lo}.')
         if value and extra[ceiling] and value>extra[ceiling]:
             raise ValueError(f'{label}: non può superare il massimo.')
-    heads=extra['concept_start_heads'] or 1
-    if (start or 32)%heads:
-        raise ValueError('La larghezza iniziale deve essere divisibile per le teste iniziali.')
     if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network_growth')):
         raise ValueError('Parametro non valido: chat_probes, auto_resume, warm_start o concept_network_growth')
     if isinstance(extra['passes'],bool) or not isinstance(extra['passes'],(int,float)) or not 0<=extra['passes']<=1000:

@@ -75,6 +75,46 @@ class UnifiedConceptLMTests(unittest.TestCase):
             self.assertGreater(diag['utilization_pct'], 45.0)
             self.assertLess(diag['mean_max_cosine'], 0.95)
 
+    def test_a_project_that_asked_for_the_growths_of_before_still_grows(self):
+        """The names of the network of before cannot silence the growth of the unified model: the queue reads them as
+        the two growths of this model, so a project of before grows instead of staying still."""
+        try:
+            from acan.lm.concept_trainer import apply_growth_options
+        except ImportError:                                    # the worker of the queue runs on POSIX (resource, fcntl)
+            self.skipTest('il lavoratore della coda richiede un sistema POSIX')
+        train = _make_contextual_corpus(n_docs=90, seed=12)
+        val = _make_contextual_corpus(n_docs=40, seed=13)
+        for kinds in (['larghezza', 'teste'], ['teste'], None):
+            model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
+                                     start_concepts=4, max_concepts=24, max_levels=3, seed=0)
+            apply_growth_options(model, dict(concept_network_growth=True, concept_growth_kinds=kinds))
+            self.assertEqual(model.kinds_allowed, {'concetti', 'strato'})
+            model.fit(train, val_ids=val, em_iters=2, growth_rounds=3, split_batch=2)
+            self.assertGreater(sum(model.concepts()), 4, f'{kinds} must not silence the growth')
+            self.assertTrue(model.races)
+        only_layers = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
+                                       start_concepts=4, max_concepts=24, max_levels=2, seed=0)
+        only_layers.kinds_allowed = ['strato']
+        only_layers.fit(train, val_ids=val, em_iters=2, growth_rounds=3, split_batch=2)
+        self.assertNotIn('concetti', [race['choice'] for race in only_layers.races])
+        self.assertNotIn('selective_split', [event['event'] for event in only_layers.growth_history])
+
+    def test_a_step_reports_the_piece_it_is_reading_while_it_reads_it(self):
+        """A piece of a million tokens is minutes of counting: the queue hears how much of it has been read before its
+        end, so the page moves between one step and the next instead of waiting for the whole piece."""
+        stream = _make_contextual_corpus(n_docs=120, seed=31)
+        model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
+                                 start_concepts=4, max_concepts=16, max_levels=2, seed=0)
+        heard = []
+        model.report = lambda phase, unused, seconds, **facts: heard.append((phase, facts.get('learned'), facts.get('speed')))
+        model.add(stream[:400], stream, [stream[:200]], lambda: None)
+        self.assertGreater(len(heard), 2)                       # the piece, its levels and its races are counted
+        self.assertTrue(all(phase == 'network' for phase, _, _ in heard))
+        learned = [value for _, value, _ in heard]
+        self.assertEqual(learned, sorted(learned))              # never behind what was already read
+        self.assertEqual(learned[-1], 400)                      # the whole piece, at the end of the step
+        self.assertTrue(all(isinstance(speed, int) and speed >= 0 for _, _, speed in heard))
+
     def test_bulk_cursor_and_serialization_parity(self):
         """Streaming cursor, bulk targets(), and checkpoint round-trip must agree numerically."""
         train = _make_contextual_corpus(n_docs=180, seed=10)
@@ -156,6 +196,21 @@ class UnifiedConceptLMTests(unittest.TestCase):
         from acan.lm.queue_options import validate_options
         opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'))
         self.assertEqual(opts['concept_growth_kinds'], ['concetti', 'strato'])
+        # a project saved when the network grew by width and heads asks for the growths this model has
+        legacy = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
+                                       concept_growth_kinds=['larghezza', 'teste'],
+                                       concept_start_dim=16, concept_start_heads=4, concept_max_dim=64,
+                                       concept_max_heads=8, concept_split_usage=95, concept_layer_usage=50))
+        self.assertEqual(legacy['concept_growth_kinds'], ['concetti', 'strato'])
+        for gone in ('concept_start_dim', 'concept_start_heads', 'concept_max_dim', 'concept_max_heads',
+                     'concept_split_usage', 'concept_layer_usage'):
+            self.assertNotIn(gone, legacy)                     # read from the project of before and dropped
+        kept = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
+                                     concept_growth_kinds=['concetti', 'larghezza']))
+        self.assertEqual(kept['concept_growth_kinds'], ['concetti'])
+        with self.assertRaisesRegex(ValueError, 'Crescite ammesse'):
+            validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
+                                  concept_growth_kinds=['teste', 'punti di vista']))
 
         stream = _make_contextual_corpus(n_docs=180, seed=21)
         val = _make_contextual_corpus(n_docs=40, seed=22)
@@ -176,6 +231,7 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertLess(nll_p2, nll_p1 + 0.1)
         fp = model.footprint()
         self.assertGreater(fp['layer_concept_parameters'], 0)
+        self.assertEqual(fp['groups'], model.concepts())        # the concepts of every level, and no heads
         used, ratios = model.race_measures()
         self.assertEqual(len(used), len(model.levels))
         self.assertEqual(len(ratios), len(model.levels))

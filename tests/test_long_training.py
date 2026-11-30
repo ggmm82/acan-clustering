@@ -162,6 +162,9 @@ class LongTrainingPageTest(unittest.TestCase):
         page = str(queue_table(found['q1']))
         for text in ('appreso', 'sta imparando', 'in attesa', '40%', 'passo 400 di 1,000', '3.100 (migliore 3.050)'):
             self.assertIn(text, page)
+        first = self.job(0, 'running', 0, tokens_trained=0, structure=dict(phase='network', learned=500_000))
+        first['config']['total_steps'], first['config']['concept_piece'] = 2, 1_000_000
+        self.assertIn('25%', str(queue_table([first])))          # half of the first step, not a bar still at zero
         self.assertEqual(current_item([self.job(0, 'completed'), self.job(1, 'created')])['id'], 'j1')
 
     def test_sizes_and_answers(self):
@@ -267,8 +270,13 @@ class QueueOptionsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'non fanno più parte del prodotto'):
                 validate_options(dict(profile(False), corpus_id='a'*32, **other))
         # a project saved with the settings of the networks of before still reads: those settings are ignored
-        saved = validate_options(dict(profile(False), corpus_id='a'*32, batch_size=1, slots=16, lora_rank=8, graft_fraction=1.))
-        self.assertNotIn('slots', saved)
+        saved = validate_options(dict(profile(False), corpus_id='a'*32, batch_size=1, slots=16, lora_rank=8,
+                                      graft_fraction=1., concept_start_dim=16, concept_max_dim=64,
+                                      concept_start_heads=4, concept_max_heads=8, concept_split_usage=95,
+                                      concept_layer_usage=50))
+        for gone in ('slots', 'concept_start_dim', 'concept_max_dim', 'concept_start_heads', 'concept_max_heads',
+                     'concept_split_usage', 'concept_layer_usage'):
+            self.assertNotIn(gone, saved)                    # the width, the heads and the gates are not read any more
 
 
 @unittest.skipUnless(importlib.util.find_spec('PIL') and importlib.util.find_spec('numpy'), 'Requires Pillow')
@@ -301,93 +309,95 @@ class FfmpegOnDemandTest(unittest.TestCase):
                              [Path(first).name])                               # the package itself is removed
 
 
-class StructureProgressTest(unittest.TestCase):
+class ProgressPanelTest(unittest.TestCase):
     @unittest.skipUnless(UI, 'Requires the ui extra')
-    def test_the_structure_shows_how_far_it_is_and_what_is_left(self):
-        from acan.vis.long_training import concept_summary, structure_progress
-        start = dict(phase='tokens', width=1, seconds=0., step=1, steps=4)
-        self.assertEqual(structure_progress(start), (0., None))
-        half, left = structure_progress(dict(phase='scale', width=4, seconds=60., step=3, steps=4, inside_permille=0))
-        self.assertAlmostEqual(half, .5)
-        self.assertAlmostEqual(left, 60.)
-        self.assertEqual(structure_progress(dict(phase='subconcepts', width=8, seconds=120., step=4, steps=4))[0], 1.)
-        self.assertAlmostEqual(structure_progress(dict(phase='topics', width=0, seconds=60., step=4, steps=4,
-                                                       part_permille=750))[0], .75)   # as learned, never back
-        progress = dict(reading=dict(vocabulary=8), step=0,
-                        structure=dict(phase='scale', width=4, seconds=60., step=3, steps=4, concepts=10, start=100))
-        text = str(concept_summary(progress, dict(total_steps=45), status='running'))
-        self.assertIn('struttura', text)
-        self.assertIn('scala 3 di 4', text)
-        progress['structure'] = dict(phase='network', race=2, done=500, piece=1000)
-        self.assertIn('gara di crescita', str(concept_summary(progress, dict(total_steps=45), status='running')))
-        self.assertNotIn('gara di crescita', str(concept_summary(progress, dict(total_steps=45), status='paused')))
-        progress['structure'] = dict(phase='network', race=5, race_total=5, done=500, piece=1000)
-        text = str(concept_summary(progress, dict(total_steps=45), status='running'))
-        self.assertIn('gara di crescita al 90%', text)
-        self.assertIn('5° di 5, il doppio delle teste', text)
-        progress['structure'].update(race=4, candidate='concetti · strato 2')
-        text = str(concept_summary(progress, dict(total_steps=45), status='running'))
-        self.assertIn('4° di 5, concetti · strato 2', text)
-        # Perplexity and the concepts each level really uses, out of those it has.
-        measured = dict(reading=dict(vocabulary=8), step=20, validation_nll=4.95, validation_perplexity=141.2, baseline_nll=10.37,
-                        network=dict(dim=64, layers=3, groups=[[8, 32], [8, 64], [8, 64]], parameters=2318542, bytes=9_000_000),
-                        concepts_used=[19.3, 44.1, 25.0], layer_gates=[1.5, 0.84, 0.42])
-        text = str(concept_summary(measured, dict(total_steps=45), status='running'))
-        self.assertIn('Perplessità', text)
-        self.assertIn('141', text)
-        self.assertIn('19 di 32 · 44 di 64 · 25 di 64', text)
-        self.assertIn('1.50 · 0.84 · 0.42', text)                                 # the gates of the layers
-        self.assertIn("l'ultimo è al 36% della media degli altri", text)
-        gated = str(concept_summary(measured, dict(total_steps=45, concept_split_usage=65, concept_layer_usage=50), status='running'))
-        self.assertIn('ora in gara strato 2', gated)                             # 44 of 64 is above 65%, the others are not
-        self.assertIn('strato in più non in gara (soglia 50%)', gated)
-        measured['nll_by_kind'] = {'testo': dict(nll=3.4, share=.6), 'segni del dialogo': dict(nll=.3, share=.02),
+    def test_the_learning_shows_the_step_the_error_and_the_concepts_it_uses(self):
+        from acan.vis.long_training import concept_summary
+        waiting = str(concept_summary(dict(step=0), dict(total_steps=45), status='running'))
+        self.assertIn('prepara i token', waiting)
+        self.assertIn('il totale si conosce quando i token sono pronti', waiting)
+        # Perplexity, the concepts each level really uses out of those it has, and what the step is doing.
+        progress = dict(reading=dict(vocabulary=8), step=20, tokens_trained=20_000_000, tokens_per_second=50_000.,
+                        validation_nll=4.95, validation_perplexity=141.2, baseline_nll=10.37,
+                        network=dict(dim=64, layers=2, groups=[32, 64], parameters=2_318_542, bytes=9_000_000),
+                        concepts_used=[19.3, 44.1])
+        text = str(concept_summary(progress, dict(total_steps=45, concept_piece=1_000_000), status='running'))
+        for detail in ('44%', 'passo 20 di 45', '20,000,000 token letti', '8 minuti', '50,000 token/s', '4.950',
+                       'prima di leggere 10.370', 'Perplessità', '141', '19 di 32 · 44 di 64', '8.6 MB', '2 strati',
+                       '64 numeri di stato · concetti per livello 32 · 64 · 2,318,542 parametri'):
+            self.assertIn(detail, text)
+        progress['nll_by_kind'] = {'testo': dict(nll=3.4, share=.6), 'segni del dialogo': dict(nll=.3, share=.02),
                                    'audio': dict(nll=1.9, share=.38)}                # the error of each kind of token
         self.assertIn('per tipo: testo 3.40 (60% dei token), audio 1.90 (38% dei token)',
-                      str(concept_summary(measured, dict(total_steps=45), status='running')))
-        del measured['concepts_used'], measured['layer_gates']   # saved before: read from its description of the concepts
-        measured['network_concepts'] = [dict(layer=1, active=[9., 10.], in_use=[18., 20.], tied=None, concepts=[]),
+                      str(concept_summary(progress, dict(total_steps=45), status='running')))
+        # Inside the step: the held-out validation, whether the text is read again, how long it has been going.
+        progress.pop('tokens_per_second')                     # not saved yet: the page shows the speed of the step
+        progress['structure'] = dict(phase='network', held_milli=4945, again=1, seconds=600., speed=48_000)
+        inside = str(concept_summary(progress, dict(total_steps=45), status='running'))
+        self.assertIn('validazione del pezzo in corso 4.945', inside)
+        self.assertIn('rilegge il testo', inside)
+        self.assertIn('da 10 minuti', inside)
+        self.assertIn('48,000 token/s', inside)                                  # measured while the step runs
+        self.assertIn('nel passo in corso', inside)
+        self.assertNotIn('gara', inside)                                         # nothing of the network of before
+        # The step is minutes of counting: the page shows the piece being read, not a bar still at the step before.
+        progress['structure'] = dict(phase='network', seconds=600., speed=48_000, learned=20_400_000)
+        moving = str(concept_summary(progress, dict(total_steps=45, concept_piece=1_000_000), status='running'))
+        self.assertIn('45%', moving)                                             # 20 steps + 400,000 of this one
+        self.assertIn('400,000 token del passo', moving)
+        progress['structure'] = dict(phase='network', seconds=600., speed=48_000)
+        self.assertIn('44%', str(concept_summary(progress, dict(total_steps=45, concept_piece=1_000_000), status='running')))
+        self.assertNotIn('in corso', str(concept_summary(progress, dict(total_steps=45), status='paused')))
+        del progress['concepts_used']                             # saved before: read from its description of the concepts
+        progress['network_concepts'] = [dict(layer=1, active=[9., 10.], in_use=[18., 20.], tied=None, concepts=[]),
                                         dict(layer=2, active=[20., 24.], in_use=[40., 48.], tied=None, concepts=[])]
-        self.assertIn('19 di 32 · 44 di 64', str(concept_summary(measured, dict(total_steps=45), status='paused')))
+        self.assertIn('19 di 32 · 44 di 64', str(concept_summary(progress, dict(total_steps=45), status='paused')))
 
     @unittest.skipUnless(UI, 'Requires the ui extra')
-    def test_growth_panel_shows_completed_scores_and_what_would_happen(self):
-        from acan.vis.long_training import concept_summary
-
-        network = dict(phase='network', race=4, race_total=5, race_round=2, candidate='concetti · strato 2',
-                       done=750, piece=1000, race_candidates=["com'è", 'larghezza', 'strato', 'concetti · strato 2', 'teste'],
-                       race_scores=[6.02, 5.993, 6.01],
-                       network=dict(dim=32, layers=1, groups=[[1, 16]], parameters=2048, bytes=8192),
-                       candidate_network=dict(dim=32, layers=1, groups=[[1, 17]], parameters=2304, bytes=9216),
-                       race_projection=dict(candidate='larghezza', held_out=5.993, grows=True, retained=False))
-        progress = dict(reading=dict(vocabulary=8), structure=network)
-        config = dict(total_steps=45)
-        text = str(concept_summary(progress, config, status='running'))
-        for detail in ('tornata 2', 'In testa per NLL', '5.993', 'In prova · 75%', 'il doppio delle teste', 'In attesa',
-                       'Se i punteggi confermati restano decisivi', 'Nuova tornata sullo stesso pezzo',
-                       'Rete corrente', '1×16', '2,048 parametri', '8.0 KB', '1×17', '2,304 parametri', '9.0 KB'):
-            self.assertIn(detail, text)
-
-        network.update(race_evaluating=True, race_reference_nll=5.98,
-                       race_projection=dict(candidate="com'è", held_out=5.98, grows=False, retained=True))
-        text = str(concept_summary(progress, config, status='running'))
-        self.assertIn('In validazione', text)
-        self.assertIn('NLL della rete di partenza 5.980', text)
-        self.assertIn('si conserva la rete di partenza (5.980)', text)
-        self.assertIn('La gara per questo pezzo si chiude', text)
-        self.assertNotIn('In testa per NLL', str(concept_summary(progress, config, status='paused')))
-
+    def test_a_growth_is_reported_with_the_concepts_it_gained_and_its_held_out_error(self):
         from acan.vis.long_training import concept_footprint_view, graph_section
-        item = dict(progress=dict(step=0, reading=dict(vocabulary=8)),
-                    config=dict(architecture='concepts', total_steps=10),
-                    status='running', checkpoint_bytes=1024,
+        raced = dict(tokens=1_000_000, round=2, choice='concetti', layer=2, retained=False, reference_nll=6.02,
+                     concepts=[32, 40], held_out=5.993,
+                     candidates=[dict(choice='concetti', layer=2, concepts=[32, 40], held_out=5.993, parameters=2304),
+                                 dict(choice='strato', layer=3, concepts=[32, 40, 16], held_out=6.01, parameters=2560)])
+        kept = dict(tokens=2_000_000, round=3, choice='concetti', layer=1, retained=True, reference_nll=5.98,
+                    concepts=[32, 48], held_out=5.98, usage=[.4, .9],
+                    candidates=[dict(choice='concetti', layer=1, concepts=[32, 48], held_out=5.98)])
+        item = dict(progress=dict(step=3, reading=dict(vocabulary=8), network_races=[raced, kept],
+                                  network_concepts=[dict(layer=1, active=[2., 3.], in_use=[9., 12.], tied=None,
+                                                         concepts=[dict(concept=2, mass=.4, examples=['ciao', 'mondo'])])]),
+                    config=dict(architecture='concepts', total_steps=10, concept_piece=1_000_000,
+                                concept_network_growth=True, concept_growth_kinds=['concetti', 'strato'],
+                                concept_start_concepts=16, concept_start_dim=16,
+                                concept_max_layers=4, concept_max_concepts=256),
+                    status='paused', checkpoint_bytes=1024,
                     checkpoints={k: dict(count=0, bytes=0) for k in ('step', 'milestone', 'best')},
                     token_bytes=1024, corpus_bytes=2048, disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
+        details = str(concept_footprint_view(item))
+        self.assertIn('Crescita a 1,000,000 token · tornata 2', details)
+        self.assertIn('concetti nello strato 2 · concetti per livello 32 · 40 · NLL sul testo mai visto 5.993 · prima 6.020',
+                      details)
+        self.assertIn('concetti 2 5.993 (2,304 parametri) · strato 3 6.010 (2,560 parametri)', details)
+        self.assertIn('concetti nello strato 1 · concetti per livello 32 · 48 · NLL sul testo mai visto 5.980 · '
+                      'conservata la rete di partenza · prima 5.980 · concetti usati per livello 40%, 90%', details)
+        self.assertIn('crescite ammesse: concetti, strato', details)              # no width, heads or gates any more
+        for gone in ('larghezza', 'teste', '1×16', 'soglia', 'In attesa'):
+            self.assertNotIn(gone, details)
+        self.assertIn('passo 3 di 10', details)
         self.assertIn('si sta popolando sul testo di validazione', str(graph_section(item)))
-        self.assertNotIn('lm-network-graph', str(concept_footprint_view(item)))   # the summary, redrawn at every poll, has no graph
+        self.assertNotIn('lm-network-graph', details)        # the summary, redrawn at every poll, has no graph
         item['progress']['network_graph'] = dict(
             nodes=[dict(id='1.1.1', layer=1, group=1, concept=1, role='concetto', mass=1.,
                         enters=['ciao'], follows=['mondo'])],
             edges=[])
         self.assertIn('lm-network-graph', str(graph_section(item)))
         self.assertNotIn('lm-network-graph', str(concept_footprint_view(item)))
+
+    def test_a_project_saved_with_the_growths_of_before_asks_for_the_ones_the_model_reads(self):
+        from acan.vis.long_training import GROWTH_KINDS, growth_kinds
+        self.assertEqual(GROWTH_KINDS, ('concetti', 'strato'))
+        self.assertEqual(growth_kinds(['larghezza', 'teste']), ['concetti', 'strato'])   # nothing read: both
+        self.assertEqual(growth_kinds(['concetti', 'larghezza', 'teste']), ['concetti'])
+        self.assertEqual(growth_kinds(['strato', 'concetti']), ['strato', 'concetti'])
+        self.assertEqual(growth_kinds(None), ['concetti', 'strato'])
+        self.assertEqual(growth_kinds([]), ['concetti', 'strato'])

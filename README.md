@@ -35,8 +35,8 @@ Stato, in breve:
   ultimi due), confrontati con KNN, Random Forest e HistGradientBoosting nello
   stesso protocollo.
 - **Linguaggio.** La rete a concetti nasce da zero e cresce con il testo che
-  legge: concetti, strati, punti di vista e larghezza si aggiungono quando una
-  gara sul testo nuovo dice che una rete più grande prevede meglio.
+  legge: divide in due un concetto e aggiunge un livello quando una gara sul
+  testo mai visto dice che una rete più grande prevede meglio.
 
 ## Installazione per lo sviluppo
 
