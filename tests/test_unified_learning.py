@@ -373,12 +373,10 @@ class GradualTabularEMTest(unittest.TestCase):
         self.assertIn('teste', only_width._allowed_kinds(eight_heads)[0])
         # Growths switched off from the page do not race; the trainer reads the options of the queue at every piece.
         from acan.lm.concept_trainer import apply_growth_options
-        apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['concetti'], concept_max_dim=16))
+        apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['concetti']))
         kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual(kinds, ("com'è", 'concetti', 'concetti'))            # the concepts of each layer
-        apply_growth_options(only_width, dict(concept_network_growth=True, concept_growth_kinds=['teste']))
-        kinds, layer = only_width._allowed_kinds(types.SimpleNamespace(config=dict(dim=16, heads=8, concepts=[4, 4]), layers=[None, None]))
-        self.assertEqual((kinds, layer), (("com'è", 'teste'), (None, None)))
+        self.assertEqual(kinds.count('concetti'), 2)                         # the concepts of each layer
+        self.assertNotIn('strato', kinds)                                    # only the growth asked for races
         apply_growth_options(only_width, dict(concept_network_growth=False))
         self.assertFalse(only_width.growth)
 
@@ -400,8 +398,6 @@ class GradualTabularEMTest(unittest.TestCase):
         gated._concept_usage = lambda network: [.9, .2]                         # the first layer is full, the second is not
         gated.split_usage = 80
         self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [0])
-        apply_growth_options(gated, dict(concept_split_usage=95))
-        self.assertEqual([l for k, l in zip(*gated._allowed_kinds(two)) if k == 'concetti'], [])
 
         # One more layer races when the last layer works: its gate open at least a share of the mean of those before it.
         import torch
@@ -411,7 +407,7 @@ class GradualTabularEMTest(unittest.TestCase):
                 layer.gate.fill_(value)
         gated.layer_usage = gated.split_usage = 0
         self.assertIn('strato', gated._allowed_kinds(deep)[0])              # 0: always, as before
-        apply_growth_options(gated, dict(concept_layer_usage=50))
+        gated.layer_usage = 50
         self.assertNotIn('strato', gated._allowed_kinds(deep)[0])           # 0.1 is less than half of 1.4
         with torch.no_grad():
             deep.layers[-1].gate.fill_(1.)
@@ -446,19 +442,20 @@ class GradualTabularEMTest(unittest.TestCase):
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
         from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
-        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16, concept_start_heads=4,
-                     concept_max_dim=64, concept_max_heads=0)
-        self.assertEqual(validate_options(queue)['concept_start_dim'], 16)
-        for bad in (-8, 128, 30):                                 # negative, above the ceiling, not divisible by the 4 heads
-            with self.assertRaisesRegex(ValueError, 'arghezza iniziale'):
-                validate_options(dict(queue, concept_start_dim=bad))
-        self.assertEqual(validate_options(dict(queue, concept_start_dim=12, concept_max_concepts=0, concept_max_dim=0,
-                                               concept_max_layers=500, concept_max_heads=0))['concept_max_layers'], 500)
-        self.assertEqual(validate_options(dict(queue, concept_start_layers=3, concept_start_heads=2,
-                                               concept_start_concepts=8))['concept_start_heads'], 2)
-        for bad in (dict(concept_split_usage=101), dict(concept_split_usage=-1), dict(concept_layer_usage=150),
-                    dict(concept_start_heads=3), dict(concept_start_layers=-1), dict(concept_start_concepts=1),
-                    dict(concept_start_heads=8, concept_max_heads=4)):
+        queue = dict(profile(False), name='coda', passes=1., save_steps=10)
+        config = validate_options(queue)
+        self.assertEqual((config['concept_start_layers'], config['concept_start_concepts']), (1, 16))
+        self.assertEqual((config['concept_max_layers'], config['concept_max_concepts']), (0, 0))  # 0: nessun tetto
+        # The width, the heads and the gates of the network of before are read from a saved project and dropped.
+        legacy = validate_options(dict(queue, concept_start_dim=16, concept_start_heads=4, concept_max_dim=64,
+                                       concept_max_heads=0, concept_split_usage=95, concept_layer_usage=50))
+        for gone in ('concept_start_dim', 'concept_start_heads', 'concept_max_dim', 'concept_max_heads',
+                     'concept_split_usage', 'concept_layer_usage'):
+            self.assertNotIn(gone, legacy)
+        self.assertEqual(validate_options(dict(queue, concept_max_layers=500))['concept_max_layers'], 500)
+        self.assertEqual(validate_options(dict(queue, concept_start_layers=3,
+                                               concept_start_concepts=8))['concept_start_layers'], 3)
+        for bad in (dict(concept_start_layers=-1), dict(concept_start_concepts=1)):
             with self.assertRaises(ValueError):
                 validate_options(dict(queue, **bad))
         deep = types.SimpleNamespace(config=dict(dim=16, heads=2, concepts=[1024] * 6), layers=[None] * 6)
