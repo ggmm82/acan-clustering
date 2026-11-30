@@ -22,8 +22,9 @@ def export_bundle(store, job, name):
 
 CONCEPT_README = """Modello linguistico a concetti ACAN.
 
-concepts.safetensors   i parametri della rete a concetti (le voci net.*): i concetti dei token e di ogni strato,
-                       imparati col gradiente, e la memoria del documento. Tutto si legge con numpy, senza PyTorch.
+concepts.safetensors   le statistiche sufficienti del modello unificato a concetti (voci unified_lm.*):
+                       encoder contestuale multi-scala, concetti gerarchici appresi con EM naturale supervisionato
+                       e memoria episodica del documento. Tutto gira in NumPy puro, senza PyTorch.
                        (safetensors: un formato standard e sicuro per tabelle di numeri)
 tokenizer/             il tokenizer che trasforma il testo in token e viceversa
 scrivi.py              uno script pronto: carica il modello e scrive
@@ -108,12 +109,18 @@ def _export_concepts(directory, snapshot, name, receipt, job):
 
 
 def hub_code_files():
-    """The files transformers loads with trust_remote_code: configuration, model and the numpy network, named neutrally."""
+    """The files transformers loads with trust_remote_code: configuration, model, algebra and numpy engines."""
     import re
     here = Path(__file__).resolve().parent
+    algebra = (here.parent/'concept_algebra.py').read_text()
+    unified = (here/'unified_concept_lm.py').read_text().replace('from acan.concept_algebra import', 'from .concept_algebra import')
+    unified = re.sub(r'acan/[\w/.]+', 'the model documentation', unified)
     network = re.sub(r'acan/[\w/.]+', 'the model documentation', (here/'concept_net.py').read_text())
     return {'configuration_concept_lm.py': (here/'hub'/'configuration_concept_lm.py').read_bytes(),
-            'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes(), 'concept_net.py': network.encode()}
+            'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes(),
+            'concept_algebra.py': algebra.encode(),
+            'unified_concept_lm.py': unified.encode(),
+            'concept_net.py': network.encode()}
 
 
 CHAT_TEMPLATE = ("{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
@@ -144,7 +151,7 @@ def hub_files(weights, tokenizer_dir, net_config, eos, context, card, facts):
             content = json.dumps(dict(json.loads(content), chat_template=CHAT_TEMPLATE), indent=2).encode()
         payloads[item.name] = content
     payloads.update(hub_code_files())
-    payloads['LICENSE-code'] = b'MIT License: the code of this repository (configuration_concept_lm.py, modeling_concept_lm.py, concept_net.py).\n'
+    payloads['LICENSE-code'] = b'MIT License: the code of this repository (configuration_concept_lm.py, modeling_concept_lm.py, unified_concept_lm.py, concept_algebra.py, concept_net.py).\n'
     return payloads
 
 
@@ -275,7 +282,7 @@ def export_huggingface(store, job, name):
     if destination.exists():
         return destination
     model, state = load(snapshot)
-    net_config = dict(model.model.net.config, vocabulary=model.vocabulary)
+    net_config = dict((model.model.net.config if getattr(model, 'model', None) is not None else model.config), vocabulary=model.vocabulary)
     texts = queue_provenance(store, job)
     licence = weights_license(texts)
     test = test_error(store, job, model, directory/'tokenizer')

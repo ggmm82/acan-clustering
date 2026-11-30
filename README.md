@@ -7,14 +7,15 @@ opzionale. Richiede Python 3.12 o successivo, la versione delle immagini del sit
 
 ## Il modello
 
-Nel tabulare e nel generativo ACAN usa gli stessi oggetti — concetti descritti da
-statistiche sufficienti additive, appartenenza a posteriori e lettura gerarchica —
-e una sola regola di apprendimento (`natural_em_step`): il gradiente naturale di
-Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$. Sulle righe fisse di una
-tabella il passo $\rho = 1$ coincide con il passo M esatto dell'EM; sul testo la
-rete a concetti aggiorna i concetti di ogni strato con $0 < \rho < 1$ (EM naturale
-online secondo Robbins-Monro) mentre il gradiente predittivo plasma le proiezioni
-fra gli strati e i centri dei token. [Guida matematica e informatica](acan/MODEL.md).
+Nel tabulare e nel generativo ACAN 12 usa gli stessi oggetti — concetti descritti da
+statistiche sufficienti additive, appartenenza a posteriori, lettura gerarchica
+calibrata (`categorical_reading`) e una sola regola di apprendimento (`natural_em_step`):
+il gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$.
+Sul testo `UnifiedConceptLM` (`acan/lm/unified_concept_lm.py`) codifica ogni posizione
+come una riga tabulare continua multi-scala (lag esatti + medie esponenziali causali),
+aggiorna statistiche congiunte contesto+target in NumPy puro senza scorciatoie QKV
+classiche e fa crescere la gerarchia con split/merge selettivo guidato dall'errore
+predittivo. [Guida matematica e informatica](acan/MODEL.md).
 
 I concetti sono disposti in **livelli**: sotto la radice i concetti generali,
 poi i comportamenti particolari. Ogni livello toglie alle osservazioni il
@@ -91,7 +92,7 @@ python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 
 ## Generativo
 
-La scheda **Generativo** allena la rete a concetti (`acan/lm/net_text.py`) con la stessa regola di apprendimento delle tabelle ($0 < \rho < 1$ sui concetti di ogni strato e gradiente predittivo sulle proiezioni, crescita automatica su finestra di prova e uscita analitica raggruppata per frequenza). Prepara una miscela di dati italiani e inglesi per conversare da dataset
+La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala (lag posizionali + EMA causali), EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica con sentinella e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
 pubblici con licenze aperte (verificati e scaricati dal worker, con pausa e
 ripresa), impara una coda di testi uno dopo l'altro (anche file propri:
 Markdown, Python, ZIP, EPUB, DOCX, PDF), salva in modo permanente, riprende da
@@ -112,8 +113,8 @@ sintetici e le prove HTTP dell'immagine.
 ## Contenuto del repository
 
 - `acan/`: libreria (`acan/core/concepts.py` nucleo tabulare, `acan/core/scan.py` passata a blocchi sulle righe,
-  `acan/lm/concept_net.py` e `acan/lm/concept_net_training.py` rete a concetti generativa,
-  `acan/lm/net_text.py` la sua coda di apprendimento, `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa)
+  `acan/lm/unified_concept_lm.py` modello linguistico unificato a concetti in NumPy puro,
+  `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa; `acan/lm/concept_net.py` e `net_text.py` mantenuti per lettura checkpoint legacy)
 - `tests/`: test unitari e, in `tests/browser/`, test nel browser
 - `scripts/`: controlli del rilascio (software, benchmark, modello linguistico, prova HTTP)
 - `benchmarks/`: suite sintetica storica, eseguita dai controlli del rilascio

@@ -8,18 +8,26 @@ from transformers.modeling_outputs import CausalLMOutput
 
 from .concept_net import ConceptNet
 from .configuration_concept_lm import ConceptLMConfig
+from .unified_concept_lm import UnifiedConceptLM
 
 
 class _Reader:
     """Reads a text one token at a time; the model's own words do not go into the memory of the document."""
 
     def __init__(self, net, eos, ids=()):
-        self.cursor = net.cursor()
-        self.cursor.observe(int(eos))
-        if len(ids):
-            self.cursor.prefill(np.asarray(ids, np.int64))
+        self._unified = isinstance(net, UnifiedConceptLM)
+        if self._unified:
+            self.cursor = net.prediction_cursor(np.asarray(ids, np.int64))
+        else:
+            self.cursor = net.cursor()
+            self.cursor.observe(int(eos))
+            if len(ids):
+                self.cursor.prefill(np.asarray(ids, np.int64))
 
     def observe(self, token, remember=True):
+        if self._unified:
+            self.cursor.observe(int(token), remember=remember)
+            return
         keys = len(self.cursor.keys)
         self.cursor.observe(int(token))
         if not remember and len(self.cursor.keys) > keys:
@@ -48,7 +56,8 @@ class ConceptLMForCausalLM(PreTrainedModel, GenerationMixin):
         hub = {key: kwargs[key] for key in ("revision", "cache_dir", "token", "local_files_only", "force_download") if key in kwargs}
         if config is None:
             config = ConceptLMConfig.from_pretrained(name, **hub)
-        net = ConceptNet.from_arrays(load_file(cached_file(name, "concepts.safetensors", **hub)), "net.")
+        arrays = load_file(cached_file(name, "concepts.safetensors", **hub))
+        net = UnifiedConceptLM.from_arrays(arrays) if "unified_lm.config" in arrays else ConceptNet.from_arrays(arrays, "net.")
         model = cls(config, net)
         model.eval()
         return model
