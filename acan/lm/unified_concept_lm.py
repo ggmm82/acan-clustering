@@ -8,8 +8,12 @@ K -> 2K doubling races:
    continuous tabular row x_t combining exact-lag token embeddings (local syntactic order active
    from Layer 0) and multi-scale causal EMAs (phrase, sentence, and document-topic scales).
 2. Target-weighted Natural-EM (``ConceptLevel``): maintains additive sufficient statistics over
-   BOTH context x_t and next token y_t (C, Ux, Qx, Uy, Qy, Ng, plus Nv for V <= 4096), updated
-   exclusively via ``natural_em_step`` / ``natural_em_parameters`` from ``acan.concept_algebra``.
+   BOTH context x_t and next token y_t (C, Ux, Qx, Uy, Qy, Ng, plus Nv for the most frequent token
+   types), updated exclusively via ``natural_em_step`` / ``natural_em_parameters`` from
+   ``acan.concept_algebra``. A real corpus asks for a vocabulary of tens of thousands: the exact
+   table is kept for the ``EXACT_TOKENS`` types that carry the text, and every other type is read
+   through the group it belongs to, so the width of the table does not decide how well the model
+   reads.
    Training routes jointly on (x_t, y_t); inference marginalizes y_t analytically.
 3. Hierarchical calibrated readout + episodic sentinel cache: chains residualized levels via
    ``categorical_reading`` (calibrated on held-out text over ``KAPPA_GRID``) and mixes with a
@@ -44,6 +48,11 @@ VERSION = 2
 # races of the current step, not every one of them.
 RACES_KEPT, GROWTH_KEPT = 64, 256
 EPS = 1e-12
+# How many token types keep a table of their own. The types that carry a text are few — the most frequent few
+# thousand cover almost every position — and their identity is what the error is decided on: a vocabulary of
+# thirty-two thousand costs the same as one of four thousand, instead of losing the table exactly where a real
+# queue lives (which read every token through its group and stopped growing at one level).
+EXACT_TOKENS = 4096
 
 
 def _softmax(x, axis=-1):
@@ -342,7 +351,14 @@ class ConceptLevel:
         self.group_kappa = float(group_kappa)
         self.token_kappa = float(token_kappa)
         self.target_weight = float(target_weight)
-        self.exact_token_table = bool(exact_token_table and vocabulary <= 4096)
+        self.exact_token_table = bool(exact_token_table)
+        # The columns of ``Nv``: the most frequent token types, chosen once by the model on the text it is given.
+        # ``hot_col`` maps a token to its column and says ``-1`` for a token read through its group, so the table
+        # never has to be as wide as the vocabulary.
+        self.hot_ids = np.empty(0, np.int64)
+        self.hot_col = np.empty(0, np.int64)
+        self.hot = 0
+        self._cold_cache = None          # the cold half of the table (groups, prior), rebuilt when they change
 
         self.C = np.zeros(0, np.float64)
         self.Ux = np.zeros((0, self.dim_x), np.float64)
@@ -350,7 +366,7 @@ class ConceptLevel:
         self.Uy = np.zeros((0, self.dim_y), np.float64)
         self.Qy = np.zeros((0, self.dim_y), np.float64)
         self.Ng = np.zeros((0, self.n_groups), np.float64)
-        self.Nv = np.zeros((0, self.vocabulary), np.float64) if self.exact_token_table else None
+        self.Nv = None if not self.exact_token_table else np.zeros((0, 0), np.float64)
         self.root_vx = np.ones(self.dim_x, np.float64)
         self.root_vy = np.ones(self.dim_y, np.float64)
         self.loss_sum = np.zeros(0, np.float64)
@@ -360,6 +376,39 @@ class ConceptLevel:
     @property
     def k(self):
         return int(len(self.C))
+
+    def use_hot(self, hot_ids, hot_col):
+        """Give the level the columns of its exact table: the most frequent token types of the text.
+
+        Every other token has no column and is read through the group it belongs to, which is what the model
+        already keeps for the vocabulary: one table for what the text is made of, the groups for the rest.
+        """
+        self.hot_ids = np.asarray(hot_ids, np.int64)
+        self.hot_col = np.asarray(hot_col, np.int64)
+        self.hot = int(len(self.hot_ids))
+        if not self.exact_token_table:
+            return
+        rows = 0 if self.Nv is None else int(self.Nv.shape[0])
+        if self.Nv is None or self.Nv.shape[1] != self.hot:
+            self.Nv = np.zeros((rows, self.hot), np.float64)
+
+    def columns(self, tokens):
+        """The column of every token in the exact table, ``-1`` for the types that have none."""
+        tokens = np.asarray(tokens, np.int64)
+        if self.hot_col.size < self.vocabulary:
+            return np.full(tokens.shape, -1, np.int64)
+        return self.hot_col[tokens]
+
+    def hot_prior(self, unigram):
+        """The unigram restricted to the columns of the exact table: a distribution over those columns."""
+        p = np.asarray(unigram, np.float64)[self.hot_ids] if self.hot else np.zeros(0, np.float64)
+        return p / max(float(p.sum()), 1e-30)
+
+    def group_reading(self, group_prior):
+        """The probabilities of the groups, read with the level above as reference."""
+        dist_g = (self.Ng > 1e-6).sum(axis=1, keepdims=True)
+        prior = np.asarray(group_prior, np.float64)[None, :]
+        return categorical_reading(self.Ng, self.Ng.sum(axis=1, keepdims=True), dist_g, prior, self.group_kappa, np)
 
     def _invalidate(self):
         self._cache_params = None
@@ -405,7 +454,7 @@ class ConceptLevel:
         buy = np.zeros((k_init, self.dim_y), np.float64)
         bqy = np.zeros((k_init, self.dim_y), np.float64)
         bng = np.zeros((k_init, self.n_groups), np.float64)
-        bnv = np.zeros((k_init, self.vocabulary), np.float64) if self.exact_token_table else None
+        bnv = np.zeros((k_init, self.hot), np.float64) if self.exact_token_table and self.hot else None
         cx2 = (centers_x * centers_x * inv_vx).sum(-1)
         cy2 = (centers_y * centers_y * inv_vy).sum(-1)
         block = 4096
@@ -423,8 +472,11 @@ class ConceptLevel:
             buy += t.T @ yb
             bqy += t.T @ (yb * yb)
             np.add.at(bng, (slice(None), y_grp[start:start + block]), t.T)
-            if self.exact_token_table:
-                np.add.at(bnv, (slice(None), y_tok[start:start + block]), t.T)
+            if bnv is not None:
+                cols = self.columns(y_tok[start:start + block])
+                here = cols >= 0
+                if np.any(here):
+                    np.add.at(bnv, (slice(None), cols[here]), t[here].T)
         # Ensure every seed has positive mass.
         empty = np.flatnonzero(bc < 1.0)
         for e_k in empty:
@@ -435,14 +487,16 @@ class ConceptLevel:
             buy[e_k] = y_emb[c_idx]
             bqy[e_k] = y_emb[c_idx] * y_emb[c_idx]
             bng[e_k, y_grp[c_idx]] = 1.0
-            if self.exact_token_table:
-                bnv[e_k, y_tok[c_idx]] = 1.0
+            if bnv is not None:
+                col = int(self.columns([y_tok[c_idx]])[0])
+                if col >= 0:
+                    bnv[e_k, col] = 1.0
         self.C, self.Ux, self.Qx, self.Uy, self.Qy, self.Ng, self.Nv = bc, bux, bqx, buy, bqy, bng, bnv
         self.loss_sum = np.zeros(k_init, np.float64)
         self.loss_mass = np.zeros(k_init, np.float64)
         self._invalidate()
 
-    def _batch_stats_chunked(self, x, y_emb, y_grp, y_tok, group_prior, unigram=None, block=4096):
+    def _batch_stats_chunked(self, x, y_emb, y_grp, y_tok, group_prior, unigram=None, block=4096, progress=None):
         k = self.k
         bc = np.zeros(k, np.float64)
         bux = np.zeros((k, self.dim_x), np.float64)
@@ -450,7 +504,7 @@ class ConceptLevel:
         buy = np.zeros((k, self.dim_y), np.float64)
         bqy = np.zeros((k, self.dim_y), np.float64)
         bng = np.zeros((k, self.n_groups), np.float64)
-        bnv = np.zeros((k, self.vocabulary), np.float64) if self.exact_token_table else None
+        bnv = np.zeros((k, self.hot), np.float64) if self.exact_token_table and self.hot else None
         for start in range(0, len(x), block):
             end = start + block
             xb = x[start:end]
@@ -464,8 +518,13 @@ class ConceptLevel:
             buy += t.T @ yb
             bqy += t.T @ (yb * yb)
             np.add.at(bng, (slice(None), gb), t.T)
-            if self.exact_token_table:
-                np.add.at(bnv, (slice(None), tb), t.T)
+            if bnv is not None:
+                cols = self.columns(tb)
+                here = cols >= 0
+                if np.any(here):
+                    np.add.at(bnv, (slice(None), cols[here]), t[here].T)
+            if progress is not None:                     # a piece of a million tokens counts for minutes
+                progress(int(min(end, len(x))))
         return bc, bux, bqx, buy, bqy, bng, bnv
 
     def _apply_stats(self, bc, bux, bqx, buy, bqy, bng, bnv, step):
@@ -512,20 +571,28 @@ class ConceptLevel:
         ll_y = -0.5 * (quad_y + np.log(vy).sum(-1)[None, :])
 
         if self.exact_token_table and self.Nv is not None and y_tok is not None and unigram is not None:
-            dist_v = (self.Nv > 1e-6).sum(axis=1, keepdims=True)
-            p_v = categorical_reading(self.Nv, self.Nv.sum(axis=1, keepdims=True), dist_v, unigram[None, :], self.token_kappa, np)
-            ll_cat = np.log(np.maximum(p_v[:, y_tok].T, 1e-30))
+            cols = self.columns(y_tok)
+            here = cols >= 0
+            ll_cat = np.empty((len(y_tok), self.k), np.float64)
+            if np.any(here):
+                prior_hot = self.hot_prior(unigram)
+                dist_v = (self.Nv > 1e-6).sum(axis=1, keepdims=True)
+                p_v = categorical_reading(self.Nv, self.Nv.sum(axis=1, keepdims=True), dist_v,
+                                          prior_hot[None, :], self.token_kappa, np)
+                ll_cat[here] = np.log(np.maximum(p_v[:, cols[here]].T, 1e-30))
+            if np.any(~here):                                   # a type with no column is read through its group
+                p_g = self.group_reading(group_prior)
+                ll_cat[~here] = np.log(np.maximum(p_g[:, np.asarray(y_grp)[~here]].T, 1e-30))
         else:
-            dist_g = (self.Ng > 1e-6).sum(axis=1, keepdims=True)
-            p_g = categorical_reading(self.Ng, self.Ng.sum(axis=1, keepdims=True), dist_g, group_prior[None, :], self.group_kappa, np)
+            p_g = self.group_reading(group_prior)
             ll_cat = np.log(np.maximum(p_g[:, y_grp].T, 1e-30))
 
         return _softmax(log_pi[None, :] + ll_x + wy * (0.5 * ll_y / max(self.dim_y, 1) + ll_cat), axis=-1)
 
-    def em_update(self, x, y_emb, y_grp, y_tok, group_prior, step=1.0, iters=1, unigram=None):
+    def em_update(self, x, y_emb, y_grp, y_tok, group_prior, step=1.0, iters=1, unigram=None, progress=None):
         """Run target-weighted Natural-EM iterations on a batch or piece."""
         for _ in range(iters):
-            stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram)
+            stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram, progress=progress)
             self._apply_stats(*stats, step=step)
 
     def residual(self, x, t=None):
@@ -547,64 +614,117 @@ class ConceptLevel:
         denom = c_g[:, 0] + w_k
         return t @ (self.Ng / denom[:, None]) + (t @ (w_k / denom))[:, None] * prior_g
 
-    def token_probs_full(self, t, prior_v, embeddings, groups, members_by_group, unigram, inv_scale=1.0):
-        N = len(t)
-        V = self.vocabulary
-        if self.exact_token_table and self.Nv is not None:
-            dist_v = (self.Nv > 1e-6).sum(axis=1, keepdims=True)
-            c_v = self.Nv.sum(axis=1, keepdims=True)
-            w_k = self.token_kappa * np.maximum(dist_v[:, 0], 1.0)
-            denom = c_v[:, 0] + w_k
-            return t @ (self.Nv / denom[:, None]) + (t @ (w_k / denom))[:, None] * prior_v
+    def _parts(self, t):
+        """The reading of one level, split in the two halves that make it a distribution over the vocabulary.
 
+        ``own`` is what the table says of the types that have a column (their counts read with the smoothing),
+        ``smooth`` is the weight the level gives to the level below for every token, and ``cold_mass`` is the
+        weight of the types that have no column, whose counts are read through their groups. They add up to one
+        unit of probability over the whole vocabulary — ``own`` for the hot share, the two scalars for the rest —
+        so a level never loses mass and never counts a token twice.
+        """
+        n = len(t)
+        empty = np.zeros((n, 0), np.float64)
+        if not (self.exact_token_table and self.Nv is not None and self.hot and len(self.Nv)):
+            return empty, np.zeros(n, np.float64), np.ones(n, np.float64)
+        dist_v = (self.Nv > 1e-6).sum(axis=1)
+        c_hot = self.Nv.sum(axis=1)
+        c_all = self.Ng.sum(axis=1)
+        w = self.token_kappa * np.maximum(dist_v, 1.0)
+        denom = c_all + w
+        own = t @ (self.Nv / denom[:, None])
+        smooth = t @ (w / denom)
+        cold_mass = t @ (np.maximum(c_all - c_hot, 0.0) / denom)
+        return own, smooth, cold_mass
+
+    def _cold_support(self, members_by_group, unigram):
+        """The groups with their types that have no column, and the prior of that half taken from the unigram of
+        the text: the same in every call, which is what makes the bulk reading and the cursor one number."""
+        key = (id(members_by_group), id(unigram))
+        cached = getattr(self, '_cold_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        cold = self.hot_col < 0 if self.hot_col.size >= self.vocabulary else np.ones(self.vocabulary, bool)
+        mem_cold = [np.asarray(mem, np.int64)[cold[np.asarray(mem, np.int64)]] for mem in members_by_group]
+        prior = np.array([float(unigram[m].sum()) if len(m) else 0.0 for m in mem_cold], np.float64)
+        prior = prior / max(float(prior.sum()), 1e-30)
+        has_cold = np.array([len(m) > 0 for m in mem_cold], bool)
+        value = (mem_cold, prior, has_cold)
+        self._cold_cache = (key, value)
+        return value
+
+    def _cold_group_probs(self, t, prior_g, has_cold):
+        q = self.group_probs(t, prior_g)
+        q = 0.5 * (q + prior_g[None, :])
+        q = np.where(has_cold[None, :], q, 0.0)
+        return q / np.maximum(q.sum(axis=1, keepdims=True), 1e-30)
+
+    def _cold_dist(self, t, y_tok, y_grp, embeddings, members_by_group, unigram, inv_scale=1.0):
+        """The probability of the next token inside the group it belongs to: zero for a type the table reads, so
+        the two halves of the reading never count the same token twice."""
+        y_tok = np.asarray(y_tok, np.int64)
+        y_grp = np.asarray(y_grp, np.int64)
+        out = np.zeros(len(y_tok), np.float64)
+        cold_rows = np.flatnonzero(self.columns(y_tok) < 0)   # a type the table reads is not read again here
+        if not len(cold_rows):
+            return out
+        mem_cold, prior_g, has_cold = self._cold_support(members_by_group, unigram)
+        if not np.any(has_cold):
+            return out
+        q = self._cold_group_probs(t, prior_g, has_cold)
         _, _, _, gy, _ = self.parameters()
         y_hat = t @ gy
-        prior_g = np.zeros((N, self.n_groups), np.float64)
-        for gid, mem in enumerate(members_by_group):
-            prior_g[:, gid] = prior_v[:, mem].sum(axis=1)
-        pg = self.group_probs(t, prior_g)
-        out = np.empty((N, V), np.float64)
         e64 = embeddings.astype(np.float64)
         e_norms = (e64 * e64).sum(axis=-1)
-        for gid, mem in enumerate(members_by_group):
-            em = e64[mem]
+        for gid in np.unique(y_grp[cold_rows]):
+            rows = cold_rows[y_grp[cold_rows] == gid]
+            mem = mem_cold[int(gid)]
+            if not len(mem):
+                continue
             pu = unigram[mem]
             pu = pu / max(float(pu.sum()), 1e-30)
-            logits = (y_hat @ em.T - 0.5 * e_norms[mem][None, :]) * inv_scale + np.log(np.maximum(pu, 1e-30))[None, :]
-            out[:, mem] = pg[:, gid:gid + 1] * _softmax(logits, axis=1)
+            logits = (y_hat[rows] @ e64[mem].T - 0.5 * e_norms[mem][None, :]) * inv_scale + np.log(np.maximum(pu, 1e-30))[None, :]
+            probs = _softmax(logits, axis=1)
+            out[rows] = q[rows, int(gid)] * probs[np.arange(len(rows)), np.searchsorted(mem, y_tok[rows])]
         return out
 
-    def target_probs(self, t, y_tok, y_grp, prior_tok, prior_grp, embeddings, members_by_group, unigram, inv_scale=1.0):
-        if self.exact_token_table and self.Nv is not None:
-            dist_v = (self.Nv > 1e-6).sum(axis=1)
-            c_v = self.Nv.sum(axis=1)
-            w_k = self.token_kappa * np.maximum(dist_v, 1.0)
-            denom = c_v + w_k
-            own = (t * (self.Nv[:, y_tok].T / denom[None, :])).sum(axis=1)
-            return own + (t @ (w_k / denom)) * prior_tok
+    def token_probs_full(self, t, prior_v, embeddings, groups, members_by_group, unigram, inv_scale=1.0):
+        N = len(t)
+        own, smooth, cold_mass = self._parts(t)
+        out = smooth[:, None] * np.asarray(prior_v, np.float64)   # the level below, read by every token
+        if own.shape[1]:
+            out[:, self.hot_ids] += own
+        mem_cold, prior_g, has_cold = self._cold_support(members_by_group, unigram)
+        if np.any(has_cold):
+            q = self._cold_group_probs(t, prior_g, has_cold)
+            _, _, _, gy, _ = self.parameters()
+            y_hat = t @ gy
+            e64 = embeddings.astype(np.float64)
+            e_norms = (e64 * e64).sum(axis=-1)
+            for gid, mem in enumerate(mem_cold):
+                if not len(mem):
+                    continue
+                pu = unigram[mem]
+                pu = pu / max(float(pu.sum()), 1e-30)
+                logits = (y_hat @ e64[mem].T - 0.5 * e_norms[mem][None, :]) * inv_scale + np.log(np.maximum(pu, 1e-30))[None, :]
+                out[:, mem] += cold_mass[:, None] * q[:, gid:gid + 1] * _softmax(logits, axis=1)
+        return np.maximum(out, 1e-300)
 
-        dist_g = (self.Ng > 1e-6).sum(axis=1)
-        c_g = self.Ng.sum(axis=1)
-        w_k = self.group_kappa * np.maximum(dist_g, 1.0)
-        denom = c_g + w_k
-        p_g = (t * (self.Ng[:, y_grp].T / denom[None, :])).sum(axis=1) + (t @ (w_k / denom)) * prior_grp
-
-        _, _, _, gy, _ = self.parameters()
-        y_hat = t @ gy
-        e64 = embeddings.astype(np.float64)
-        e_norms = (e64 * e64).sum(axis=-1)
-        p_in = np.empty(len(y_tok), np.float64)
-        for gid in np.unique(y_grp):
-            rows = np.flatnonzero(y_grp == gid)
-            mem = members_by_group[int(gid)]
-            em = e64[mem]
-            pu = unigram[mem]
-            pu = pu / max(float(pu.sum()), 1e-30)
-            logits = (y_hat[rows] @ em.T - 0.5 * e_norms[mem][None, :]) * inv_scale + np.log(np.maximum(pu, 1e-30))[None, :]
-            probs = _softmax(logits, axis=1)
-            pos = np.searchsorted(mem, y_tok[rows])
-            p_in[rows] = probs[np.arange(len(rows)), pos]
-        return np.maximum(p_g * p_in, 1e-300)
+    def target_probs(self, t, y_tok, y_grp, prior_tok, embeddings, members_by_group, unigram, inv_scale=1.0):
+        """The probability of the tokens that follow the contexts ``t``: the table for the types that have a
+        column, the groups for the others, over the level below — the same formula as ``token_probs_full``, read
+        at one position instead of over the vocabulary, so the two never disagree."""
+        y_tok = np.asarray(y_tok, np.int64)
+        own, smooth, cold_mass = self._parts(t)
+        p = smooth * np.asarray(prior_tok, np.float64)
+        if own.shape[1]:
+            cols = self.columns(y_tok)
+            rows = np.flatnonzero(cols >= 0)
+            if len(rows):
+                p[rows] += own[rows, cols[rows]]
+        if np.any(cold_mass > 0):
+            p += cold_mass * self._cold_dist(t, y_tok, y_grp, embeddings, members_by_group, unigram, inv_scale)
+        return np.maximum(p, 1e-300)
 
     def record_losses(self, t, nll):
         self.loss_sum += t.T @ nll
@@ -637,6 +757,9 @@ class ConceptLevel:
         other.Qy = self.Qy.copy()
         other.Ng = self.Ng.copy()
         other.Nv = None if self.Nv is None else self.Nv.copy()
+        other.hot_ids = self.hot_ids.copy()
+        other.hot_col = self.hot_col.copy()
+        other.hot = self.hot
         other.root_vx = self.root_vx.copy()
         other.root_vy = self.root_vy.copy()
         other.loss_sum = self.loss_sum.copy()
@@ -684,8 +807,11 @@ class ConceptLevel:
                 np.add.at(ng_p, y_grp[part], wp)
                 new_Ng.append(ng_p)
                 if self.exact_token_table:
-                    nv_p = np.zeros(self.vocabulary, np.float64)
-                    np.add.at(nv_p, y_tok[part], wp)
+                    nv_p = np.zeros(self.hot, np.float64)
+                    cols = self.columns(y_tok[part])
+                    here = cols >= 0
+                    if np.any(here):
+                        np.add.at(nv_p, cols[here], wp[here])
                     new_Nv.append(nv_p)
 
         if not new_C:
@@ -713,7 +839,7 @@ class ConceptLevel:
         np.fill_diagonal(cos, -2.0)
 
         if self.exact_token_table and self.Nv is not None:
-            pg = (self.Nv + 1e-6) / np.maximum(self.Nv.sum(axis=1, keepdims=True) + 1e-6 * self.vocabulary, 1e-30)
+            pg = (self.Nv + 1e-6) / np.maximum(self.Nv.sum(axis=1, keepdims=True) + 1e-6 * max(self.hot, 1), 1e-30)
         else:
             pg = (self.Ng + 1e-6) / np.maximum(self.Ng.sum(axis=1, keepdims=True) + 1e-6 * self.n_groups, 1e-30)
 
@@ -789,6 +915,7 @@ class ConceptLevel:
         }
         if self.exact_token_table and self.Nv is not None:
             out[f'{prefix}Nv'] = self.Nv
+            out[f'{prefix}hot'] = self.hot_ids
         return out
 
     @classmethod
@@ -808,6 +935,13 @@ class ConceptLevel:
         lvl.root_vy = np.asarray(data[f'{prefix}root_vy'], np.float64).copy()
         if exact and f'{prefix}Nv' in data:
             lvl.Nv = np.asarray(data[f'{prefix}Nv'], np.float64).copy()
+            if f'{prefix}hot' in data:
+                hot_ids = np.asarray(data[f'{prefix}hot'], np.int64)
+            else:                                          # a checkpoint of before: its table was the whole vocabulary
+                hot_ids = np.arange(lvl.Nv.shape[1], dtype=np.int64)
+            col = np.full(vocabulary, -1, np.int64)
+            col[hot_ids] = np.arange(len(hot_ids), dtype=np.int64)
+            lvl.use_hot(hot_ids, col)
         lvl.loss_sum = np.zeros(lvl.k, np.float64)
         lvl.loss_mass = np.zeros(lvl.k, np.float64)
         return lvl
@@ -901,6 +1035,9 @@ class UnifiedConceptLM:
         self.groups = np.zeros(self.vocabulary, np.int64)
         self.members_by_group = [np.arange(self.vocabulary, dtype=np.int64)]
         self.group_prior = np.ones(1, np.float64)
+        self.hot_ids = np.empty(0, np.int64)   # the token types with a table of their own (see EXACT_TOKENS)
+        self.hot_col = np.empty(0, np.int64)   # token -> column of that table, -1 for a type read by its group
+        self.hot = 0
         self.levels: list[ConceptLevel] = []
         self.cache_temp = 6.0
         self.cache_sentinel = 8.0
@@ -1018,7 +1155,64 @@ class UnifiedConceptLM:
         emb, unigram, groups = build_token_space(train_ids, self.vocabulary, self.embed_dim, eos=self.eos)
         self.unigram = unigram
         self._set_groups(groups)
+        self._choose_hot(train_ids)
         self.encoder = ContextEncoder(emb, lags=self.lags, decays=self.decays)
+
+    def _choose_hot(self, train_ids):
+        """The token types that keep a table of their own: the most frequent ones of the text.
+
+        A corpus of thirty-two thousand types is read for the most part with a few thousand of them, and the
+        error of a prediction is decided there. Every other type is read through its group, which is what the
+        model keeps for the whole vocabulary, so the width of the table never decides what the model can learn.
+        """
+        sample = np.asarray(train_ids, np.int64) if len(train_ids) else np.empty(0, np.int64)
+        counts = np.bincount(sample, minlength=self.vocabulary).astype(np.float64)
+        if 0 <= self.eos < len(counts):
+            counts[self.eos] = -1.0                        # the end of a document is not a word to predict
+        if self.vocabulary <= EXACT_TOKENS:                # the table is the vocabulary: the dense reading, unchanged
+            self.hot_ids = np.arange(self.vocabulary, dtype=np.int64)
+        else:
+            seen = int((counts > 0).sum())
+            hot_n = min(EXACT_TOKENS, seen) if seen >= 2 else 0
+            self.hot_ids = np.empty(0, np.int64)
+            if hot_n:
+                order = np.sort(np.argsort(-counts, kind='stable')[:hot_n].astype(np.int64))
+                self.hot_ids = order[order >= 0]
+        self.hot_col = np.full(self.vocabulary, -1, np.int64)
+        self.hot_col[self.hot_ids] = np.arange(len(self.hot_ids), dtype=np.int64)
+        self.hot = int(len(self.hot_ids))
+        for lvl in self.levels:
+            lvl.use_hot(self.hot_ids, self.hot_col)
+
+    def _equip(self, level):
+        """A new level is given the columns of the exact table the text has already chosen."""
+        if level is not None and self.hot:
+            level.use_hot(self.hot_ids, self.hot_col)
+        return level
+
+    def _restore_table(self):
+        """The columns of the exact table of a checkpoint, and a table for a checkpoint that had lost it.
+
+        A checkpoint written before the table was bounded by frequency either had the whole vocabulary as its
+        table (small vocabularies, kept column for column) or had no table at all and read every type through its
+        group (a large vocabulary, which is what made a saved queue stop at one level). The second kind gets the
+        table of the types that carry the text, empty, filled by the pieces that follow.
+        """
+        widths = [int(lvl.Nv.shape[1]) for lvl in self.levels if lvl.Nv is not None]
+        if widths:
+            self.hot_ids = np.arange(max(widths), dtype=np.int64)
+        else:
+            prior = np.asarray(self.unigram, np.float64)
+            take = int(min(self.vocabulary, EXACT_TOKENS))
+            self.hot_ids = np.sort(np.argsort(-prior, kind='stable')[:take].astype(np.int64)) if take else np.empty(0, np.int64)
+        self.hot_col = np.full(self.vocabulary, -1, np.int64)
+        self.hot_col[self.hot_ids] = np.arange(len(self.hot_ids), dtype=np.int64)
+        self.hot = int(len(self.hot_ids))
+        for lvl in self.levels:
+            if lvl.Nv is None:                          # the table was dropped by the vocabulary, not by choice
+                lvl.exact_token_table = True
+                lvl.Nv = np.zeros((lvl.k, self.hot), np.float64)
+            lvl.use_hot(self.hot_ids, self.hot_col)
 
     def _calibrate_kappas(self, x_val, y_val, level_idx=None):
         if not len(x_val) or not self.levels:
@@ -1026,7 +1220,6 @@ class UnifiedConceptLM:
         y_grp = self.groups[y_val]
         cur_x = x_val
         p_tok = self.unigram[y_val].copy()
-        p_grp = self.group_prior[y_grp].copy()
         targets_idx = range(len(self.levels)) if level_idx is None else [level_idx]
         for idx, lvl in enumerate(self.levels):
             t = lvl.route_context(cur_x)
@@ -1039,7 +1232,7 @@ class UnifiedConceptLM:
                     else:
                         lvl.group_kappa = float(k_cand)
                     cand_p = lvl.target_probs(
-                        t, y_val, y_grp, p_tok, p_grp,
+                        t, y_val, y_grp, p_tok,
                         self.encoder.embeddings, self.members_by_group, self.unigram, self.inv_scale,
                     )
                     nll = float(-np.log(np.maximum(cand_p, 1e-300)).mean())
@@ -1050,15 +1243,9 @@ class UnifiedConceptLM:
                 else:
                     lvl.group_kappa = best_k
             p_tok = lvl.target_probs(
-                t, y_val, y_grp, p_tok, p_grp,
+                t, y_val, y_grp, p_tok,
                 self.encoder.embeddings, self.members_by_group, self.unigram, self.inv_scale,
             )
-            if not lvl.exact_token_table:
-                dist_g = (lvl.Ng > 1e-6).sum(axis=1)
-                c_g = lvl.Ng.sum(axis=1)
-                w_k = lvl.group_kappa * np.maximum(dist_g, 1.0)
-                denom = c_g + w_k
-                p_grp = (t * (lvl.Ng[:, y_grp].T / denom[None, :])).sum(axis=1) + (t @ (w_k / denom)) * p_grp
             cur_x, _ = lvl.residual(cur_x, t=t)
 
     def _calibrate_cache(self, val_docs):
@@ -1102,13 +1289,13 @@ class UnifiedConceptLM:
             if check is not None:
                 check()
             x_next = self._inputs_at_level(x_tr, len(self.levels))
-            lvl = ConceptLevel(
+            lvl = self._equip(ConceptLevel(
                 self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                 target_weight=self.target_weight,
-            )
+            ))
             lvl.initialize(x_next, y_tr_emb, y_tr_grp, y_tr, int(max(4, min(self.start_concepts, cap))), rng)
             lvl.em_update(x_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=iters,
-                          unigram=self.unigram)
+                          unigram=self.unigram, progress=(lambda done: check()) if check is not None else None)
             lvl.merge_redundant()
             self.levels.append(lvl)
             self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
@@ -1194,13 +1381,14 @@ class UnifiedConceptLM:
 
             if not grew and allow_layer and len(self.levels) < max_l:
                 x_tr_next = self._inputs_at_level(x_tr, len(self.levels))
-                next_lvl = ConceptLevel(
+                next_lvl = self._equip(ConceptLevel(
                     self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                     target_weight=self.target_weight,
-                )
+                ))
                 k_next = int(max(4, min(self.start_concepts, max_k)))
                 next_lvl.initialize(x_tr_next, y_tr_emb, y_tr_grp, y_tr, k_next, rng)
-                next_lvl.em_update(x_tr_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=em_iters, unigram=self.unigram)
+                next_lvl.em_update(x_tr_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=em_iters, unigram=self.unigram,
+                                   progress=(lambda done: check()) if check is not None else None)
                 next_lvl.merge_redundant()
                 self.levels.append(next_lvl)
                 self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
@@ -1256,10 +1444,10 @@ class UnifiedConceptLM:
         self.tokens_trained += len(y_tr)
         self.tokens = self.tokens_trained
 
-        lvl0 = ConceptLevel(
+        lvl0 = self._equip(ConceptLevel(
             self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
             target_weight=self.target_weight,
-        )
+        ))
         lvl0.initialize(x_tr, y_tr_emb, y_tr_grp, y_tr, self.start_concepts, rng)
         lvl0.em_update(x_tr, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=em_iters, unigram=self.unigram)
         self.levels = [lvl0]
@@ -1290,12 +1478,22 @@ class UnifiedConceptLM:
         val_docs = val_docs[:32]
         rng = np.random.default_rng(self.seed + int(self.tokens // max(self.piece, 1)))
 
+        last_tell = [0.0, -1]
+
         def tell(done, **facts):
             """What the step has read so far: a piece of a million tokens takes minutes of counting, and the queue
-            has to show it moving instead of waiting for its end."""
+            has to show it moving instead of waiting for its end. A report every tenth of the piece, and one per
+            second while the piece is being counted (the page polls every few seconds and every report is a
+            write)."""
             if self.report is None:
                 return
-            elapsed = max(time.monotonic() - started, 1e-6)
+            now = time.monotonic()
+            report = (done >= last_tell[1] + max(1, int(0.1 * max(self.piece, 1)))
+                      or not last_tell[0] or now - last_tell[0] >= 1.0)
+            if not report:
+                return
+            last_tell[0], last_tell[1] = now, max(done, last_tell[1])
+            elapsed = max(now - started, 1e-6)
             self.report('network', 0, elapsed, learned=int(self.read + done),
                         speed=int(done / elapsed) if done else 0, **facts)
 
@@ -1303,8 +1501,8 @@ class UnifiedConceptLM:
             """The pairs of the documents a block at a time (the same arrays, in the same order): the pause of the
             queue and the page are heard while a long piece is encoded."""
             xs, ys, done = [], [], 0
-            for start in range(0, len(docs), 128):
-                x, y = self._encode_pairs(docs[start:start + 128])
+            for start in range(0, len(docs), 32):
+                x, y = self._encode_pairs(docs[start:start + 32])
                 if len(x):
                     xs.append(x)
                     ys.append(y)
@@ -1328,12 +1526,13 @@ class UnifiedConceptLM:
             if len(x_tr):
                 y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
                 y_tr_grp = self.groups[y_tr]
-                lvl0 = ConceptLevel(
+                lvl0 = self._equip(ConceptLevel(
                     self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                     target_weight=self.target_weight,
-                )
+                ))
                 lvl0.initialize(x_tr, y_tr_emb, y_tr_grp, y_tr, self.start_concepts, rng)
-                lvl0.em_update(x_tr, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=3, unigram=self.unigram)
+                lvl0.em_update(x_tr, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=3, unigram=self.unigram,
+                               progress=lambda done: tell(len(y_tr)))
                 self.levels = [lvl0]
                 self.model = SimpleNamespace(net=self, tables={})
                 self._calibrate_kappas(x_va, y_va)
@@ -1351,7 +1550,8 @@ class UnifiedConceptLM:
                 for lvl in self.levels:
                     if check is not None:
                         check()
-                    lvl.em_update(cur_x, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=rho, iters=2, unigram=self.unigram)
+                    lvl.em_update(cur_x, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=rho, iters=2, unigram=self.unigram,
+                                  progress=lambda done: tell(len(y_tr)))
                     lvl.merge_redundant()
                     cur_x, _ = lvl.residual(cur_x)
                     tell(len(y_tr))                        # the levels of the step are counted, one at a time
@@ -1430,20 +1630,13 @@ class UnifiedConceptLM:
         y_tok = np.asarray(y_tok, np.int64)
         y_grp = self.groups[y_tok]
         p_tok = self.unigram[y_tok].copy()
-        p_grp = self.group_prior[y_grp].copy()
         cur = x
         for lvl in self.levels:
             t = lvl.route_context(cur)
             p_tok = lvl.target_probs(
-                t, y_tok, y_grp, p_tok, p_grp,
+                t, y_tok, y_grp, p_tok,
                 self.encoder.embeddings, self.members_by_group, self.unigram, self.inv_scale,
             )
-            if not lvl.exact_token_table:
-                dist_g = (lvl.Ng > 1e-6).sum(axis=1)
-                c_g = lvl.Ng.sum(axis=1)
-                w_k = lvl.group_kappa * np.maximum(dist_g, 1.0)
-                denom = c_g + w_k
-                p_grp = (t * (lvl.Ng[:, y_grp].T / denom[None, :])).sum(axis=1) + (t @ (w_k / denom)) * p_grp
             cur, _ = lvl.residual(cur, t=t)
         return np.maximum(p_tok, 1e-300)
 
@@ -1801,6 +1994,7 @@ class UnifiedConceptLM:
             'unified_lm.config': np.frombuffer(json.dumps(cfg).encode('utf-8'), np.uint8),
             'unified_lm.unigram': self.unigram,
             'unified_lm.groups': self.groups,
+            'unified_lm.hot': np.asarray(self.hot_ids, np.int64),
             'unified_lm.tail': np.asarray(self.tail, np.int64),
         }
         if self.encoder is not None:
@@ -1858,4 +2052,14 @@ class UnifiedConceptLM:
             ]
             if model.levels:
                 model.model = SimpleNamespace(net=model, tables={})
+            if 'unified_lm.hot' in data:
+                hot = np.asarray(data['unified_lm.hot'], np.int64)
+                model.hot_ids = hot
+                model.hot_col = np.full(model.vocabulary, -1, np.int64)
+                model.hot_col[hot] = np.arange(len(hot), dtype=np.int64)
+                model.hot = int(len(hot))
+                for level in model.levels:
+                    level.use_hot(model.hot_ids, model.hot_col)
+            else:
+                model._restore_table()                  # a project of before: the table it lost comes back
         return model

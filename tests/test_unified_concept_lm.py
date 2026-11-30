@@ -6,7 +6,7 @@ from unittest import mock
 import numpy as np
 
 from acan.lm.concept_lm import from_checkpoint_arrays
-from acan.lm.unified_concept_lm import (UnifiedConceptLM, build_token_space,
+from acan.lm.unified_concept_lm import (EXACT_TOKENS, UnifiedConceptLM, build_token_space,
                                         canonical_eigenbasis)
 
 
@@ -153,7 +153,7 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertEqual(model.races, [])
         self.assertEqual(model.tokens, len(train))               # il testo si è letto lo stesso
 
-
+    def test_a_step_reports_the_piece_it_is_reading_while_it_reads_it(self):
         """A piece of a million tokens is minutes of counting: the queue hears how much of it has been read before its
         end, so the page moves between one step and the next instead of waiting for the whole piece."""
         stream = _make_contextual_corpus(n_docs=120, seed=31)
@@ -214,7 +214,8 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertLess(full_nll, unigram_nll - 1.2)
 
     def test_large_vocab_grouped_path_parity(self):
-        """Verify the factorized large-vocabulary path (V > 4096) has exact bulk/cursor parity."""
+        """A vocabulary bigger than the table keeps a column for the types that carry the text and reads the
+        others through their group, and the cursor must still agree exactly with the bulk evaluation."""
         rng = np.random.default_rng(12)
         V = 4200
         # Active subset of 40 tokens inside a 4200-token vocabulary
@@ -232,7 +233,11 @@ class UnifiedConceptLMTests(unittest.TestCase):
         model = UnifiedConceptLM(vocabulary=V, eos=0, embed_dim=8, lags=2, decays=(0.7,),
                                  start_concepts=6, max_concepts=16, max_levels=2, seed=0)
         model.fit(stream, em_iters=2, growth_rounds=2)
-        self.assertFalse(model.levels[0].exact_token_table)
+        level = model.levels[0]
+        self.assertTrue(level.exact_token_table)
+        self.assertEqual(level.Nv.shape[1], level.hot)
+        self.assertEqual(int((level.hot_col >= 0).sum()), level.hot)
+        self.assertGreater(level.hot, 0)
 
         doc = np.r_[0, docs[0][:10]]
         bulk = model.targets(doc)
@@ -244,6 +249,77 @@ class UnifiedConceptLMTests(unittest.TestCase):
             streamed.append(float(p[int(tok)]))
             cur.observe(int(tok), remember=True)
         np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-6, atol=1e-7)
+
+    def test_the_table_keeps_the_types_that_carry_the_text(self):
+        """The exact table is as wide as the types that carry the text, never as the vocabulary: the ids say
+        nothing about the frequency, so the columns are chosen on the counts of the text."""
+        ids = np.array([5] * 40 + [7] * 20 + [9] * 5 + [11] * 2, np.int64)
+        model = UnifiedConceptLM(vocabulary=9000, eos=0, embed_dim=8, lags=2, decays=(0.7,), seed=0)
+        model._fit_token_space(ids)
+        self.assertEqual(model.hot, 4)                       # few types: the table is all of them
+        self.assertEqual(sorted(model.hot_ids.tolist()), [5, 7, 9, 11])
+        self.assertEqual(int(model.hot_col[42]), -1)         # a type the text never used has no column
+
+        many = np.arange(1, EXACT_TOKENS + 900, dtype=np.int64)   # more types than the table has columns
+        model._fit_token_space(many)
+        self.assertEqual(model.hot, EXACT_TOKENS)            # the table stops at the columns it can hold
+        self.assertEqual(int((model.hot_col >= 0).sum()), EXACT_TOKENS)
+
+    def test_a_large_vocabulary_keeps_its_table_and_goes_on_growing(self):
+        """The page asks for a vocabulary of thirty-two thousand types. The model must keep the exact table for
+        the types that carry the text and go on opening levels: while the table was dropped above 4096, the
+        deployment read every token through a group, stopped at one level, and moved the validation by
+        hundredths of a nat — which is what the page showed."""
+        train = _make_contextual_corpus(n_docs=180, seed=10)
+        val = _make_contextual_corpus(n_docs=60, seed=99)
+        rng = np.random.default_rng(7)
+        filler = np.concatenate([rng.integers(1000, 32000, size=(40, 10)).astype(np.int64),
+                                 np.zeros((40, 1), np.int64)], axis=1).ravel()   # types that appear once
+        train = np.concatenate([train, filler])
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=32000, eos=0, budget=0, max_context=64, growth=True,
+            limits=dict(max_concepts=0, max_layers=0), start=dict(dim=8, concepts=4, layers=2), seed=0)
+        model.decide_on = val
+        model.watch = [val]
+        piece = len(train) // 3
+        for step in range(3):
+            model.add(train[step * piece:(step + 1) * piece], train, [val], lambda: None)
+        level = model.levels[0]
+        self.assertTrue(level.exact_token_table)             # the table exists at any vocabulary
+        self.assertEqual(level.Nv.shape[1], model.hot)
+        self.assertLess(model.hot, 32000)                    # and it is as wide as the types that carry the text
+        self.assertGreater(len(model.levels), 1)             # the hierarchy is open, not one level alone
+        self.assertGreater(sum(model.concepts()), 4)         # and the concepts grew on the text
+        self.assertEqual([lvl.Nv.shape[1] for lvl in model.levels], [model.hot] * len(model.levels))
+        held = float(-model.logp(val, np.arange(1, len(val))).mean())
+        unigram_nll = float(-np.log(np.maximum(model.unigram[val], 1e-300)).mean())
+        self.assertLess(held, unigram_nll - 1.0)
+
+    def test_a_saved_project_of_a_large_vocabulary_gets_its_table_back(self):
+        """A project saved while the exact table was dropped above 4096 must not go on reading every type through
+        a group: loading it rebuilds the table of the types that carry the text, empty, for the next pieces."""
+        train = _make_contextual_corpus(n_docs=60, seed=5)
+        model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=2, decays=(0.7,),
+                                 start_concepts=4, max_concepts=8, max_levels=2, seed=0)
+        model.fit(train, em_iters=2, growth_rounds=2)
+        arrays = model.arrays()
+        for key in [name for name in list(arrays) if name.endswith('.Nv') or name.endswith('.hot')]:
+            arrays.pop(key)                                  # the checkpoint of before had no table at a large vocabulary
+        arrays.pop('unified_lm.hot', None)
+        for key in [name for name in arrays if name.endswith('.meta')]:
+            meta = np.asarray(arrays[key], np.float64).copy()
+            meta[4] = 0.0                                    # ... and its levels said so
+            arrays[key] = meta
+        restored = from_checkpoint_arrays(arrays)
+        self.assertGreater(restored.hot, 0)
+        for level in restored.levels:
+            self.assertTrue(level.exact_token_table)
+            self.assertEqual(level.Nv.shape, (level.k, restored.hot))
+            self.assertEqual(level.hot, restored.hot)
+        # a checkpoint that already had a table keeps it column for column
+        again = from_checkpoint_arrays(model.arrays())
+        self.assertEqual(again.hot, model.hot)
+        np.testing.assert_allclose(again.logp(train[:64]), model.logp(train[:64]), rtol=1e-10, atol=1e-10)
 
     def test_queue_incremental_add_warm_start_and_introspection(self):
         """Verify full queue lifecycle: for_queue, incremental add(), warm_start, graph(), explain(), options."""
