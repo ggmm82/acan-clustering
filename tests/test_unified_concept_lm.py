@@ -199,8 +199,12 @@ class UnifiedConceptLMTests(unittest.TestCase):
 
         files = hub_code_files()
         for needed in ('configuration_concept_lm.py', 'modeling_concept_lm.py',
-                       'concept_algebra.py', 'unified_concept_lm.py', 'concept_net.py'):
+                       'unified_concept_lm.py', 'concept_net.py'):
             self.assertIn(needed, files)
+        # The algebra travels inside the unified module, and nothing in the folder names this package.
+        self.assertNotIn('concept_algebra.py', files)
+        self.assertNotIn(b'acan', files['unified_concept_lm.py'].lower())
+        self.assertNotIn(b'acan', files['concept_net.py'].lower())
 
         # Dynamically import the exported Hub package from an isolated temp package (no acan.* imports!)
         with tempfile.TemporaryDirectory() as tmp:
