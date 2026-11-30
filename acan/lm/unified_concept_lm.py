@@ -1444,8 +1444,14 @@ class UnifiedConceptLM:
             return None
         ids = np.asarray(ids, np.int64)
         ends = np.flatnonzero(ids == self.eos)
-        start = int(ends[-1]) + 1 if len(ends) else 0
-        return UnifiedCursor(self, ids[start:])
+        start, stop = (int(ends[-1]) + 1 if len(ends) else 0), int(len(ids))
+        if start >= stop and len(ends):
+            # A text that ends with the end of the document still holds that document, and the chat prompt of
+            # probes.chat_prompt ends there (the question, then <|im_end|>): the cursor reads the question it closes,
+            # not the empty text after it — otherwise the model answers without having read anything.
+            start = int(ends[-2]) + 1 if len(ends) > 1 else 0
+            stop = int(ends[-1])
+        return UnifiedCursor(self, ids[start:stop])
 
     def cursor(self, ids=()):
         return self.prediction_cursor(ids)
@@ -1455,15 +1461,27 @@ class UnifiedConceptLM:
         return cur.distribution() if cur is not None else self.unigram.copy()
 
     def generate(self, ids, count, stop=(), temperature=0.0, seed=0, cursor=None):
+        """Continue the prompt with at most ``count`` tokens, ending at the first token of ``stop``.
+
+        A marker cannot open the answer. A model that has not yet learned to close its turn writes the marker of the
+        next one (``<|im_start|>``) as its most likely token, and stopping on it returned an empty answer — which is
+        why every question was answered with nothing. The markers are left out of the first draw, so the answer has
+        at least one token; from the second token on, a marker closes it as before."""
         rng = np.random.default_rng(seed)
         cur = cursor or self.prediction_cursor(ids)
+        stop = {int(token) for token in stop}
         out = []
         for _ in range(int(count)):
             p = cur.distribution() if cur is not None else self.unigram
+            if not out and stop:                       # the first token must say something: not that the turn is over
+                masked = np.array(p, np.float64, copy=True)
+                masked[[token for token in stop if 0 <= token < len(masked)]] = 0.
+                if masked.sum() > 0:
+                    p = masked
             if temperature and temperature > 0:
                 logits = np.log(np.maximum(p, 1e-300)) / float(temperature)
                 w = np.exp(logits - logits.max())
-                tok = int(rng.choice(self.vocabulary, p=w / w.sum()))
+                tok = int(rng.choice(len(w), p=w / w.sum()))
             else:
                 tok = int(np.argmax(p))
             if tok in stop:

@@ -313,6 +313,33 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertGreater(len(inter), 0, 'Multi-level graph must have parent->child edges')
         self.assertGreater(len(intra), 0, 'Multi-level graph must have intra-level peer edges')
 
+    def test_an_answer_never_opens_with_the_marker_that_closes_it(self):
+        """The markers of the conversation are in ``stop`` (probes.stop_tokens), and a model that has not learned to
+        open an answer writes one of them as its first token: stopping there answered every question with nothing —
+        which is what the deployed run showed, empty answers at step 3 and at step 54 alike."""
+        stream = np.tile(np.array([0, 5, 0], np.int64), 200)      # after 5 the only token is the end of the text
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=8, eos=0, budget=1 << 22, max_context=8, growth=False,
+            limits=dict(max_concepts=4, max_layers=1), start=dict(dim=4, concepts=4), seed=0)
+        model.add(stream, stream, [np.array([0, 5, 0], np.int64)], lambda: None)
+        self.assertEqual(int(np.argmax(model.distribution([5]))), 0)     # what it wants to write is the end ...
+        answer = model.generate([5], 5, stop={0}, temperature=0.0, seed=0)
+        self.assertTrue(answer)                                          # ... but an empty answer is no answer
+        self.assertEqual(answer, [5])                                    # and the end closes it at the second token
+        self.assertEqual(len(model.generate([5], 5, stop=(), temperature=0.0, seed=0)), 5)   # the rule stays a rule
+
+    def test_a_prompt_that_ends_with_the_end_of_the_text_is_still_read(self):
+        """A chat prompt ends with ``<|im_end|>``: the cursor skipped to the empty text after it, and the model
+        answered without having read the question — the question it closes is still the question."""
+        stream = np.tile(np.array([0, 5, 0], np.int64), 200)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=8, eos=0, budget=1 << 22, max_context=8, growth=False,
+            limits=dict(max_concepts=4, max_layers=1), start=dict(dim=4, concepts=4), seed=0)
+        model.add(stream, stream, [np.array([0, 5, 0], np.int64)], lambda: None)
+        self.assertFalse(np.allclose(model.distribution([5, 0]), model.distribution([])))   # read, not ignored
+        self.assertTrue(np.allclose(model.distribution([5, 0]), model.distribution([5])))   # same text, same read
+        self.assertEqual(model.generate([5, 0], 3, stop=()), [0, 0, 0])
+
 
 if __name__ == '__main__':
     unittest.main()
