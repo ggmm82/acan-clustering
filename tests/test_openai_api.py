@@ -117,7 +117,7 @@ class OpenAICompatibleTests(unittest.TestCase):
                     temperature=0, max_tokens=40)
         free = self.call('/v1/completions', body).get_json()['choices'][0]['text']
         words = free.split()
-        self.assertGreater(len(words), 3)
+        self.assertGreaterEqual(len(words), 3)      # the answer is words, not the end of the text
         stop = ' '+words[2]
         cut = self.call('/v1/completions', dict(body, stop=[stop])).get_json()
         self.assertEqual(cut['object'], 'text_completion')

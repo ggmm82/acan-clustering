@@ -220,7 +220,7 @@ def run_training(root, identifier, stop_event=None):
     from transformers import AutoTokenizer
     from .concept_lm import default_budget, load, save
     from .tokenizer import resolve
-    from .net_text import NetText
+    from .unified_concept_lm import UnifiedConceptLM
     from .corpus_data import Blocks, prepare
     from .retention import retain_with_milestones
     store = Store(root)
@@ -289,27 +289,18 @@ def run_training(root, identifier, stop_event=None):
                 start.prepare_warm_start(growth=growth, limits=limits)
                 model = start
             else:
-                fixed_net = None
-                if not growth:
-                    fixed_net = {k: v for k, v in (
-                        ('dim', limits['max_dim']),
-                        ('layers', limits['max_layers']),
-                        ('heads', limits['max_heads']),
-                    ) if v > 0}
-                    if limits['max_concepts'] > 0:
-                        n_lvl = fixed_net.get('layers', NetText.NETWORK['layers'])
-                        k_max = limits['max_concepts']
-                        fixed_net['concepts'] = ([k_max] * n_lvl                 # every layer alike, as when it grows
-                                                 if n_lvl > 1 and k_max >= 4 else k_max)
-                    fixed_net = fixed_net or None
-                # the model of a text is the concept network alone: its concepts learned along the gradient
-                model = NetText(len(tokenizer), tokenizer.eos_token_id, budget,
-                                config.get('concept_context', 512),
-                                network=fixed_net, growth=growth, limits=limits,
-                                start=dict(dim=int(config.get('concept_start_dim') or 0),
-                                           layers=int(config.get('concept_start_layers') or 0),
-                                           heads=int(config.get('concept_start_heads') or 0),
-                                           concepts=int(config.get('concept_start_concepts') or 0)))
+                # Unified pure-NumPy concept model: multi-scale context encoder, target-weighted Natural-EM,
+                # hierarchical calibrated categorical_reading and selective local split/merge morphogenesis.
+                model = UnifiedConceptLM.for_queue(
+                    len(tokenizer), tokenizer.eos_token_id, budget,
+                    max_context=config.get('concept_context', 512),
+                    growth=growth, limits=limits,
+                    start=dict(dim=int(config.get('concept_start_dim') or 0),
+                               layers=int(config.get('concept_start_layers') or 0),
+                               heads=int(config.get('concept_start_heads') or 0),
+                               concepts=int(config.get('concept_start_concepts') or 0)),
+                    seed=int(config.get('seed', 42)),
+                )
             model.tail = np.empty(0, np.int64)                   # a new text starts with an empty prefix
             state = dict(step=0, tokens_trained=0, device=device, identity=identity, model_contract=contract(profile), profile=profile,
                          dataset={key: tokens[key] for key in ('tokens', 'documents', 'duplicates', 'sha256')},
@@ -339,7 +330,7 @@ def run_training(root, identifier, stop_event=None):
             used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
             if used is None:                                    # nothing learned yet: the concepts of the validation text
                 used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
-                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)] if hasattr(net, 'p') else [1.0] * len(used)
             target['concepts_used'] = [round(u, 1) for u in used]
             target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
@@ -402,6 +393,8 @@ def run_training(root, identifier, stop_event=None):
             if model.model is not None:
                 updated.model = copy(model.model)
                 updated.model.tables = dict(model.model.tables)
+                if getattr(updated.model, 'net', None) is model:
+                    updated.model.net = updated
             try:
                 with threadpool_limits(limits=threads):
                     updated.add(ids, train[:read], tune, check)

@@ -223,6 +223,11 @@ def write(model, tokenizer, prompt, settings):
         cursor = model.prediction_cursor(ids)
     for _ in range(settings['max_tokens']):
         probabilities = cursor.distribution() if cursor is not None else model.distribution(np.asarray(ids+produced, np.int64))
+        if not produced and end:                       # the first token must say something: not that the turn is over
+            masked = np.array(probabilities, np.float64, copy=True)
+            masked[[token for token in end if 0 <= token < len(masked)]] = 0.
+            if masked.sum() > 0:
+                probabilities = masked
         token = draw(probabilities, settings['temperature'], settings['top_p'], rng)
         if token in end:
             reason = 'stop'
