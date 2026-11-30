@@ -110,44 +110,6 @@ class ExclusiveCPTests(unittest.TestCase):
         np.testing.assert_array_equal(predicted.Gioco,held.Gioco)
         self.assertTrue((predicted.groupby(['Tempo','Luogo']).ACAN_path.nunique()==1).all())
 
-    @unittest.skipUnless(importlib.util.find_spec('torch'),'Torch required for structural descent')
-    def test_inference_skips_pairwise_training_cost_without_changing_output(self):
-        import torch
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        from acan.lm.cp_attention import CPJointAttention
-        torch.manual_seed(4)
-        layer=CPJointAttention(SimpleNamespace(hidden_size=8,num_attention_heads=2),0,slots=3,window=3)
-        x=torch.randn(2,5,8)
-        training=layer.attend(x)
-        self.assertIsNotNone(layer.last_cp)
-        layer.eval()
-        with patch('acan.algebra.exclusive_cluster_probability',side_effect=AssertionError('training-only cost')):
-            inference=layer.attend(x)
-        torch.testing.assert_close(training,inference,atol=0,rtol=0)
-        self.assertIsNone(layer.last_cp)
-
-    @unittest.skipUnless(importlib.util.find_spec('torch'),'Torch required for structural descent')
-    def test_generative_coordinate_uses_objective_and_preserves_rng(self):
-        import torch
-        from types import SimpleNamespace
-        from acan.lm.cp_attention import CPJointAttention
-        from acan.lm.cp_objective import coordinate_concept_step,project_concept_masses
-        layer=CPJointAttention(SimpleNamespace(hidden_size=4,num_attention_heads=1),0,slots=3,window=2)
-        with torch.no_grad():layer.masses.copy_(torch.tensor([.2,.5,.3]))
-        state=torch.get_rng_state().clone()
-        def objective_with_dropout():
-            # Same random component must be used in both evaluations.
-            return layer.masses[0]+torch.rand(())
-        self.assertTrue(coordinate_concept_step(layer,0,objective_with_dropout))
-        torch.testing.assert_close(layer.masses,torch.tensor([0.,.7,.3]))
-        torch.testing.assert_close(state,torch.get_rng_state(),atol=0,rtol=0)
-        original=layer.masses.detach().clone()
-        self.assertFalse(coordinate_concept_step(layer,0,lambda:-layer.masses[1]))
-        torch.testing.assert_close(layer.masses,original)
-        with torch.no_grad():layer.masses.copy_(torch.tensor([2.,-.1,.4]))
-        project_concept_masses(layer)
-        torch.testing.assert_close(layer.masses,torch.tensor([1.,0.,0.]))
 
     @unittest.skipUnless(importlib.util.find_spec('torch'),'Torch required for parity')
     def test_exclusive_core_torch_matches_numpy_at_interior_and_boundary(self):

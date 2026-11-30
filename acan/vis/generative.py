@@ -16,22 +16,8 @@ from flask import request as flask_request, jsonify, Response, stream_with_conte
 
 
 TRAINING_HELP = {'lm-length': 'Quanto testo il modello legge in una volta (in token, circa pezzi di parola). Più lungo = più memoria.',
- 'lm-batch': 'Quanti pezzi di testo legge insieme. Su CPU lascia 1.',
- 'lm-accum': 'Quanti pezzi legge prima di correggersi una volta. Più alto = passi più stabili ma più lenti.',
- 'lm-lr': "Quanto si corregge a ogni passo. Se l'errore sale o oscilla molto, abbassalo.",
- 'lm-slots': 'Quanti concetti riassumono ogni livello del testo più vecchio (i livelli crescono con il logaritmo della lunghezza). Più concetti = più fedele ma più memoria.',
- 'lm-window': 'Quanti token recenti restano esatti, non riassunti.',
- 'lm-rank': 'Quanto è grande la parte del modello che si addestra (LoRA). Più alto = più capacità e memoria.',
  'lm-save': 'Ogni quanti passi salvare una copia del modello da cui provare a generare.',
- 'lm-patience': 'Dopo quanti controlli senza miglioramenti mettersi in pausa da solo. 0 = mai.',
- 'lm-min-delta': "Di quanto deve scendere l'errore per contare come miglioramento.",
- 'lm-validation': "Su quanti pezzi di testo mai visto si controllano i progressi. Più pezzi = confronti più affidabili, controlli più lenti. Per confrontare due progetti usa almeno 32.",
- 'lm-cp-weight': 'Compromesso fra previsione e organizzazione. Zero: sola NLL.'}
-
-
-MODELS = ['HuggingFaceTB/SmolLM2-135M', 'HuggingFaceTB/SmolLM2-360M', 'HuggingFaceTB/SmolLM2-1.7B']   # earlier projects only
-NATIVE_SIZES = [dict(label='Micro · circa 12 milioni di parametri', value='micro'), dict(label='Piccolo · circa 50 milioni', value='small'),
-                dict(label='Base · circa 138 milioni (GPU)', value='base')]
+ 'lm-validation': "Su quanti pezzi di testo mai visto si controllano i progressi. Più pezzi = confronti più affidabili, controlli più lenti. Per confrontare due progetti usa almeno 32."}
 
 
 def backend(workspace, path, method='GET', data=None, raw=False, headers=None, timeout=30):
@@ -144,14 +130,18 @@ layout = dbc.Container([
             html.P("Scegli una copia salvata (la migliore è indicata) e scrivi l'inizio di una frase, oppure una domanda con la casella «Conversazione»: il modello continua. La prova non cambia il modello. Il server fa una cosa alla volta: se una coda sta imparando, la scrittura non parte; aspetta che finisca o metti in pausa la coda al passo 3, e dopo premi «Riprendi»."),
             dcc.Dropdown(id='lm-checkpoint', placeholder='Copia salvata del modello: la migliore e le ultime tre'),
             dbc.Textarea(id='lm-prompt', value='', placeholder="Scrivi l'inizio di una frase, nella lingua del testo di addestramento", rows=3),
-            dbc.Label('Quanto testo scrivere (token, circa pezzi di parola; fino a 256, fino a 4.096 per i modelli nativi: un\'immagine sono circa 1.060 token, iniziando con <|image|>)'), dbc.Input(id='lm-new-tokens', type='number', value=64, min=1, max=256),
+            dbc.Label('Quanto testo scrivere (token, circa pezzi di parola; fino a 4.096: un\'immagine sono circa 1.060 token, iniziando con <|image|>)'), dbc.Input(id='lm-new-tokens', type='number', value=64, min=1, max=256),
             dbc.Checkbox(id='lm-full-length', value=True, label='Scrivi sempre fino alla lunghezza richiesta (senza fermarsi a fine paragrafo)'),
             dbc.Checkbox(id='lm-chat', value=False, label='Conversazione: il testo è una domanda e il modello risponde fino a fine turno (per i modelli addestrati sui dialoghi)'),
-            html.Div(dbc.Checkbox(id='lm-inspect-generation', value=False), style={'display': 'none'}),
             dbc.Button('Continua la frase', id='lm-generate', className='my-2'),
             html.Div(id='lm-generation-status', role='status'), html.Div(id='lm-output'),
             html.Div(id='lm-generation-metrics'),
-            dbc.Button('Scarica questa copia del modello', id='lm-export-model', outline=True, color='primary', className='my-2'),
+            dbc.Button('Scarica questa copia del modello', id='lm-export-model', outline=True, color='primary', className='my-2 me-2'),
+            dbc.Button('Scarica per Hugging Face', id='lm-export-hf', outline=True, color='secondary', className='my-2'),
+            html.Small(' Una cartella da caricare su Hugging Face: pesi, tokenizer, il codice per usarlo con solo numpy e la scheda '
+                       'del modello con fonti, licenze, errore sul test (anche per tipo: testo, immagini e video, audio) e limiti. '
+                       'Rileggi la scheda prima di pubblicare.', className='text-muted'),
+            html.Div(id='lm-export-hf-status', role='status'),
             html.Small('Contiene i concetti e il tokenizer: si ricarica senza altri file (istruzioni nel README del pacchetto).', className='text-muted d-block'),
             html.Div(id='lm-export-status', role='status'),
     dbc.Accordion([dbc.AccordionItem([
@@ -206,43 +196,6 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 ]), className='my-3', color='primary', outline=True),
     html.Hr(), html.H5('Strumenti avanzati'),
     html.P('Non servono per usare il modello: restano per esperimenti, confronti e debug.', className='small text-muted'),
-    dbc.Accordion([dbc.AccordionItem([
-            dbc.Card(dbc.CardBody([
-                html.H5('Il percorso di validazione'),
-                html.P("Testo da usare nei passi 1 e 2: uno pubblico (si scarica una volta) oppure uno tuo, caricato al passo 1 («I tuoi documenti»).", className='small text-muted mb-1'),
-                dcc.Dropdown(id='lm-validation-text', placeholder='Scegli il testo', clearable=False, className='mb-3'),
-                html.H6('Passo 1 · Prova in piccolo, da zero (CPU, minuti)'),
-                html.P("Domanda: un modello che legge il testo lontano attraverso i concetti ricorda ciò che serve, come uno "
-                       "con l'attenzione normale, a un costo per token che quasi non cresce con il testo? Tre modellini identici "
-                       "imparano da zero, cambiando solo come leggono: attenzione normale, solo le ultime 16 parole, concetti "
-                       "(ultime 16 parole esatte più 16 concetti per ogni livello del resto).", className='small mb-1'),
-                html.Ul([html.Li("Memoria (criterio): coppie da ricordare, testo di riempimento, poi la domanda; la risposta è a "
-                                 "49 token, oltre le 16 parole esatte."),
-                         html.Li("Memoria lontana (criterio, solo nella prova completa): la risposta a 177 token. Se qui i "
-                                 "concetti falliscono, un modello grande erediterebbe il difetto."),
-                         html.Li("Testo (criterio): i concetti non devono peggiorare la previsione del testo normale."),
-                         html.Li("Dati necessari (misura): quanto testo leggono i due modelli per arrivare allo stesso livello."),
-                         html.Li("Costo (misura): tempo per token e vettori tenuti a 512-4.096 token di contesto.")],
-                        className='small'),
-                dbc.Row([dbc.Col(dcc.Dropdown(id='lm-small-budget', value='quick', clearable=False, options=[
-                            {'label': 'Rapida, senza memoria lontana: 20 minuti', 'value': 'quick'}, {'label': 'Completa: circa un\'ora e un quarto', 'value': 'full'}]), md=5),
-                         dbc.Col([dbc.Button('Avvia la prova in piccolo', id='lm-small-start', color='primary', className='me-2'),
-                                  dbc.Button('Ferma', id='lm-small-stop', outline=True, color='warning')], md=7)], className='mb-2'),
-                html.Div(id='lm-small-status', role='status', className='small'), html.Div(id='lm-small-view'),
-                dbc.Button('Scarica tutti i dati della prova (per il debug)', id='lm-small-download', outline=True, color='secondary', size='sm', className='mt-1'), dcc.Download(id='lm-small-file'),
-                dcc.Store(id='lm-small-id'), dcc.Store(id='lm-small-result'), dcc.Interval(id='lm-small-poll', interval=5000),
-                html.H6('Passo 2 · Prova su un modello nativo vero (micro, nato da zero)', className='mt-3'),
-                html.P("Da fare dopo il passo 1. Due modelli nativi micro nascono da zero sullo stesso testo, con lo stesso "
-               "tokenizer, gli stessi passi e lo stesso seme: uno con i concetti in ogni layer, uno con l'attenzione normale. "
-               "Partono uno dopo l'altro e compaiono sullo stesso grafico. Linee vicine (differenza sotto 0,15 nella verifica "
-               "finale) vogliono dire che i concetti non costano qualità al modello che addestrerai.", className='small'),
-        dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Passi'), dbc.Input(id='lm-validation-steps', type='number', value=600, min=50, max=100000)]), md=4),
-                         dbc.Col(dbc.Button('Avvia il confronto sul modello vero', id='lm-validation-start', color='primary'), md=8)]),
-                html.Div(id='lm-validation-status', role='status', className='small mt-1'),
-                html.H6('Passo 3 · Decisione', className='mt-3'),
-                html.Div(id='lm-decision'),
-            ]), className='my-3'),
-    ], title='Laboratorio: il modello a concetti contro due reti neurali, in piccolo')], start_collapsed=True, className='my-3'),
     dbc.Accordion([
     dbc.AccordionItem([
             dbc.Card(dbc.CardBody([
@@ -270,36 +223,19 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Col([html.H5('2 · Il progetto'),
                          html.Small('Il modello a concetti: nessuna dimensione da scegliere, cresce con il testo che conta.', className='text-muted d-block mb-2'),
                          dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello a concetti'),
-                         html.Div([dcc.Dropdown(id='lm-base', options=NATIVE_SIZES, value='micro'),
-                                   dbc.Input(id='lm-steps', type='number', value=1000)], style={'display': 'none'})], md=6),
+                         html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
             dbc.Accordion([dbc.AccordionItem([
                 html.P("I valori predefiniti vanno bene per una prova. Non si possono cambiare dopo l'avvio del progetto.", className='small text-muted'),
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                # Kept for callbacks shared with earlier projects (networks): the concept model has no such settings.
-                html.Div([dbc.Input(id=id, type='number', value=value) for id, value in (('lm-batch', 1), ('lm-accum', 8), ('lm-lr', .001), ('lm-slots', 16),
-                                                                                        ('lm-window', 16), ('lm-patience', 0), ('lm-min-delta', .01))]
-                         + [dbc.Input(id='lm-cp-weight',type='number',value=0.), dbc.Input(id='lm-rank',type='number',value=8),
-                            dcc.Dropdown(id='lm-routing',value='concept-pairs-v1',options=[{'label':'concept-pairs-v1','value':'concept-pairs-v1'}]),
-                            dcc.Dropdown(id='lm-fraction',value=1.,options=[{'label':'1','value':1.}]), dbc.Checkbox(id='lm-distill', value=False),
-                            dcc.Dropdown(id='lm-device', options=[{'label':'Processore (CPU)','value':'cpu'}], value='cpu')],
-                         style={'display':'none'}),
-                html.P('Il testo è letto come una tabella: ogni posizione è una riga, i concetti dei tratti che la precedono (2, 4, 8… token) sono le colonne note, il token che segue è la colonna da completare.', className='small text-muted'),
+                html.P('Il testo è letto da una rete di concetti a livelli: ogni posizione appartiene ai concetti di ogni livello, ciascun concetto aggiunge il suo contenuto, e la rete prevede il token che segue; concetti, livelli e punti di vista crescono con i dati.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
             dbc.Button("Crea e avvia l'addestramento", id='lm-start', className='m-1'),
     ], title='Crea un progetto a mano, con tutte le impostazioni'),
-    dbc.AccordionItem([
-            html.Hr(),html.H5("5 · Confronto con una rete neurale (facoltativo)"),
-            html.P("Per misurare il modello a concetti: una rete neurale piccola nata da zero, sullo stesso testo e con lo stesso tokenizer del progetto scelto. "
-                   "Compare sullo stesso grafico, tratteggiata. È solo un riferimento: il modello del progetto resta quello a concetti.", className='small'),
-            dbc.Button("Avvia il confronto", id='lm-dense-control', color='primary'),html.Div(id='lm-control-status',role='status'),
-            html.Div([dbc.Checklist(id='lm-series-variants', value=[], options=[]), dbc.Button(id='lm-series-start'), html.Div(id='lm-series-status')],
-                     style={'display': 'none'}),
-    ], title='Confronto con una rete neurale'),
     dbc.AccordionItem([
             html.Hr(),html.H5('6 · Verifica finale su testo mai visto'),
             html.P("Con l'apprendimento in pausa: misura la copia scelta sul testo di verifica, mai usato per imparare né per scegliere i pesi: errore, velocità di scrittura e memoria."),
@@ -315,16 +251,6 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Accordion(id='lm-debug-accordion', children=[dbc.AccordionItem(item_id='debug', children=[html.Pre(id='lm-debug-view', style={'whiteSpace':'pre-wrap'}),
                 dbc.Button('Scarica la diagnostica', id='lm-debug-download', outline=True, color='primary'), dcc.Download(id='lm-debug-file'),
                 dcc.Store(id='lm-debug-data')], title='Per esperti · configurazione e registro del progetto')], start_collapsed=True),
-            html.Div(            dbc.Accordion([dbc.AccordionItem([
-                html.P('Fotografa cosa succede dentro ogni layer, senza modificare il modello: durante il prossimo passo di addestramento, oppure mentre scrive (casella nella sezione 4). I concetti sono riassunti del testo letto, non parole con un significato preciso.', className='small text-muted'),
-                dbc.Button('Fotografa il prossimo passo di addestramento', id='lm-layer-capture', outline=True, color='primary'),
-                html.Div(id='lm-layer-request-status', role='status'), html.Div(id='lm-layer-status'),
-                dcc.Store(id='lm-training-layers'), dcc.Store(id='lm-inference-layers'),
-                dcc.Dropdown(id='lm-layer-source', value='training', clearable=False, options=[{'label':"Ultima foto durante l'addestramento",'value':'training'},{'label':'Ultima foto mentre scriveva','value':'inference'}]),
-                dcc.Dropdown(id='lm-layer-frame', placeholder='Scegli quale parola scritta guardare'),
-                html.Div(id='lm-layer-view'),
-                dbc.Button('Scarica la foto dei layer', id='lm-layer-download', outline=True, color='primary', className='mt-2'), dcc.Download(id='lm-layer-file'),
-            ], title='Per esperti · dentro il modello, layer per layer')], start_collapsed=True, className='my-3'), style={'display': 'none'}),   # layers exist only in the networks of earlier projects
     ], title='Per esperti: configurazione e registro'),
     dbc.AccordionItem([
             dbc.Button('Salva la chiave di recupero', id='lm-export-key', outline=True, color='secondary', className='my-2'),
@@ -335,12 +261,11 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 ])
 
 
-def native_config(corpus, size, name, steps, length, batch, accumulation, lr, slots, window, save_steps, device, patience,
-                  min_delta, validation):
-    """A project of the manual form: the concept model (the network settings of earlier projects are ignored)."""
+def manual_config(corpus, name, steps, length, save_steps, validation):
+    """A project of the manual form: the concept network."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
-                distillation_weight=0., early_stop_patience=0, validation_batches=int(validation or 8), device='auto',
+                validation_batches=int(validation or 8), device='auto',
                 chat_probes=True)
 
 
@@ -367,74 +292,6 @@ def media_view(text, small=False):
     return html.Div(shown)
 
 
-def inspection_panel(report, frame=0):
-    if not report or frame is None:
-        return html.P((report or {}).get('error') or 'Richiedi una cattura durante il training oppure abilita l’ispezione prima di generare. Poi scegli la sorgente qui sopra.')
-    frames = report.get('frames', [])
-    if not isinstance(frame, int) or not 0 <= frame < len(frames):
-        return html.P(report.get('error', 'Nessuna cattura disponibile.'))
-    sample = frames[frame]
-    rows, masses = sample['layers'], [r for r in sample['layers'] if 'mass_fractions' in r]
-    gradients = report.get('gradients', {})
-    header = html.Tr([html.Th(x) for x in ['Layer', 'Tipo', 'RMS ingresso', 'RMS uscita', 'RMS variazione', 'Gradiente prima del clipping', 'Slot effettivi', 'Anomalie']])
-    def number(value):
-        return f'{value:.4g}' if value is not None else '—'
-    body = []
-    for row in rows:
-        grad = gradients.get(str(row['layer']), {})
-        warnings = [row.get('warning', '')]
-        if not all(row[key]['finite'] for key in ('input','output','change')) or not row.get('slots_finite',True) or not grad.get('finite',True):
-            warnings.append('Valori non finiti: verificare stabilità numerica.')
-        body.append(html.Tr([html.Td(x) for x in [row['layer'], row['kind'], number(row['input']['rms']), number(row['output']['rms']), number(row['change']['rms']), number(grad.get('norm')), number(row.get('effective_slots')), ' '.join(warnings)]]))
-    panels = [html.P(f"Passo di training: {report.get('step')} · {report['mode']}. RMS misura l’ampiezza dei segnali; slot effettivi misura la distribuzione della massa, non il numero di significati."),
-              dbc.Table([html.Thead(header), html.Tbody(body)], responsive=True, bordered=True, size='sm')]
-    if masses:
-        figure = go.Figure(go.Heatmap(z=[r['mass_fractions'] for r in masses], y=[f"L{r['layer']}" for r in masses], x=list(range(len(masses[0]['mass_fractions']))), zmin=0,zmax=1,colorbar=dict(title='Frazione')))
-        figure.update_layout(title='Quota di massa per slot nel prefisso letto', xaxis_title='Slot (identità locale al layer)', yaxis_title='Layer')
-        panels.append(dcc.Graph(figure=figure))
-    panels.append(html.P(f"Token letti in questo forward: {sample.get('input_tokens', '—')} · prefisso accumulato: {sample.get('prefix_tokens', '—')}."))
-    if 'last_input_token' in sample:
-        panels.append(html.P(f"Ultimo token in ingresso: {sample['last_input_token']!r}"))
-    candidates = sample.get('next_token_candidates', [])
-    if candidates:
-        panels.append(html.P('Candidati per il token successivo: '+', '.join(f"{c['token'] if c['token'] is not None else c['token_id']!r}: {c['probability']:.1%}" for c in candidates)+'. Sono probabilità proposte; il campionamento può scegliere un altro token.'))
-    panels.extend([html.P(report['scope'],className='small text-muted'), html.P(report['limits'],className='small text-muted')])
-    return panels
-
-
-CONTROL_PREFIX = 'Controllo denso · '
-
-
-SAME_RUN = ('corpus_id', 'base_model', 'total_steps', 'sequence_length', 'batch_size', 'accumulation', 'learning_rate',
-            'slots', 'window', 'lora_rank', 'graft_fraction', 'seed')
-
-
-def paired_job(jobs, job):
-    """The dense control of a concept project, or the project of a dense control.
-
-    A control started by an up-to-date worker names its project (``control_of``). Older ones
-    are recognized by their name and by every setting they copied from the project; when several
-    projects share all of them, nothing is paired rather than a wrong one.
-    """
-    config = job['config']
-    if config.get('architecture') == 'dense-control' and config.get('control_of'):
-        return next((other for other in jobs if other['id'] == config['control_of']), None)
-    if config.get('architecture') != 'dense-control':
-        linked = [other for other in jobs if other['config'].get('control_of') == job['id']]
-        if linked:
-            return linked[0]
-    same = lambda other: all(other['config'].get(key) == config.get(key) for key in SAME_RUN)
-    if config.get('architecture') == 'dense-control':
-        name = config.get('name', '')[len(CONTROL_PREFIX):] if config.get('name', '').startswith(CONTROL_PREFIX) else None
-        found = [other for other in jobs if other['id'] != job['id'] and other['config'].get('architecture') != 'dense-control'
-                 and other['config'].get('name') == name and same(other)]
-    else:
-        found = [other for other in jobs if other['config'].get('architecture') == 'dense-control'
-                 and not other['config'].get('control_of')
-                 and other['config'].get('name') == CONTROL_PREFIX+config.get('name', '') and same(other)]
-    return found[0] if len(found) == 1 else None
-
-
 def unique_name(name, jobs):
     """A new project never takes the name of an existing one: the date and time are added."""
     import datetime
@@ -453,242 +310,12 @@ def project_label(job, jobs):
     return label
 
 
-def verified(evaluations):
-    """Error on the test text of the latest verification, if any."""
-    for item in reversed(evaluations or []):
-        quality = ((item.get('records') or {}).get('selected_checkpoint') or {}).get('quality') or {}
-        if quality.get('nll') is not None:
-            return quality['nll'], quality.get('tokens')
-    return None
-
-
-def comparison_summary(concepts, dense, concept_tests=None, dense_tests=None):
-    """Best result of the concept project against its dense control, and what it means.
-
-    The verification on the test text is used when both have one: it reads more text than the
-    validation during training.
-    """
-    tested = verified(concept_tests), verified(dense_tests)
-    if all(tested):
-        (a, tokens), (b, _) = tested
-        gap = a-b
-        finished = all(job['status'] in ('paused', 'completed') for job in (concepts, dense))
-        verdict, color = _verdict(gap)
-        return (f"Sul testo di verifica ({tokens:,} token) · concetti {a:.3f}, attenzione normale {b:.3f}, differenza {gap:+.3f}: {verdict}. "
-                + ('' if finished else 'Almeno uno dei due è ancora in corso: rifai la verifica alla fine. ')), color
-    best = lambda job: next((item.get('validation_nll') for item in job.get('snapshots', []) if item.get('best')), None)
-    a, b = best(concepts), best(dense)
-    if a is None or b is None:
-        return None
-    finished = all(job['status'] in ('paused', 'completed') for job in (concepts, dense))
-    gap = a-b
-    verdict, color = _verdict(gap)
-    text = (f"Migliore conservato · concetti {a:.3f}, attenzione normale {b:.3f}, differenza {gap:+.3f}: {verdict}. "
-            + ('' if finished else 'Confronto provvisorio: almeno uno dei due è ancora in corso. ')
-            + 'Il controllo durante l\'addestramento legge poco testo: differenze sotto 0,15 non si distinguono dal caso. '
-              'Per una misura più solida avvia la verifica finale (sezione 6) su entrambi i progetti: il confronto la userà da solo.')
-    return text, color
-
-
 def _verdict(gap):
     if abs(gap) <= .15:
         return 'i concetti non costano qualità a questa scala: è il risultato a favore dell\'idea', 'success'
     if gap > .15:
         return f'la compressione costa {gap:.2f} di errore rispetto all\'attenzione normale', 'warning'
     return 'i concetti risultano migliori dell\'attenzione normale: sorprendente, va ripetuto con un altro seme prima di crederci', 'info'
-
-
-def series_table(jobs, job, tests):
-    """All the projects of a series side by side: what changed, how far they got, their best results."""
-    series = (job['config'].get('series') or {}).get('id')
-    members = sorted((other for other in jobs if (other['config'].get('series') or {}).get('id') == series),
-                     key=lambda other: other['config']['series']['order'])
-    if not series or len(members) < 2:
-        return None
-    rows = []
-    for other in members:
-        best = next((item.get('validation_nll') for item in other.get('snapshots', []) if item.get('best')), None)
-        best = best if best is not None else other['progress'].get('best_validation_nll')
-        tested = verified(tests.get(other['id']))
-        rows.append(html.Tr([html.Td(other['config']['series']['label']), html.Td(other['status']),
-                             html.Td(f"{other['progress'].get('step', 0)}/{other['config']['total_steps']}"),
-                             html.Td('—' if best is None else f'{best:.3f}'), html.Td('—' if not tested else f'{tested[0]:.3f}')]))
-    return html.Div([html.H6('Serie di esperimenti', className='mt-2'),
-                     dbc.Table([html.Thead(html.Tr([html.Th(name) for name in ('Variante', 'Stato', 'Passi', 'Miglior errore su testo mai visto (durante l\'addestramento) ↓', 'Errore sul testo di verifica ↓')])),
-                                html.Tbody(rows)], size='sm', bordered=True, responsive=True),
-                     html.P('I progetti girano uno dopo l\'altro. Per l\'ultima colonna avvia la verifica finale su ciascuno quando ha finito.',
-                            className='small text-muted')])
-
-
-KIND_LABELS = {'dense': 'Rete con attenzione normale', 'window': 'Rete con le sole ultime 16 parole', 'concepts': 'Modello a concetti'}
-VALIDATION_NAME = 'Validazione'
-# Thresholds of the validation path.
-MEMORY_SHARE = .8          # concepts must keep at least 80% of what ordinary attention recalls
-TEXT_MARGIN = .05          # and lose at most 0.05 bits per character on the text
-REAL_MARGIN = .15          # on the native micro model, within the noise of the measurement
-
-
-def _memory_check(name, dense, concepts, window, chance, distance):
-    if dense < .5:
-        return (name, None, f"Prova non valida: anche l'attenzione normale ricorda solo il {100*dense:.0f}%. Rifalla con la durata completa.")
-    passed = concepts >= MEMORY_SHARE*dense and (window is None or concepts > window+.5*(dense-window))
-    alone = '' if window is None else f", sola finestra {100*window:.0f}%"
-    return (name, passed, f"Risposta a {distance} token di distanza: concetti {100*concepts:.0f}%, attenzione normale "
-                          f"{100*dense:.0f}%{alone} (a caso {100*chance:.0f}%). Serve almeno il {100*MEMORY_SHARE:.0f}% dell'attenzione normale.")
-
-
-def small_checks(result):
-    """The criteria of the small test, as (name, passed, explanation); passed is None when the test is not valid."""
-    memory, text = result['memory'], result['text']
-    setup = result['memory_setup']
-    checks = [_memory_check('Memoria', memory['dense']['accuracy'], memory['concepts']['accuracy'], memory['window']['accuracy'],
-                            setup['chance'], setup.get('nearest_answer_distance', '?'))]
-    far = (result.get('memory_cases') or {}).get('distance')
-    if far:
-        checks.append(_memory_check('Memoria lontana', far['dense']['accuracy'], far['concepts']['accuracy'], None,
-                                    far['chance'], far['nearest_answer_distance']))
-    gap = text['concepts']['bits_per_character']-text['dense']['bits_per_character']
-    checks.append(('Testo', gap <= TEXT_MARGIN,
-                   f"Concetti {text['concepts']['bits_per_character']:.3f} bit per carattere, attenzione normale "
-                   f"{text['dense']['bits_per_character']:.3f} (differenza {gap:+.3f}; serve al massimo {TEXT_MARGIN:+.2f})."))
-    return checks
-
-
-def small_facts(result):
-    """What the small test measures without a pass mark: the data needed and the cost per token."""
-    facts = []
-    found = result.get('efficiency')
-    if found:
-        text, memory = found['text'], found['memory']
-        if text.get('ratio'):
-            facts.append(f"Dati necessari, testo: per arrivare allo stesso livello i concetti hanno letto "
-                         f"{text['characters']['concepts']:,} caratteri, l'attenzione normale {text['characters']['dense']:,} "
-                         f"(rapporto {text['ratio']:.2f}; sotto 1 servono meno dati ai concetti, differenze di pochi punti sono rumore).")
-        if memory.get('ratio'):
-            facts.append(f"Dati necessari, memoria: risposte quasi sempre giuste dopo {memory['steps']['concepts']:,} passi con i "
-                         f"concetti e {memory['steps']['dense']:,} con l'attenzione normale (rapporto {memory['ratio']:.2f}).")
-        elif memory['steps'].get('dense') and not memory['steps'].get('concepts'):
-            facts.append("Dati necessari, memoria: i concetti non sono arrivati a risposte quasi sempre giuste entro la prova; "
-                         f"l'attenzione normale sì, dopo {memory['steps']['dense']:,} passi.")
-    cost = result.get('cost')
-    if cost:
-        last = cost['rows'][-1]
-        text = (f"Costo: a {last['length']:,} token di contesto l'attenzione normale tiene {last['dense']['kept_vectors']:,} "
-                f"vettori per layer e cresce con il testo; il modello a concetti tiene gli ultimi {last['concepts']['kept_vectors']} token e ne legge i concetti a scale che raddoppiano. "
-                f"Tempo per token: attenzione normale da {cost['rows'][0]['dense']['milliseconds_per_token']:.2f} a "
-                f"{last['dense']['milliseconds_per_token']:.2f} ms, concetti circa {cost['concepts_flat']:.2f} ms fissi.")
-        if cost.get('faster_beyond'):
-            text += f" Con questa implementazione i concetti diventano più veloci oltre circa {cost['faster_beyond']:,.0f} token."
-        facts.append(text)
-    return facts
-
-
-def small_test_view(test):
-    """Phase, then the results table and the criteria, of a small test."""
-    status = {'running': 'In corso', 'cancelling': 'Arresto in corso', 'completed': 'Finita', 'cancelled': 'Fermata',
-              'failed': 'Non riuscita'}.get(test['status'], test['status'])
-    request = test.get('request') or {}
-    phase = test.get('phase') or ''
-    line = f"{status}{' · '+phase if phase and phase not in ('Finita', 'Fermata') else ''} · testo {request.get('corpus_name', '?')} · durata {request.get('budget', '?')}"
-    if test['status'] == 'failed':
-        return line, dbc.Alert(test.get('error') or 'Errore sconosciuto', color='danger')
-    result = test.get('result')
-    if not result:
-        return line, None
-    rows = [html.Tr([html.Td(KIND_LABELS[kind]), html.Td(f"{100*result['memory'][kind]['accuracy']:.1f}%"),
-                     html.Td(f"{result['text'][kind]['bits_per_character']:.3f}")]) for kind in ('dense', 'window', 'concepts')]
-    table = dbc.Table([html.Thead(html.Tr([html.Th('Modello'), html.Th('Memoria: risposte giuste (più alto è meglio)'),
-                                           html.Th('Testo: bit per carattere (più basso è meglio)')])), html.Tbody(rows)],
-                      bordered=True, size='sm', className='mt-2')
-    cases = result.get('memory_cases') or {}
-    if cases:
-        names = {'distance': 'Memoria lontana', 'capacity': 'Capacità'}
-        table = html.Div([table, dbc.Table([html.Thead(html.Tr([html.Th('Prova difficile'), html.Th('Attenzione normale'), html.Th('Concetti')])),
-            html.Tbody([html.Tr([html.Td(f"{names[name]}: {case['pairs']} coppie, risposta a {case['nearest_answer_distance']} token"),
-                                 html.Td(f"{100*case['dense']['accuracy']:.1f}%"), html.Td(f"{100*case['concepts']['accuracy']:.1f}%")])
-                        for name, case in cases.items()])], bordered=True, size='sm')])
-    checks = [html.Li([html.Strong(f"{name}: " + ('superato' if passed else 'non valido' if passed is None else 'non superato') + '. '),
-                       text], className='text-success' if passed else 'text-danger' if passed is False else '')
-              for name, passed, text in small_checks(result)]
-    checks += [html.Li(fact, className='text-muted') for fact in small_facts(result)]
-    samples = dbc.Accordion([dbc.AccordionItem([
-        html.P('Inizio dato (dal testo mai visto):', className='small mb-0'),
-        html.Pre(result['text']['dense']['prompt'], className='small'),
-        *[html.Div([html.Strong(KIND_LABELS[kind]), html.Pre(result['text'][kind]['sample'], className='small', style={'whiteSpace': 'pre-wrap'})])
-          for kind in ('dense', 'window', 'concepts')]], title='Cosa scrivono i tre modelli (lettere, non parole: è normale che siano strane)'),
-        dbc.AccordionItem([html.Ul([html.Li(
-            f"{KIND_LABELS[kind]}: sbagliate prendendo un altro valore della sequenza "
-            f"{100*result['memory'][kind].get('wrong_but_from_the_sequence', float('nan')):.1f}%, "
-            f"sbagliate con un valore che non c'era {100*result['memory'][kind].get('wrong_not_in_the_sequence', float('nan')):.1f}%, "
-            f"{result['memory'][kind].get('parameters', 0):,} parametri, {result['memory'][kind]['seconds']:.0f} s")
-            for kind in ('dense', 'window', 'concepts')]),
-            html.P("Il primo tipo di errore vuol dire che il modello ha trovato le coppie ma ha letto quella sbagliata; il secondo "
-                   "che non le ha trovate. Il file scaricato contiene anche le curve di addestramento di ogni modellino.", className='small')],
-            title='Per il debug')], start_collapsed=True, className='mt-2')
-    return line, html.Div([table, html.Ul(checks), samples])
-
-
-def validation_pair(jobs):
-    """The concept project and the dense one of the latest comparison started from the validation path."""
-    series = {}
-    for job in jobs:
-        item = job['config'].get('series') or {}
-        if item:
-            series.setdefault(item['id'], {})[item.get('variant')] = job
-    # The worker renames the dense member after the concept one, so the name is read on the latter.
-    pairs = [found for found in series.values() if 'chosen' in found and 'dense' in found
-             and found['chosen']['config'].get('name', '').startswith(VALIDATION_NAME)]
-    if not pairs:
-        return None
-    latest = max(pairs, key=lambda found: max(job.get('created', 0) or 0 for job in found.values()))
-    return latest['chosen'], latest['dense']
-
-
-def decision_view(small, pair=None, tests=None):
-    """Passo 3: every criterion, then whether a large GPU training is justified."""
-    items, ready = [], True
-    if small and small.get('result'):
-        for name, passed, text in small_checks(small['result']):
-            items.append((f'Passo 1 · {name}', passed, text))
-            ready = ready and passed is True
-    else:
-        items.append(('Passo 1', None, 'Non ancora eseguito (o non finito).'))
-        ready = False
-    if pair is None:
-        items.append(('Passo 2', None, 'Non ancora avviato.'))
-        ready = False
-    else:
-        concepts, dense = pair
-        tested = [verified((tests or {}).get(job['id'])) for job in pair]
-        finished = all(job['status'] in ('paused', 'completed') for job in pair)
-        if not finished:
-            items.append(('Passo 2', None, f"In corso: concetti {concepts['status']} al passo {concepts['progress'].get('step', 0)}, "
-                                           f"attenzione normale {dense['status']} al passo {dense['progress'].get('step', 0)}."))
-            ready = False
-        elif not all(tested):
-            items.append(('Passo 2', None, "Entrambi finiti: manca la verifica finale su testo mai visto. Selezionali al passo 4 "
-                                           "(«Progetto») e avvia «Verifica finale» negli strumenti avanzati, uno per volta."))
-            ready = False
-        else:
-            gap = tested[0][0]-tested[1][0]
-            passed = gap <= REAL_MARGIN
-            items.append(('Passo 2', passed, f"Sul testo di verifica: concetti {tested[0][0]:.3f}, attenzione normale {tested[1][0]:.3f}, "
-                                             f"differenza {gap:+.3f} (serve al massimo {REAL_MARGIN:+.2f})."))
-            ready = ready and passed
-    marks = {True: '✔', False: '✘', None: '…'}
-    listing = html.Ul([html.Li([html.Strong(f"{marks[passed]} {name}: "), text],
-                               className='text-success' if passed else 'text-danger' if passed is False else 'text-muted')
-                       for name, passed, text in items], className='mb-2')
-    failed = any(passed is False for _, passed, _ in items)
-    if ready:
-        verdict = dbc.Alert("Pronto per la GPU: i concetti hanno superato tutti i criteri a questa scala. Il passo successivo è lo "
-                            "stesso confronto con più testo e un modello più grande; i criteri restano gli stessi.", color='success')
-    elif failed:
-        verdict = dbc.Alert("Non ancora: almeno un criterio non è superato. Un addestramento grande su GPU erediterebbe lo stesso "
-                            "limite; prima va migliorato lo strato a concetti e rifatto il passo che non passa.", color='danger')
-    else:
-        verdict = dbc.Alert('Decisione sospesa: mancano dei risultati.', color='secondary')
-    return html.Div([listing, verdict])
 
 
 def openai_proxy(path):
@@ -877,6 +504,7 @@ def register(app):
 
     @app.server.get('/generative-export/<identifier>/<checkpoint>')
     def export_proxy(identifier, checkpoint):
+        form = 'huggingface' if flask_request.args.get('format') == 'huggingface' else ''
         if not re.fullmatch('[0-9a-f]{32}', identifier) or not re.fullmatch('[a-z0-9-]{1,128}', checkpoint):
             return jsonify(error='Identificatore non valido.'), 400
         workspace = flask_request.headers.get('X-ACAN-Workspace', '')
@@ -887,8 +515,8 @@ def register(app):
         if not endpoint or not token:
             return jsonify(error='Worker non configurato.'), 400
         try:
-            upstream = urlopen(Request(endpoint+f'/jobs/{identifier}/export?checkpoint={checkpoint}',
-                headers={'Authorization':'Bearer '+token, 'X-ACAN-Workspace':workspace}), timeout=60)
+            upstream = urlopen(Request(endpoint+f'/jobs/{identifier}/export?checkpoint={checkpoint}'+(f'&format={form}' if form else ''),
+                headers={'Authorization':'Bearer '+token, 'X-ACAN-Workspace':workspace}), timeout=300)
         except (HTTPError, URLError):
             return jsonify(error='Export non disponibile: aggiorna il worker e verifica il checkpoint.'), 400
         def chunks():
@@ -916,6 +544,21 @@ def register(app):
             return 'Scaricato: pesi appresi, struttura e riferimento esatto alla base. I pesi originali saranno scaricati al primo caricamento.';
         } catch(error) {return 'Export non disponibile: '+error.message;}
     }""", Output('lm-export-status','children'), Input('lm-export-model','n_clicks'),
+       State('lm-workspace','data'), State('lm-job','value'), State('lm-checkpoint','value'), prevent_initial_call=True)
+
+    app.clientside_callback("""async function(click, workspace, job, checkpoint) {
+        if (!click) return window.dash_clientside.no_update;
+        if (!workspace || !job || !checkpoint) return 'Scegli un progetto e un checkpoint.';
+        try {
+            const response = await fetch('/generative-export/'+encodeURIComponent(job)+'/'+encodeURIComponent(checkpoint)+'?format=huggingface',
+                {headers:{'X-ACAN-Workspace':workspace}});
+            if (!response.ok) throw new Error((await response.json()).error);
+            const url = URL.createObjectURL(await response.blob());
+            const link = document.createElement('a'); link.href=url; link.download='acan-huggingface-'+checkpoint+'.zip';
+            document.body.appendChild(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),60000);
+            return 'Scaricato: estrai la cartella, rileggi README.md (fonti, licenze, misure) e caricala su Hugging Face.';
+        } catch(error) {return 'Export non disponibile: '+error.message;}
+    }""", Output('lm-export-hf-status','children'), Input('lm-export-hf','n_clicks'),
        State('lm-workspace','data'), State('lm-job','value'), State('lm-checkpoint','value'), prevent_initial_call=True)
 
     app.clientside_callback('''function(tab, workspace) {
@@ -972,35 +615,23 @@ def register(app):
                 [dict(label=project_label(item, state['jobs']),value=item['id']) for item in state['jobs']],
                 chosen_corpus, chosen_job if chosen_job!=selected else dash.no_update)
 
-    @app.callback(Output('lm-base','options'),Output('lm-eval-profile','options'),
-                  Output('lm-length','max'),Output('lm-batch','max'),Output('lm-slots','max'),Output('lm-window','max'),Output('lm-rank','max'),
-                  Input('lm-state','data'),Input('lm-fraction','value'))
-    def available_models(state,fraction):
+    @app.callback(Output('lm-eval-profile','options'), Input('lm-state','data'))
+    def available_models(state):
         cuda=(state or {}).get('capabilities',{}).get('cuda',False)
-        return ([dict(item, disabled=item['value']=='base' and not cuda) for item in NATIVE_SIZES],
-                [dict(label='Rapida (CPU): 4 pezzi di testo, contesti di 32 e 128 token',value='quick'),dict(label='Contesto lungo (CPU, lenta): 1 pezzo, contesti di 128 e 1.024 token',value='long'),
-                 dict(label='Memoria e velocità su testi lunghi (CPU, molto lenta): 512, 2.048 e 4.096 token',value='memory'),dict(label='Ampia: 64 pezzi, contesti fino a 2.048 token' + ('' if cuda else ' · richiede una GPU'),value='wide',disabled=not cuda)],
-                2048,8 if cuda else 4,64 if cuda else 32,128 if cuda else 32,64)
-
-    @app.callback(Output('lm-length','value'),Output('lm-slots','value'),Input('lm-routing','value'),
-                  State('lm-length','value'),State('lm-slots','value'))
-    def routing_budget(profile,length,slots):
-        if profile in ('cp-routing-v1','cp-joint-v1'):
-            return min(length or 32,32),min(slots or 8,8)
-        return dash.no_update,dash.no_update
+        return ([dict(label='Rapida (CPU): 4 pezzi di testo, contesti di 32 e 128 token',value='quick'),dict(label='Contesto lungo (CPU, lenta): 1 pezzo, contesti di 128 e 1.024 token',value='long'),
+                 dict(label='Memoria e velocità su testi lunghi (CPU, molto lenta): 512, 2.048 e 4.096 token',value='memory'),dict(label='Ampia: 64 pezzi, contesti fino a 2.048 token' + ('' if cuda else ' · richiede una GPU'),value='wide',disabled=not cuda)])
 
     @app.callback(Output('lm-pause','disabled'),Output('lm-resume','disabled'),
-                  Output('lm-evaluate','disabled'),Output('lm-dense-control','disabled'),
+                  Output('lm-evaluate','disabled'),
                   Input('lm-state','data'),Input('lm-job','value'))
     def allowed_actions(state,selected):
         job=next((item for item in (state or {}).get('jobs',[]) if item['id']==selected),None)
-        if not job:return True,True,True,True
+        if not job:return True,True,True
         active=job['status'] in ('queued','preparing','running','pausing')
         busy=(state or {}).get('busy',False)
         controlled=job['config'].get('protocol')=='controlled-v1'
         return (not active,active or job['status']=='completed' or busy,
-                not controlled or active or busy or not job.get('snapshots'),
-                not controlled or busy or job['config'].get('architecture')=='dense-control')
+                not controlled or active or busy or not job.get('snapshots'))
 
     @app.callback(Output('lm-public-dataset', 'options'), Output('lm-public-preset', 'options'),
                   Output('lm-public-info', 'children'), Output('lm-public-start', 'disabled'),
@@ -1037,17 +668,14 @@ def register(app):
     @app.callback(Output('lm-active-job','data'), Output('lm-action-status','children'),
                   Input('lm-start','n_clicks'), Input('lm-pause','n_clicks'), Input('lm-resume','n_clicks'),
                   State('lm-workspace','data'), State('lm-job','value'), State('lm-corpus','value'),
-                  State('lm-base','value'), State('lm-name','value'), State('lm-steps','value'),
-                  State('lm-length','value'), State('lm-batch','value'), State('lm-accum','value'),
-                  State('lm-lr','value'), State('lm-slots','value'), State('lm-window','value'),
-                  State('lm-rank','value'), State('lm-save','value'), State('lm-device','value'), State('lm-distill','value'), State('lm-fraction','value'), State('lm-patience','value'), State('lm-min-delta','value'), State('lm-routing','value'), State('lm-cp-weight','value'), State('lm-state','data'), State('lm-validation','value'), prevent_initial_call=True)
-    def control(start, pause, resume, workspace, job, corpus, base, name, steps, length, batch, accumulation, lr, slots, window, rank, save_steps, device, distill, fraction, patience, min_delta, routing, cp_weight, state=None, validation=8):
+                  State('lm-name','value'), State('lm-steps','value'), State('lm-length','value'), State('lm-save','value'),
+                  State('lm-state','data'), State('lm-validation','value'), prevent_initial_call=True)
+    def control(start, pause, resume, workspace, job, corpus, name, steps, length, save_steps, state=None, validation=8):
         try:
             action = dash.ctx.triggered_id
             if action == 'lm-start':
                 name = unique_name(name, (state or {}).get('jobs', []))
-                config = native_config(corpus, base, name, steps, length, batch, accumulation, lr, slots, window, save_steps,
-                                       device, patience, min_delta, validation)
+                config = manual_config(corpus, name, steps, length, save_steps, validation)
                 job = backend(workspace, '/jobs', 'POST', config)['id']
                 backend(workspace, f'/jobs/{job}/start', 'POST')
                 return job, f'Addestramento di «{name}» avviato; puoi chiudere la pagina.'
@@ -1115,40 +743,18 @@ def register(app):
         if history_mode=='window':
             try:history=backend(workspace,f'/jobs/{selected}/history?start={max(0,int(history_start or 0))}&end={max(0,int(history_start or 0))+499}&limit=500&plot=1')['rows']
             except ValueError as exc:history=[];history_error=str(exc)
-        own = 'Controllo denso' if job['config'].get('architecture') == 'dense-control' else 'Concetti'
-        next_piece_nll = job['config'].get('architecture') == 'concepts'
-        for key, label in [('training_nll', 'prossimo pezzo' if next_piece_nll else 'training'), ('validation_nll', 'validazione')]:
+        for key, label in [('training_nll', 'prossimo pezzo'), ('validation_nll', 'validazione')]:
             rows = [row for row in history if key in row]
             # the next piece is a different text each time: its points are not a path, so no line joins them
-            mode = ('markers' if key == 'training_nll' else 'lines+markers') if next_piece_nll else 'lines'
+            mode = 'markers' if key == 'training_nll' else 'lines+markers'
             figure.add_scatter(x=[row['step'] for row in rows], y=[row[key] for row in rows], mode=mode,
-                               name=f'{own} · {label}', **({'marker': dict(size=5, opacity=.6)} if mode == 'markers' else {}))
+                               name=f'Concetti · {label}', **({'marker': dict(size=5, opacity=.6)} if mode == 'markers' else {}))
         trace = metrics.get('network_trace') or []
         points = [point for point in trace if len(point) <= 2 or point[2] is None]
         if points:                                              # the network inside the steps; the races are in «Dentro il passo»
             xs, ys = _trace_segments(points)
             figure.add_scatter(x=xs, y=ys, mode='lines+markers', name='Validazione mentre impara',
                                marker=dict(size=5), line=dict(width=1.5))
-        # The project and its dense control on the same chart: same corpus, seed and budget.
-        partner, comparison = paired_job((state or {}).get('jobs', []), job), None
-        if partner is not None:
-            try:
-                other = backend(workspace, f"/jobs/{partner['id']}/view")
-            except ValueError:
-                other = None
-            if other is not None:
-                rows = [row for row in other.get('history', []) if 'validation_nll' in row]
-                name = 'Controllo denso' if own == 'Concetti' else 'Concetti'
-                figure.add_scatter(x=[row['step'] for row in rows], y=[row['validation_nll'] for row in rows], mode='lines',
-                                   name=f'{name} · validazione', line=dict(dash='dash', width=3))
-                def tests(identifier):
-                    try:
-                        return backend(workspace, f'/jobs/{identifier}/evaluations')
-                    except ValueError:
-                        return []
-                mine, theirs = tests(job['id']), tests(other['id'])
-                pair = (job, other, mine, theirs) if own == 'Concetti' else (other, job, theirs, mine)
-                comparison = comparison_summary(*pair)
         figure.update_layout(title='Errore di previsione · più basso è meglio', xaxis_title='Passi', yaxis_title='NLL',uirevision=f'{selected}:{history_mode}:{history_start if history_mode=="window" else 0}',xaxis={'rangeslider':{'visible':True}})
         max_x = max([row['step'] for row in history if 'step' in row] + [point[0] for point in trace] + [0.])
         saved_range=(chart_view or {}).get(figure.layout.uirevision) if isinstance(chart_view,dict) else None
@@ -1161,30 +767,13 @@ def register(app):
         if protected and protected.get('validation_nll') is not None and (baseline is None or abs(protected['validation_nll'] - baseline) > 1e-6):
             figure.add_hline(y=protected['validation_nll'],line_dash='dot',line_color='purple',annotation_text='Migliore conservato',annotation_position='bottom right')
         if baseline is not None:
-            figure.add_hline(y=baseline, line_dash='dash', line_color='green', annotation_text='Prima di leggere il testo' if job['config'].get('architecture') == 'concepts' else 'Modello originale sullo stesso corpus', annotation_position='top left')
+            figure.add_hline(y=baseline, line_dash='dash', line_color='green', annotation_text='Prima di leggere il testo', annotation_position='top left')
         text = f"{job['status']} · passo {metrics.get('step',0)}/{job['config']['total_steps']} · token elaborati {metrics.get('tokens_trained',0):,} · ultimo checkpoint {job['checkpoint'] or 'ancora nessuno'}"
         detail = [dbc.Alert(history_error,color='warning') if history_error else None,html.P(text), html.P(job['error'], className='text-danger') if job['error'] else None]
-        if comparison is not None:
-            detail.insert(0, dbc.Alert(comparison[0], color=comparison[1]))
-        if job['config'].get('series'):
-            members = [other for other in (state or {}).get('jobs', []) if (other['config'].get('series') or {}).get('id') == job['config']['series']['id']]
-            results = {}
-            for other in members:
-                try:
-                    results[other['id']] = backend(workspace, f"/jobs/{other['id']}/evaluations")
-                except ValueError:
-                    results[other['id']] = []
-            table = series_table(members, job, results)
-            if table is not None:
-                detail.insert(0, table)
-        elif partner is None and job['config'].get('architecture') not in ('dense-control', 'concepts') and job['config'].get('protocol') == 'controlled-v1':
-            detail.insert(0, html.P('Per sapere se i concetti funzionano, avvia il controllo denso (in fondo alla pagina): '
-                                    'comparirà su questo grafico, tratteggiato, con il confronto dei due risultati.', className='small text-muted'))
-        for key,label in [('training_nll','Errore sul prossimo pezzo prima di leggerlo (NLL)' if next_piece_nll else 'Errore sul testo di addestramento (NLL)'),('training_objective','Obiettivo di addestramento'),('training_cp_penalty','Penalità CP media'),('cp_weight','Peso CP'),('validation_nll','Errore su testo mai visto (NLL di validazione)'),('validation_perplexity','Perplessità: fra quante parole in media il modello è incerto'),
-                          ('baseline_nll',"Prima di leggere questo testo (il modello non sa ancora nulla)" if job['config'].get('architecture') == 'concepts' else "Errore al passo 0 (pesi casuali per un modello nativo)"),('tokens_per_second','Velocità (token al secondo)'),('trainable_parameters','Parametri che imparano'),('total_parameters','Parametri totali del modello'),('process_peak_rss_kib','Memoria massima usata (KiB)')]:
-            # The CP terms belong to earlier profiles only; the objective then equals the training NLL.
-            if key in ('training_objective','training_cp_penalty','cp_weight') and job['config'].get('routing_profile') not in ('cp-routing-v1','cp-joint-v1'):
-                continue
+        for key,label in [('training_nll','Errore sul prossimo pezzo prima di leggerlo (NLL)'),('validation_nll','Errore su testo mai visto (NLL di validazione)'),
+                          ('validation_perplexity','Perplessità: fra quante parole in media il modello è incerto'),
+                          ('baseline_nll',"Prima di leggere questo testo (il modello non sa ancora nulla)"),('tokens_per_second','Velocità (token al secondo)'),
+                          ('process_peak_rss_kib','Memoria massima usata (KiB)')]:
             if key == 'process_peak_rss_kib' and metrics.get(key) is not None:
                 detail.append(html.P(f"Memoria massima usata: {metrics[key]/1024:,.0f} MB"))
                 continue
@@ -1196,24 +785,14 @@ def register(app):
             parts = [f'Validazione ultimo passo {validation:.3f}']
             if best is not None:
                 parts.append(f"migliore conservato {best:.3f}" + (f" al passo {protected['step']}" if protected.get('step') is not None else ''))
-            concepts = job['config'].get('architecture') == 'concepts'
-            parts.append(f'prima di leggere questo testo {baseline:.3f}' if concepts else f'modello di partenza non adattato {baseline:.3f}')
+            parts.append(f'prima di leggere questo testo {baseline:.3f}')
             if validation > baseline:
-                parts.append('ancora peggiore del modello di partenza')
-            control = job['config'].get('architecture') == 'dense-control'
-            detail.append(dbc.Alert('; '.join(parts)+'. ' + (
-                'Ogni passo conta un milione di token del testo e aggiunge le sue somme; l\'errore è misurato sul testo di validazione, che non viene mai contato. '
-                'Il confronto con una rete neurale sugli stessi dati è nella scheda Matematica e in «Confronto con una rete neurale».' if concepts else
-                'Questo è il controllo denso: è il riferimento con cui confrontare i progetti ACAN dello stesso budget.' if control else
-                'Il modello di partenza non ha visto questo corpus, quindi scendere sotto la sua linea non dimostra che i concetti servano: '
-                + ('il confronto valido è con il progetto ad attenzione normale con lo stesso budget, che compare tratteggiato sul grafico.' if partner is not None else
-                 'il confronto valido è con il controllo denso addestrato con lo stesso budget (strumenti avanzati, «Confronto con una rete neurale»).')),
-                color='info'))
+                parts.append('ancora peggiore di prima di leggerlo')
+            detail.append(dbc.Alert('; '.join(parts)+'. Ogni passo legge un milione di token del testo; l\'errore è misurato sul '
+                                    'testo di validazione, che la rete non usa mai per imparare.', color='info'))
             if best is not None and validation > best + .05:
                 detail.append(dbc.Alert(f'La validazione è risalita di {validation-best:.3f} rispetto al migliore mentre il training continua a scendere: '
                                         'il modello sta memorizzando il corpus. Usa il checkpoint migliore conservato.', color='warning'))
-        if metrics.get('early_stop_reason'):
-            detail.append(dbc.Alert(metrics['early_stop_reason']+' Puoi provare il migliore conservato; riprendi solo per un esperimento consapevole.',color='warning'))
         if metrics.get('dataset'):
             data=metrics['dataset'];unique=data['tokens']['train']
             validation_tokens=min(data['tokens']['validation']//(job['config']['sequence_length']+1),job['config'].get('validation_batches',8))*job['config']['sequence_length']
@@ -1222,49 +801,29 @@ def register(app):
                 detail.append(html.P('Con un campione così piccolo differenze di NLL inferiori a circa 0,15 fra progetti non sono distinguibili dal caso: '
                                      'per confrontare due modelli usare «Confronta sul test», che misura l’intero insieme di test.', className='small text-muted'))
             detail.append(html.P(f"Documenti distinti: {data['documents']}; duplicati rimossi: {data['duplicates']}; passaggi equivalenti sul training: {metrics.get('tokens_trained',0)/max(1,unique):.2f}. Il test è escluso dalla scelta dei checkpoint."))
-        concept_layer = job['config'].get('routing_profile') in ('concept-graph-v2','concept-graph-v1','cp-v9')
-        for key,label in [('gradient_norm',"Ampiezza dell'ultima correzione (norma del gradiente)"),('acan_gradient_norm','Gradiente ACAN'),('lora_gradient_norm','Correzione degli adattatori (solo progetti precedenti)'),('teacher_kl','Distanza dal modello originale (distillazione)')]:
-            if key == 'acan_gradient_norm' and (concept_layer or job['config'].get('architecture') == 'dense-control'):
-                continue
-            if key == 'teacher_kl' and not job['config'].get('distillation_weight'):
-                continue
-            if metrics.get(key) is not None:detail.append(html.P(f'{label}: {metrics[key]:.5g}'))
-        if concept_layer:
-            detail.append(html.P('Lo strato a concetti non ha parametri propri: i concetti si formano dalle chiavi del contesto. '
-                                 + ('Il modello è nato da zero: imparano tutti i suoi pesi.' if job['config'].get('architecture')=='native' else
-                                    'Progetto precedente: imparano i parametri LoRA di un modello preaddestrato.'),
-                                 className='small text-muted'))
-        if metrics.get('graft') and job['config'].get('architecture') != 'concepts':
-            graft=metrics['graft']
-            detail.append(html.P(f"Struttura: {len(graft['replaced_layers'])} layer su {graft['total_layers']} leggono il contesto attraverso i concetti "
-                                 f"({graft['slots']} concetti{' per livello' if job['config'].get('routing_profile')=='concept-graph-v2' else ''}, ultimi {graft['window']} token esatti)." if graft['replaced_layers'] else
-                                 f"Struttura: tutti i {graft['total_layers']} layer usano l'attenzione normale."))
+        if metrics.get('gradient_norm') is not None:
+            detail.append(html.P(f"Ampiezza dell'ultima correzione (norma del gradiente): {metrics['gradient_norm']:.5g}"))
         last_step = max((s['step'] for s in job['snapshots']), default=0)
-        if job['config'].get('architecture') == 'concepts':
-            detail.append(html.P(f'Un passo conta un milione di token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
-        else:
-            detail.append(html.P(f'La linea di addestramento oscilla perché ogni passo legge un pezzo di testo diverso. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}). I token elaborati possono contare più volte lo stesso testo.', className='small text-muted'))
+        detail.append(html.P(f'Un passo conta un milione di token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
         available = [dict(label=("Migliore conservato · " if s.get('best') else "")+f"Passo {s['step']}"+(f" · validazione {s['validation_nll']:.3f}" if s.get('validation_nll') is not None else ""), value=s['name']) for s in job['snapshots']]
         selected_snapshot = checkpoint if checkpoint in {s['value'] for s in available} else available[0]['value'] if available else None
-        if job['config'].get('architecture') == 'concepts':
-            # The concept model: the main numbers as tiles, its concept graph directly visible, everything else folded.
-            status = {'completed': 'ha finito', 'running': 'sta imparando', 'preparing': 'prepara i token', 'paused': 'in pausa',
-                      'queued': 'in partenza', 'failed': 'errore', 'created': 'in attesa'}.get(job['status'], job['status'])
-            # one line: the tiles with these numbers are at step 3, for the queue that is learning
-            shape = metrics.get('network') or {}
-            numbers = [f"passo {metrics.get('step', 0):,} di {job['config'].get('total_steps') or 0:,}"]
-            if metrics.get('validation_nll') is not None:
-                numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
-            if shape:
-                numbers.append(f"{shape['layers']} strati, {shape['dim']} numeri di stato, "
-                               + ', '.join(f'{g}×{k}' for g, k in shape['groups']) + ' concetti, '
-                               + f"{shape['parameters']:,} parametri")
-            head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
-                    html.P(job['error'], className='text-danger') if job['error'] else None]
-            fold = long_training.folded('Tutti i dettagli del progetto', [item for item in detail if item is not None],
-                                        'lm-project-details', 'mb-2')
-            return [h for h in head if h is not None]+[fold], figure, available, selected_snapshot
-        return detail, figure, available, selected_snapshot
+        # The concept model: the main numbers as tiles, its concept graph directly visible, everything else folded.
+        status = {'completed': 'ha finito', 'running': 'sta imparando', 'preparing': 'prepara i token', 'paused': 'in pausa',
+                  'queued': 'in partenza', 'failed': 'errore', 'created': 'in attesa'}.get(job['status'], job['status'])
+        # one line: the tiles with these numbers are at step 3, for the queue that is learning
+        shape = metrics.get('network') or {}
+        numbers = [f"passo {metrics.get('step', 0):,} di {job['config'].get('total_steps') or 0:,}"]
+        if metrics.get('validation_nll') is not None:
+            numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
+        if shape:
+            numbers.append(f"{shape['layers']} strati, {shape['dim']} numeri di stato, "
+                           + ', '.join(f'{g}×{k}' for g, k in shape['groups']) + ' concetti, '
+                           + f"{shape['parameters']:,} parametri")
+        head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
+                html.P(job['error'], className='text-danger') if job['error'] else None]
+        fold = long_training.folded('Tutti i dettagli del progetto', [item for item in detail if item is not None],
+                                    'lm-project-details', 'mb-2')
+        return [h for h in head if h is not None]+[fold], figure, available, selected_snapshot
 
     @app.callback(Output('lm-manage-status','children'),Output('lm-refresh','n_clicks',allow_duplicate=True),
                   Input('lm-rename','n_clicks'),State('lm-rename-value','value'),State('lm-workspace','data'),State('lm-job','value'),
@@ -1292,34 +851,6 @@ def register(app):
             return 'Progetto eliminato.',(refresh or 0)+1,None
         except ValueError as exc:
             return str(exc),dash.no_update,dash.no_update
-
-    @app.callback(Output('lm-active-job','data',allow_duplicate=True),Output('lm-series-status','children'),
-                  Input('lm-series-start','n_clicks'),State('lm-workspace','data'),State('lm-series-variants','value'),
-                  State('lm-corpus','value'),State('lm-base','value'),State('lm-name','value'),State('lm-steps','value'),
-                  State('lm-length','value'),State('lm-batch','value'),State('lm-accum','value'),State('lm-lr','value'),
-                  State('lm-slots','value'),State('lm-window','value'),State('lm-rank','value'),State('lm-save','value'),
-                  State('lm-device','value'),State('lm-patience','value'),State('lm-min-delta','value'),State('lm-validation','value'),
-                  State('lm-state','data'),prevent_initial_call=True)
-    def start_series(clicks,workspace,variants,corpus,base,name,steps,length,batch,accumulation,lr,slots,window,rank,save_steps,
-                     device,patience,min_delta,validation,state):
-        try:
-            if not corpus:raise ValueError('Scegli prima il testo nella sezione 1 (anche uno pubblico già scaricato).')
-            config=native_config(corpus,base,unique_name(name,(state or {}).get('jobs',[])),steps,length,batch,accumulation,lr,
-                                 slots,window,save_steps,device,patience,min_delta,validation)
-            result=backend(workspace,'/series','POST',dict(base=config,variants=list(variants or [])))
-            return result['jobs'][0]['id'],f"Serie avviata: {len(result['jobs'])} progetti, uno dopo l'altro. Il primo è già partito."
-        except ValueError as exc:
-            return dash.no_update,str(exc)
-
-    @app.callback(Output('lm-active-job','data',allow_duplicate=True),Output('lm-control-status','children'),
-                  Input('lm-dense-control','n_clicks'),State('lm-workspace','data'),State('lm-job','value'),prevent_initial_call=True)
-    def dense_control(clicks,workspace,job):
-        try:
-            if not job:raise ValueError('Seleziona un progetto controllato.')
-            result=backend(workspace,f'/jobs/{job}/dense-control','POST',{})
-            return result['id'],'Controllo denso avviato con gli stessi dati, seed e budget; progetto ACAN conservato.'
-        except ValueError as exc:
-            return dash.no_update,str(exc)
 
     @app.callback(Output('lm-evaluation-id','data'),Output('lm-eval-status','children'),
                   Input('lm-evaluate','n_clicks'),State('lm-workspace','data'),State('lm-job','value'),
@@ -1356,31 +887,18 @@ def register(app):
             if value['status']=='failed':return dbc.Alert(value['error'],color='warning'),None
             if value['status']!='completed':return 'Confronto in corso…',None
             report=value['result'];rows=[]
-            for key,label in [('original','Modello originale'),('selected_checkpoint','Checkpoint selezionato')]:
-                if key not in report['records']:                     # a native model has no original to compare with
-                    continue
-                q=report['records'][key]['quality']
-                rows.append(html.Tr([html.Td(label),html.Td(f"{q['nll']:.4f}"),html.Td(f"{q['perplexity']:.2f}" if q['perplexity'] is not None else 'non finita'),
-                    html.Td(f"{q['token_accuracy']:.1%}"),html.Td(q['tokens'])]))
-            table=dbc.Table([html.Thead(html.Tr([html.Th(x) for x in ['Modello','Errore (NLL) ↓','Perplessità ↓','Parola successiva indovinata ↑','Token di verifica']])),html.Tbody(rows)],responsive=True)
-            details=[]
-            for item in report['comparison']:
-                memory=item['total_cache_reduction']
-                details.append(html.Li(f"Testo di {item['context']} token: lettura iniziale {item['prefill_speedup']:.2f} volte la velocità dell'originale, "
-                                       f"scrittura {item['decode_speedup']:.2f} volte; memoria "
-                                       + (f"{memory:.0%} in meno." if memory >= 0 else f"{-memory:.0%} in più.")))
-            if 'original' not in report['records']:              # a native model: its own numbers, nothing to compare with
-                speed=[html.Li(f"Testo di {item['prompt_tokens']} token: lettura {item['prefill_tokens_per_second']:,.0f} token al secondo, "
-                               f"scrittura {item['decode_tokens_per_second']:,.1f}; memoria di lettura {item['cache']['total']/1024:,.0f} KB")
-                         for item in report['records']['selected_checkpoint']['performance']]
-                return [table,html.P('Modello nato da zero: non c\'è un modello originale da confrontare. Il confronto giusto è con il suo '
-                                     'controllo ad attenzione normale, verificato allo stesso modo.',className='small'),html.Ul(speed)],report
-            saving=[item['context'] for item in report['comparison'] if item['total_cache_reduction']>=0]
-            longest=max((item['context'] for item in report['comparison']),default=0)
-            verdict=(f"Da {min(saving):,} token in su la copia occupa meno memoria del modello originale." if saving else
-                     f"Fino a {longest:,} token la copia occupa ancora più memoria del modello originale: il risparmio arriva con testi più lunghi.")
-            return [table,html.P('Velocità e memoria rispetto al modello originale (sopra 1 = più veloce):', className='mb-1'),html.Ul(details),html.P(verdict),
-                    html.P('Verifica piccola e su testi brevi: dice se la copia è migliore del modello originale su questo testo, non quanto vale in generale.', className='small text-muted')],report
+            q=report['records']['selected_checkpoint']['quality']
+            rows.append(html.Tr([html.Td('Checkpoint selezionato'),html.Td(f"{q['nll']:.4f}"),html.Td(f"{q['perplexity']:.2f}" if q['perplexity'] is not None else 'non finita'),
+                html.Td(f"{q['token_accuracy']:.1%}" if q.get('token_accuracy') is not None else '—'),html.Td(q['tokens'])]))
+            for kind,value in (q.get('by_kind') or {}).items():      # the error of text, images and videos, audio apart
+                rows.append(html.Tr([html.Td(f'   di cui {kind} ({value["share"]:.0%} dei token)',className='small'),
+                    html.Td(f"{value['nll']:.4f}",className='small'),html.Td(f"{math.exp(value['nll']):.2f}" if value['nll']<700 else '—',className='small'),
+                    html.Td(''),html.Td('')]))
+            table=dbc.Table([html.Thead(html.Tr([html.Th(x) for x in ['Modello','Errore (NLL) ↓','Perplessità ↓','Parola successiva indovinata ↑','Token di verifica']])),html.Tbody(rows)],responsive=True,bordered=True,size='sm')
+            speed=[html.Li(f"Testo di {item['prompt_tokens']} token: lettura {item['prefill_tokens_per_second']:,.0f} token al secondo, "
+                           f"scrittura {item['decode_tokens_per_second']:,.1f}; memoria di lettura {item['cache']['total']/1024:,.0f} KB")
+                   for item in report['records']['selected_checkpoint']['performance']]
+            return [table,html.P('Velocità e memoria della rete a concetti:', className='mb-1'),html.Ul(speed)],report
         except ValueError as exc:return str(exc),None
 
     @app.callback(Output('lm-eval-file','data'),Input('lm-eval-download','n_clicks'),
@@ -1406,21 +924,15 @@ def register(app):
     def download_debug(clicks,report):
         return dict(content=json.dumps(report,indent=2,ensure_ascii=False),filename='acan-lm-diagnostics.json') if report else dash.no_update
 
-    @app.callback(Output('lm-new-tokens','max'), Output('lm-new-tokens','value'),
-                  Input('lm-inspect-generation','value'), State('lm-new-tokens','value'))
-    def inspection_budget(enabled, count):
-        limit = 32 if enabled else 4096                 # the worker allows more than 256 only to native models
-        return limit, min(count, limit) if isinstance(count, (int,float)) else min(64, limit)
-
     @app.callback(Output('lm-generation-id','data'), Output('lm-generation-status','children'),
                   Input('lm-generate','n_clicks'), State('lm-workspace','data'), State('lm-job','value'),
-                  State('lm-checkpoint','value'), State('lm-prompt','value'), State('lm-new-tokens','value'), State('lm-inspect-generation','value'),
+                  State('lm-checkpoint','value'), State('lm-prompt','value'), State('lm-new-tokens','value'),
                   State('lm-full-length','value'), State('lm-chat','value'), prevent_initial_call=True)
-    def start_generation(click, workspace, job, checkpoint, prompt, count, inspect, full_length=True, chat=False):
+    def start_generation(click, workspace, job, checkpoint, prompt, count, full_length=True, chat=False):
         try:
             if not job or not checkpoint:
                 raise ValueError('Seleziona progetto e checkpoint, poi metti in pausa il training.')
-            request = dict(checkpoint=checkpoint,prompt=prompt,max_new_tokens=count,inspect_layers=bool(inspect))
+            request = dict(checkpoint=checkpoint,prompt=prompt,max_new_tokens=count)
             if chat:
                 request['chat'] = True
             elif full_length:
@@ -1430,182 +942,27 @@ def register(app):
         except ValueError as exc:
             return None, str(exc)
 
-    @app.callback(Output('lm-output','children'), Output('lm-generation-metrics','children'), Output('lm-inference-layers','data'),
+    @app.callback(Output('lm-output','children'), Output('lm-generation-metrics','children'),
                   Input('lm-poll','n_intervals'), Input('lm-generation-id','data'), Input('lm-job','value'), State('lm-workspace','data'))
     def generation_status(interval, generation, selected, workspace):
         if not generation or not workspace:
-            return '', [], None
+            return '', []
         try:
             item = backend(workspace, '/generations/'+generation)
             if item['job'] != selected:
-                return '', [], None
+                return '', []
             if item['status'] == 'failed':
-                return item['error'], [], None
+                return item['error'], []
             if item['status'] != 'completed':
-                return 'Generazione in corso…', [], None
+                return 'Generazione in corso…', []
             result = item['result']
             description = f"Copia del passo {result['step']} · {result['generated_tokens']} token scritti · {result['tokens_per_second']:.1f} token al secondo"
-            if result.get('concept_model'):                    # the concept model: concepts per scale, no layers
-                levels = result.get('concepts_per_level') or []
-                memory = (f"Concetti: {sum(levels):,} fra token e tratti di 2, 4, 8… token ("
-                          + ' · '.join(f'{count:,}' for count in levels) + f"), {result['cache_total_bytes']/1048576:,.1f} MB di conteggi. "
-                          "Quello che il testo in corso ha già detto è ricordato a qualunque distanza.")
-                return media_view(result['text']), [html.P(description), html.P(memory)], None
-            reduction = result['cache_reduction_fraction']
-            memory = (f"Memoria per ricordare il testo letto: {result['cache_dense_layers_bytes']/1048576:.2f} MB nei layer normali, "
-                      f"{result['cache_acan_layers_bytes']/1048576:.2f} MB nei layer a concetti. ")
-            memory += (f"Rispetto all'attenzione normale si risparmia il {reduction:.0%}." if reduction >= 0 else
-                       f"Con un testo così breve i concetti occupano più memoria dell'attenzione normale ({-reduction:.0%} in più): "
-                       "il risparmio arriva solo con testi lunghi, quando i token da ricordare superano lo spazio fisso dei concetti.")
-            panels = [html.P(description), html.P(memory),
-                      dbc.Accordion([dbc.AccordionItem([html.P('Quali concetti e canali interni erano più attivi. Sono riassunti del testo, non parole con un significato preciso.', className='small text-muted'),
-                                                        html.Pre(json.dumps(result['explanations'], indent=2))], title='Per esperti · concetti e canali più attivi')], start_collapsed=True)]
-            return media_view(result['text']), panels, result.get('layer_inspection')
+            levels = result.get('concepts_per_level') or []
+            memory = ("Concetti per livello: " + ' · '.join(f'{count:,}' for count in levels) + ". "
+                      "Quello che il testo in corso ha già detto è ricordato a qualunque distanza, nelle somme dei concetti.")
+            return media_view(result['text']), [html.P(description), html.P(memory)]
         except ValueError as exc:
-            return str(exc), [], None
-
-    @app.callback(Output('lm-layer-request-status','children'), Input('lm-layer-capture','n_clicks'),
-                  State('lm-workspace','data'), State('lm-job','value'), prevent_initial_call=True)
-    def capture_layers(clicks, workspace, job):
-        try:
-            if not job:
-                raise ValueError('Seleziona un progetto attivo.')
-            backend(workspace, f'/jobs/{job}/layers', 'POST', {})
-            return 'Cattura richiesta: attendi il prossimo passo completo di training.'
-        except ValueError as exc:
-            return str(exc)
-
-    @app.callback(Output('lm-training-layers','data'), Output('lm-layer-status','children'),
-                  Input('lm-poll','n_intervals'), Input('lm-job','value'), State('lm-workspace','data'))
-    def training_layers(interval, job, workspace):
-        if not job or not workspace:
-            return None, ''
-        try:
-            result = backend(workspace, f'/jobs/{job}/layers')
-            return result['report'], 'Cattura in attesa del prossimo passo; se in pausa, riprendi il training.' if result['pending'] else ''
-        except ValueError as exc:
-            return None, str(exc)
-
-    @app.callback(Output('lm-layer-frame','options'), Output('lm-layer-frame','value'),
-                  Input('lm-layer-source','value'), Input('lm-training-layers','data'), Input('lm-inference-layers','data'), State('lm-layer-frame','value'))
-    def layer_frames(source, training, inference, selected):
-        report = training if source == 'training' else inference
-        frames = (report or {}).get('frames', [])
-        selected = selected if isinstance(selected, int) and 0 <= selected < len(frames) else (0 if frames else None)
-        return [dict(label=('Prefill · intero prompt' if i == 0 and source == 'inference' else f'Forward {i}'), value=i) for i in range(len(frames))], selected
-
-    @app.callback(Output('lm-layer-view','children'), Input('lm-layer-frame','value'),
-                  Input('lm-layer-source','value'), Input('lm-training-layers','data'), Input('lm-inference-layers','data'))
-    def view_layers(frame, source, training, inference):
-        return inspection_panel(training if source == 'training' else inference, frame)
-
-    @app.callback(Output('lm-layer-file','data'), Input('lm-layer-download','n_clicks'),
-                  State('lm-layer-source','value'), State('lm-training-layers','data'), State('lm-inference-layers','data'), prevent_initial_call=True)
-    def download_layers(clicks, source, training, inference):
-        report = training if source == 'training' else inference
-        return dict(content=json.dumps(report,indent=2,ensure_ascii=False), filename='acan-layer-inspection.json') if report else dash.no_update
-
-    @app.callback(Output('lm-validation-text', 'options'), Output('lm-validation-text', 'value'),
-                  Input('lm-state', 'data'), State('lm-validation-text', 'value'))
-    def validation_texts(state, current):
-        if not state:
-            return [], dash.no_update
-        own = [dict(label=f"Il tuo: {item['name']} ({item['received']/1048576:.1f} MiB)", value=item['id'])
-               for item in state.get('corpora', []) if item['status'] == 'ready']
-        public = [dict(label=f"Pubblico: {item['title']}", value='public:'+item['id'])
-                  for item in (state.get('public_catalog') or {}).get('datasets', [])]
-        options = public+own
-        values = {item['value'] for item in options}
-        chosen = current if current in values else next((item['value'] for item in public if item['value'] == 'public:wikitext-2'), None)
-        return options, chosen if chosen != current else dash.no_update
-
-    def validation_corpus(workspace, value):
-        if not value:
-            raise ValueError('Scegli prima il testo, in cima al percorso.')
-        if value.startswith('public:'):
-            return backend(workspace, f"/public-corpora/{value[7:]}/import", 'POST', {}, timeout=600)['corpus']['id']
-        return value
-
-    @app.callback(Output('lm-small-id', 'data'), Output('lm-small-status', 'children', allow_duplicate=True),
-                  Input('lm-small-start', 'n_clicks'), State('lm-workspace', 'data'), State('lm-validation-text', 'value'),
-                  State('lm-small-budget', 'value'), prevent_initial_call=True)
-    def start_small_test(clicks, workspace, text, budget):
-        try:
-            corpus = validation_corpus(workspace, text)
-            return backend(workspace, '/small-tests', 'POST', dict(corpus_id=corpus, budget=budget))['id'], 'Prova avviata.'
-        except ValueError as exc:
-            return dash.no_update, dbc.Alert(str(exc), color='warning')
-
-    @app.callback(Output('lm-small-status', 'children', allow_duplicate=True), Input('lm-small-stop', 'n_clicks'),
-                  State('lm-workspace', 'data'), State('lm-small-id', 'data'), prevent_initial_call=True)
-    def stop_small_test(clicks, workspace, identifier):
-        try:
-            if not identifier:
-                raise ValueError('Nessuna prova in corso.')
-            backend(workspace, f'/small-tests/{identifier}/cancel', 'POST', {})
-            return 'Arresto richiesto: la prova si ferma entro pochi secondi.'
-        except ValueError as exc:
-            return str(exc)
-
-    @app.callback(Output('lm-small-status', 'children'), Output('lm-small-view', 'children'), Output('lm-small-result', 'data'),
-                  Output('lm-small-id', 'data', allow_duplicate=True),
-                  Input('lm-small-poll', 'n_intervals'), Input('lm-small-id', 'data'), State('lm-workspace', 'data'),
-                  State('lm-small-result', 'data'), State('tabs', 'value'), prevent_initial_call='initial_duplicate')
-    def follow_small_test(interval, identifier, workspace, known, tab):
-        if tab != 'Generative' or not workspace:
-            return dash.no_update, dash.no_update, dash.no_update, dash.no_update
-        try:
-            if not identifier:                          # after a reload: the latest test of this workspace
-                tests = backend(workspace, '/small-tests')
-                if not tests:
-                    return 'Nessuna prova ancora eseguita.', None, None, dash.no_update
-                test, found = tests[0], tests[0]['id']
-            else:
-                found = dash.no_update
-                if known and known.get('id') == identifier and known.get('status') in ('completed', 'failed', 'cancelled'):
-                    return dash.no_update, dash.no_update, dash.no_update, dash.no_update
-                test = backend(workspace, f'/small-tests/{identifier}')
-        except ValueError as exc:
-            return str(exc), dash.no_update, dash.no_update, dash.no_update
-        line, view = small_test_view(test)
-        return line, view, test, found
-
-    @app.callback(Output('lm-small-file', 'data'), Input('lm-small-download', 'n_clicks'), State('lm-small-result', 'data'),
-                  prevent_initial_call=True)
-    def download_small_test(clicks, test):
-        if not test:
-            return dash.no_update
-        return dict(content=json.dumps(test, indent=2, ensure_ascii=False), filename=f"prova-in-piccolo-{test['id'][:8]}.json")
-
-    @app.callback(Output('lm-active-job', 'data', allow_duplicate=True), Output('lm-validation-status', 'children'),
-                  Input('lm-validation-start', 'n_clicks'), State('lm-workspace', 'data'), State('lm-validation-text', 'value'),
-                  State('lm-validation-steps', 'value'), State('lm-state', 'data'), prevent_initial_call=True)
-    def start_validation(clicks, workspace, text, steps, state):
-        try:
-            corpus = validation_corpus(workspace, text)
-            from .long_training import profile
-            cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
-            config = dict(profile(cuda, 'micro'), corpus_id=corpus, name=unique_name(VALIDATION_NAME, (state or {}).get('jobs', [])),
-                          total_steps=int(steps or 600), save_steps=50, chat_probes=False, auto_resume=False,
-                          early_stop_patience=6, early_stop_min_delta=.005, validation_batches=32)
-            result = backend(workspace, '/series', 'POST', dict(base=config, variants=['chosen', 'dense']))
-            return result['jobs'][0]['id'], ("Confronto avviato: prima il progetto con i concetti, poi quello con l'attenzione "
-                                             "normale, in automatico. Li segui al passo 4, scegliendoli in «Progetto».")
-        except ValueError as exc:
-            return dash.no_update, dbc.Alert(str(exc), color='warning')
-
-    @app.callback(Output('lm-decision', 'children'), Input('lm-small-result', 'data'), Input('lm-state', 'data'),
-                  State('lm-workspace', 'data'))
-    def decision(small, state, workspace):
-        pair = validation_pair((state or {}).get('jobs', []))
-        tests = {}
-        if pair is not None and all(job['status'] in ('paused', 'completed') for job in pair):
-            for job in pair:
-                try:
-                    tests[job['id']] = backend(workspace, f"/jobs/{job['id']}/evaluations")
-                except ValueError:
-                    tests[job['id']] = []
-        return decision_view(small, pair, tests)
+            return str(exc), []
 
     @app.callback(Output('lm-key-download','data'), Input('lm-export-key','n_clicks'), State('lm-workspace','data'), prevent_initial_call=True)
     def export_key(click, workspace):

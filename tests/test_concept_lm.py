@@ -10,40 +10,21 @@ from unittest.mock import patch
 
 import numpy as np
 
-from acan.lm.concept_lm import OLD_CHECKPOINT, document_counts, from_checkpoint_arrays
-
-
-def context_keys(ids, depth):
-    """Exact keys of the last j tokens for j = 0..depth; a position with fewer tokens is invalid."""
-    ids = np.asarray(ids, np.int64)
-    keys, valid = [np.zeros(len(ids), np.uint64)], [np.ones(len(ids), bool)]
-    key = np.zeros(len(ids), np.uint64)
-    for j in range(1, depth+1):
-        shifted = np.zeros(len(ids), np.uint64)
-        shifted[j:] = (ids[:-j]+1).astype(np.uint64)
-        key = key*np.uint64(1000)+shifted
-        keys.append(key.copy())
-        ok = np.zeros(len(ids), bool); ok[j:] = True
-        valid.append(ok)
-    return keys, valid
+from acan.lm.concept_lm import OLD_CHECKPOINT, from_checkpoint_arrays
 
 
 class DocumentMemoryTests(unittest.TestCase):
-    def test_document_counts_see_only_earlier_positions(self):
-        rng = np.random.default_rng(1)
-        ids = rng.integers(0, 4, 200)
-        keys, valid = context_keys(ids, 3)
-        for j in (1, 2, 3):
-            fast = document_counts(keys[j], valid[j], ids)
-            for t in range(len(ids)):
-                if t < j:
-                    self.assertEqual(fast[:, t].sum(), 0); continue
-                earlier = [u for u in range(j, t) if tuple(ids[u-j:u]) == tuple(ids[t-j:t])]
-                expected = (len(earlier), sum(ids[u] == ids[t] for u in earlier), len({ids[u] for u in earlier}))
-                self.assertEqual(tuple(fast[:, t]), expected)
+    def test_an_answer_ends_where_a_new_turn_would_start(self):
+        # A model that has not learned to close its turn opens the next one: «<|im_start|>assistant» shown as
+        # «assistantassistant» once the markers are dropped. The answer ends there.
+        from acan.lm.probes import stop_tokens
+        class Tokens:
+            eos_token_id, unk_token_id = 0, 3
+            convert_tokens_to_ids = staticmethod({'<|im_start|>': 1, '<|im_end|>': 2}.get)
+        self.assertEqual(sorted(stop_tokens(Tokens())), [0, 1, 2])
 
     def test_checkpoints_of_removed_models_say_so(self):
-        for arrays in ({'level0.keys': np.zeros(1)}, {'text_graph': np.zeros(1)}):
+        for arrays in ({'level0.keys': np.zeros(1)}, {'text_graph': np.zeros(1)}, {'pair_text': np.zeros(1)}):
             with self.assertRaisesRegex(ValueError, 'non fa più parte del prodotto'):
                 from_checkpoint_arrays(arrays)
         self.assertIn('Riaddestra', OLD_CHECKPOINT)
@@ -58,7 +39,7 @@ class ConceptLongLearningTests(unittest.TestCase):
     def _exercise_queue(self, profile):
         from acan.lm.concept_trainer import evaluate, generate, run_training
         from acan.lm.net_text import NetText
-        from acan.lm.research_options import validate_options
+        from acan.lm.queue_options import validate_options
         from acan.lm.store import Store, owner_key
         words = 'il gatto dorme sul tetto e la luna guarda la città mentre il cane abbaia piano'.split()
         rng = np.random.default_rng(0)
@@ -77,7 +58,11 @@ class ConceptLongLearningTests(unittest.TestCase):
             first, second = corpus(store, owner, 'uno.jsonl', 1500), corpus(store, owner, 'due.jsonl', 300)
             base = dict(protocol='controlled-v1', architecture='concepts', routing_profile=profile, vocabulary=4000,
                         sequence_length=64, validation_batches=4, save_steps=2, concept_piece=10_000, concept_context=8,
-                        chat_probes=True, probe_prompts=['Ciao!'], device='cpu')
+                        chat_probes=True, probe_prompts=['Ciao!'], device='cpu',
+                        # a fixed network: the races of growth are tested on their own (test_concept_net,
+                        # test_unified_learning); here the queue, its pause, transfer, answers and export
+                        concept_network_growth=False, concept_max_dim=16, concept_max_layers=2, concept_max_heads=2,
+                        concept_max_concepts=8)
             job = store.create_job(owner, validate_options(dict(base, corpus_id=first['id'], name='Coda · 1')))
             store.update(job['id'], status='queued')
             stop = threading.Event()
@@ -158,6 +143,38 @@ class ConceptLongLearningTests(unittest.TestCase):
                                          capture_output=True, text=True, timeout=120)
                 self.assertEqual(written.returncode, 0, written.stderr[-2000:])
                 self.assertTrue(written.stdout.strip())
+            # The folder for the Hugging Face Hub: used as any model of the Hub (AutoModelForCausalLM, generate) without the
+            # acan package, named neutrally, with model card, clean configuration and the tokenizer at the top.
+            from acan.lm.exporting import export_huggingface
+            hub = zipfile.ZipFile(export_huggingface(store, done, done['checkpoint']))
+            names = set(hub.namelist())
+            self.assertTrue({'README.md', 'config.json', 'generation_config.json', 'concepts.safetensors', 'tokenizer.json',
+                             'tokenizer_config.json', 'modeling_concept_lm.py', 'configuration_concept_lm.py', 'concept_net.py'} <= names)
+            texts = {name: hub.read(name).decode() for name in names if name.endswith(('.md', '.json', '.py')) and 'tokenizer' not in name}
+            self.assertFalse([name for name, text in texts.items() if 'acan' in text.lower()])   # not called acan anywhere
+            card = texts['README.md']
+            self.assertTrue(card.startswith('---\nlicense: other'))                 # an uploaded text: licence to check by hand
+            self.assertIn('source and licence not recorded', card)
+            self.assertIn('**test** error', card)
+            hub_config = json.loads(texts['config.json'])
+            self.assertEqual((hub_config['model_type'], hub_config['auto_map']['AutoModelForCausalLM']),
+                             ('concept-lm', 'modeling_concept_lm.ConceptLMForCausalLM'))
+            self.assertIn('chat_template', json.loads(hub.read('tokenizer_config.json')))
+            with tempfile.TemporaryDirectory() as unpacked:
+                hub.extractall(unpacked)
+                import subprocess, sys
+                code = ("import sys, numpy as np; from transformers import AutoModelForCausalLM, AutoTokenizer; "
+                        "m = AutoModelForCausalLM.from_pretrained('.', trust_remote_code=True); t = AutoTokenizer.from_pretrained('.'); "
+                        "x = t('<|im_start|>user\\nCiao!<|im_end|>\\n<|im_start|>assistant\\n', return_tensors='pt')['input_ids']; "
+                        "out = m.generate(x, max_new_tokens=8, do_sample=False); assert out.shape[1] > x.shape[1]; "
+                        "p = m(x).logits[0, -1].softmax(-1); assert abs(float(p.sum()) - 1) < 1e-3; "
+                        "assert not [n for n in sys.modules if n == 'acan' or n.startswith('acan.')], 'uses the acan package'")
+                import os                                          # transformers copies the model's code to its cache: a writable one
+                cache = Path(unpacked)/'.cache'
+                env = dict(os.environ, HF_HOME=str(cache), HF_MODULES_CACHE=str(cache/'modules'), HF_HUB_OFFLINE='1')
+                written = subprocess.run([sys.executable, '-c', code], cwd=unpacked, capture_output=True, text=True, timeout=300,
+                                         env=env)
+                self.assertEqual(written.returncode, 0, written.stderr[-3000:])
             # The next text of the queue starts from the network of the first and goes on learning.
             config = validate_options(dict(base, corpus_id=second['id'], name='Coda · 2', warm_start=True))
             config['series'] = dict(id='q', order=1, variant='queue', label='due')

@@ -1,9 +1,9 @@
 # ACAN clustering
 
 ACAN (Algebraic Concept Attention Network) scopre concetti in una tabella, li
-usa per prevedere e completare valori mancanti, e studia lo stesso meccanismo
-come strato di attenzione di un modello linguistico. Backend NumPy, PyTorch
-opzionale. Richiede Python 3.9 o successivo.
+usa per prevedere e completare valori mancanti, e con gli stessi concetti
+costruisce un modello linguistico: la rete a concetti. Backend NumPy, PyTorch
+opzionale. Richiede Python 3.12 o successivo, la versione delle immagini del sito.
 
 ## Il modello
 
@@ -33,12 +33,9 @@ Stato, in breve:
 - **Tabelle.** Letter 97,9%, Sonar 85,5%, Titanic 81,7% (venti split per gli
   ultimi due), confrontati con KNN, Random Forest e HistGradientBoosting nello
   stesso protocollo.
-- **Linguaggio.** Con SmolLM2-135M a pesi invariati, 64 token esatti più 64
-  concetti danno NLL 3,01 contro 3,23 del controllo a pari memoria e 2,76
-  dell'attenzione densa. Lo strato v1 è più lento della densa ai contesti provati;
-  lo strato v2 (struttura fissa) la supera sui contesti lunghi.
-  Che un modello addestrato con lo strato a concetti eguagli la densa non è
-  ancora dimostrato: il laboratorio generativo serve a misurarlo.
+- **Linguaggio.** La rete a concetti nasce da zero e cresce con il testo che
+  legge: concetti, strati, punti di vista e larghezza si aggiungono quando una
+  gara sul testo nuovo dice che una rete più grande prevede meglio.
 
 ## Installazione per lo sviluppo
 
@@ -92,16 +89,15 @@ Per avviarla senza il debugger di Dash:
 python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 ```
 
-## Laboratorio generativo
+## Generativo
 
 La scheda **Generativo** allena la rete a concetti (`acan/lm/net_text.py`) con la stessa regola di apprendimento delle tabelle ($0 < \rho < 1$ sui concetti di ogni strato e gradiente predittivo sulle proiezioni, crescita automatica su finestra di prova e uscita analitica raggruppata per frequenza). Prepara una miscela di dati italiani e inglesi per conversare da dataset
 pubblici con licenze aperte (verificati e scaricati dal worker, con pausa e
 ripresa), impara una coda di testi uno dopo l'altro (anche file propri:
 Markdown, Python, ZIP, EPUB, DOCX, PDF), salva in modo permanente, riprende da
 solo dopo un riavvio, risponde a domande di prova a ogni salvataggio e mostra le
-grandezze del modello mentre impara. Sotto c'è il **laboratorio di
-validazione**, che verifica il meccanismo in piccolo prima di un addestramento
-su GPU. La scheda **Informatica** spiega in parole semplici obiettivo,
+grandezze del modello mentre impara. Il modello si scarica per usarlo con numpy
+o come modello di Hugging Face. La scheda **Informatica** spiega in parole semplici obiettivo,
 apprendimento e generazione dei token.
 
 ## Rilascio e installazione sul server
@@ -117,7 +113,7 @@ sintetici e le prove HTTP dell'immagine.
 
 - `acan/`: libreria (`acan/core/concepts.py` nucleo tabulare, `acan/core/scan.py` passata a blocchi sulle righe,
   `acan/lm/concept_net.py` e `acan/lm/concept_net_training.py` rete a concetti generativa,
-  `acan/lm/graph_scan.py` strato di attenzione innestato, `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa)
+  `acan/lm/net_text.py` la sua coda di apprendimento, `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa)
 - `tests/`: test unitari e, in `tests/browser/`, test nel browser
 - `scripts/`: controlli del rilascio (software, benchmark, modello linguistico, prova HTTP)
 - `benchmarks/`: suite sintetica storica, eseguita dai controlli del rilascio
