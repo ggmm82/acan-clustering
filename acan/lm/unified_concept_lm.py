@@ -61,6 +61,18 @@ def _paired_better(new_lp, old_lp):
     return bool(diff.mean() > se + 1e-12)
 
 
+def _not_worse(new_lp, old_lp):
+    """True when ``new_lp`` is not worse than ``old_lp`` beyond one standard error of the paired difference.
+
+    A hierarchy the queue asked for is kept while the text never seen does not read provably worse: demanding an
+    improvement would throw away a structure that was requested and is harmless, and the graph would be a list."""
+    diff = np.asarray(new_lp, np.float64) - np.asarray(old_lp, np.float64)
+    if len(diff) <= 1:
+        return bool(len(diff) == 1 and diff[0] >= 0.0)
+    se = diff.std(ddof=1) / math.sqrt(len(diff) - 1)
+    return bool(diff.mean() >= -se)
+
+
 def _split_documents(ids, eos, longest=None):
     """Split a flat token stream on ``eos``, prepending ``eos`` to every document."""
     ids = np.asarray(ids, np.int64)
@@ -879,6 +891,7 @@ class UnifiedConceptLM:
         self.trace: list = []
         self.races: list = []
         self.watch = None
+        self.start_layers = 0      # how many levels the queue asks for at the first text (concept_start_layers)
         self.decide_on = None
         self.report = None
         self.network_done = False
@@ -908,17 +921,21 @@ class UnifiedConceptLM:
         embed_dim = int(start.get('dim') or 0) or (clean['max_dim'] if 0 < clean['max_dim'] <= 32 else 16)
         embed_dim = max(4, min(embed_dim, 32))
         start_k = int(start.get('concepts') or 0) or 16
+        start_l = int(start.get('layers') or 0)            # the hierarchy the queue asks for at the first text
         max_k = clean['max_concepts']                      # 0: nessun tetto
         max_l = clean['max_layers']                        # 0: nessun tetto
         if not growth:
             start_k = clean['max_concepts'] if clean['max_concepts'] > 0 else start_k
             max_k = start_k
-            max_l = int(start.get('layers') or 0) or (clean['max_layers'] if clean['max_layers'] > 0 else 1)
-        return cls(
+            max_l = start_l or (clean['max_layers'] if clean['max_layers'] > 0 else 1)
+            start_l = max_l
+        model = cls(
             vocabulary=vocabulary, eos=eos, embed_dim=embed_dim, lags=3, decays=(0.5, 0.85, 0.98),
             start_concepts=start_k, max_concepts=max_k, max_levels=max_l, target_weight=2.0,
             use_cache=True, seed=seed, budget_bytes=budget, max_context=max_context, growth=growth, limits=clean,
         )
+        model.start_layers = max(0, start_l)               # opened by the first text, before the races add more
+        return model
 
     @property
     def config(self):
@@ -1067,6 +1084,46 @@ class UnifiedConceptLM:
                 if nll < best_nll - 1e-5:
                     best_nll, best_pair = nll, (temp, sent)
         self.cache_temp, self.cache_sentinel = best_pair
+
+    def _open_levels(self, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng, iters=3, check=None):
+        """Open the levels the queue asked for on the first text (``concept_start_layers``), each on the residual of
+        the level below, and keep them while the text never seen does not get worse.
+
+        A hierarchy asked for is a place to grow, not a licence to read worse: a level that costs held-out error is
+        removed at once. Without this the first piece was always one level alone, one level has no link to the next,
+        and the page drew an elenco of concepts where a graph was promised."""
+        target_levels = int(self.start_layers or 0)
+        if target_levels <= 1 or not len(x_va) or not self.levels or self.encoder is None:
+            return 0
+        base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+        cap = int(self.max_concepts or self.start_concepts or 16)
+        opened = 0
+        while len(self.levels) < target_levels and not self.over_budget():
+            if check is not None:
+                check()
+            x_next = self._inputs_at_level(x_tr, len(self.levels))
+            lvl = ConceptLevel(
+                self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
+                target_weight=self.target_weight,
+            )
+            lvl.initialize(x_next, y_tr_emb, y_tr_grp, y_tr, int(max(4, min(self.start_concepts, cap))), rng)
+            lvl.em_update(x_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=iters,
+                          unigram=self.unigram)
+            lvl.merge_redundant()
+            self.levels.append(lvl)
+            self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
+            new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+            if _not_worse(new_lp, base_lp):
+                base_lp = new_lp
+                opened += 1
+                self.growth_history.append(dict(
+                    event='add_level', round=0, levels=[l.k for l in self.levels],
+                    val_nll=float(-base_lp.mean()),
+                ))
+            else:
+                self.levels.pop()                          # a level that reads worse is not the one asked for
+                break
+        return opened
 
     def _run_morphogenesis(self, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
                            growth_rounds=4, split_batch=4, em_iters=3, check=None):
@@ -1280,6 +1337,7 @@ class UnifiedConceptLM:
                 self.levels = [lvl0]
                 self.model = SimpleNamespace(net=self, tables={})
                 self._calibrate_kappas(x_va, y_va)
+                self._open_levels(x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng, iters=3, check=check)
                 tell(len(y_tr))
         else:
             x_tr, y_tr = encode(piece_docs)
@@ -1322,7 +1380,14 @@ class UnifiedConceptLM:
         if self.model is None and self.encoder is not None:
             self.model = SimpleNamespace(net=self, tables={})
         if len(x_va) and self.levels:
-            val_nll = float(-np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300)).mean())
+            # The error plotted inside a step is the same number the validation looks at — nats per token on text the
+            # model did not count, with the sentinel cache — otherwise two scales share one chart and never meet.
+            watched = [np.asarray(piece, np.int64) for piece in (self.watch or ()) if len(piece) >= 2][:4]
+            if not watched:
+                watched = [np.asarray(doc, np.int64) for doc in val_docs if len(doc) >= 2][:4]
+            losses = [self.logp(piece, np.arange(1, len(piece))) for piece in watched]
+            val_nll = (float(-np.concatenate(losses).mean()) if losses
+                       else float(-np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300)).mean()))
             step_pos = round(self.read / max(self.piece, 1), 3)
             self.trace.append([step_pos, val_nll])
             if self.report is not None:
@@ -1438,8 +1503,14 @@ class UnifiedConceptLM:
             return None
         ids = np.asarray(ids, np.int64)
         ends = np.flatnonzero(ids == self.eos)
-        start = int(ends[-1]) + 1 if len(ends) else 0
-        return UnifiedCursor(self, ids[start:])
+        start, stop = (int(ends[-1]) + 1 if len(ends) else 0), int(len(ids))
+        if start >= stop and len(ends):
+            # A text that ends with the end of the document still holds that document, and the chat prompt of
+            # probes.chat_prompt ends there (the question, then <|im_end|>): the cursor reads the question it closes,
+            # not the empty text after it — otherwise the model answers without having read anything.
+            start = int(ends[-2]) + 1 if len(ends) > 1 else 0
+            stop = int(ends[-1])
+        return UnifiedCursor(self, ids[start:stop])
 
     def cursor(self, ids=()):
         return self.prediction_cursor(ids)
@@ -1449,15 +1520,27 @@ class UnifiedConceptLM:
         return cur.distribution() if cur is not None else self.unigram.copy()
 
     def generate(self, ids, count, stop=(), temperature=0.0, seed=0, cursor=None):
+        """Continue the prompt with at most ``count`` tokens, ending at the first token of ``stop``.
+
+        A marker cannot open the answer. A model that has not yet learned to close its turn writes the marker of the
+        next one (``<|im_start|>``) as its most likely token, and stopping on it returned an empty answer — which is
+        why every question was answered with nothing. The markers are left out of the first draw, so the answer has
+        at least one token; from the second token on, a marker closes it as before."""
         rng = np.random.default_rng(seed)
         cur = cursor or self.prediction_cursor(ids)
+        stop = {int(token) for token in stop}
         out = []
         for _ in range(int(count)):
             p = cur.distribution() if cur is not None else self.unigram
+            if not out and stop:                       # the first token must say something: not that the turn is over
+                masked = np.array(p, np.float64, copy=True)
+                masked[[token for token in stop if 0 <= token < len(masked)]] = 0.
+                if masked.sum() > 0:
+                    p = masked
             if temperature and temperature > 0:
                 logits = np.log(np.maximum(p, 1e-300)) / float(temperature)
                 w = np.exp(logits - logits.max())
-                tok = int(rng.choice(self.vocabulary, p=w / w.sum()))
+                tok = int(rng.choice(len(w), p=w / w.sum()))
             else:
                 tok = int(np.argmax(p))
             if tok in stop:
@@ -1557,6 +1640,7 @@ class UnifiedConceptLM:
         if self.encoder is None or not self.levels:
             return dict(nodes=[], edges=[])
         found = [[] for _ in self.levels]
+        chain = [[] for _ in self.levels]
         now, after = [], []
         for doc in documents:
             doc = np.asarray(doc, np.int64)
@@ -1566,6 +1650,8 @@ class UnifiedConceptLM:
             for i, lvl in enumerate(self.levels):
                 t = lvl.route_context(cur)
                 found[i].append(t)
+                if len(t) > 1:
+                    chain[i].append((t[:-1], t[1:]))       # how the concepts of a level follow one another
                 cur, _ = lvl.residual(cur, t=t)
             words = [decode([int(x)]).strip() or str(int(x)) for x in doc] if decode else [str(int(x)) for x in doc]
             now += words[:-1]
@@ -1611,6 +1697,30 @@ class UnifiedConceptLM:
                         edges.append(dict(source=f'{i + 1}.1.{k1 + 1}', target=f'{i + 2}.1.{k2 + 1}',
                                           weight=w, parent_share=pshare, kind='porta a',
                                           relation='specializza', lift=lift))
+        if len(self.levels) == 1 and chain[0]:
+            # One level has no level under it, but its concepts still follow one another in the text: that chain is
+            # the graph of a network that has not needed a second level yet (one level alone drew no lines at all).
+            t1, keep1 = kept[0]
+            forward = np.zeros((t1.shape[1], t1.shape[1]), np.float64)
+            for before, then in chain[0]:
+                forward += before.T @ then
+            total = float(forward.sum())
+            if total > 0:
+                base = forward.sum(0) / total
+                for k1 in keep1:
+                    row = forward[k1]
+                    mass = float(row.sum())
+                    if mass <= 0:
+                        continue
+                    for k2 in np.argsort(-row)[:max(1, int(labels))]:
+                        if int(k2) == int(k1):
+                            continue
+                        w = float(row[k2] / mass)
+                        lift = float(w / max(float(base[k2]), 1e-12))
+                        if w > 0.2 and lift > 1.05:
+                            edges.append(dict(source=f'1.1.{k1 + 1}', target=f'1.1.{k2 + 1}',
+                                              weight=w, parent_share=w, kind='segue',
+                                              relation='segue', lift=lift))
         return dict(nodes=nodes, edges=edges)
 
     def explain(self, prompt, produced, decode=None, top=3):

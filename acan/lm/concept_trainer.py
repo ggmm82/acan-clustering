@@ -380,15 +380,20 @@ def run_training(root, identifier, stop_event=None):
                 race_done = (facts.get('race_projection') is not None
                              and len(facts.get('race_scores') or ()) == facts.get('race_total'))
                 need_first = not (live_extra.get('network_graph') or {}).get('nodes')
+                time_to_draw = need_first or race_done or now_mono - last_live_graph[0] >= 20.
                 grower = getattr(updated, '_learner', None)
                 live_net = (grower.learner.network if grower is not None
                             and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0 else None)
-                if live_net is not None and (need_first or race_done or now_mono - last_live_graph[0] >= 20.):
+                if live_net is not None and time_to_draw:
                     refresh_graph(live_net.export(), live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
-                elif need_first and getattr(getattr(updated, 'model', None), 'net', None) is not None:
-                    refresh_graph(updated.model.net, live_extra, quick=True, measurer=updated)
-                    last_live_graph[0] = now_mono
+                elif time_to_draw:
+                    # The concept model of the queue is the network itself: the graph drawn inside the step comes from
+                    # the levels it is learning now, not only from the first one (which left the page frozen).
+                    live_model = getattr(getattr(updated, 'model', None), 'net', None)
+                    if live_model is not None:
+                        refresh_graph(live_model, live_extra, quick=True, measurer=updated)
+                        last_live_graph[0] = now_mono
                 store.update(identifier, progress=dict(state, **live_extra, structure=live, network_trace=list(updated.trace)))
 
             updated.report = structure
@@ -424,7 +429,7 @@ def run_training(root, identifier, stop_event=None):
             state.update(quantities(model, config))
             if getattr(model.model, 'net', None) is not None:
                 # What the concepts of the network hold, on validation text, for the page
-                refresh_graph(model.model.net)
+                refresh_graph(model.model.net, measurer=model)
                 state['network_stopped'] = bool(model.network_done)
             if last:
                 previous = save(root_checkpoints, model, state, identity)
@@ -441,7 +446,7 @@ def run_training(root, identifier, stop_event=None):
             model.judge(tune)
             state.update(quantities(model, config))
             if getattr(model.model, 'net', None) is not None:
-                refresh_graph(model.model.net)
+                refresh_graph(model.model.net, measurer=model)
                 state['network_stopped'] = bool(model.network_done)
             state['validation_nll'] = measure(model, judge, kinds, state)
             state['validation_perplexity'] = math.exp(state['validation_nll'])

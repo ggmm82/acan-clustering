@@ -305,6 +305,85 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertGreaterEqual(len(model.levels), 1)
 
 
+    def test_an_answer_never_opens_with_the_marker_that_closes_it(self):
+        """The markers of the conversation are in ``stop`` (probes.stop_tokens), and a model that has not learned to
+        open an answer writes one of them as its first token: stopping there answered every question with nothing —
+        which is what the deployed run showed, empty answers at step 3 and at step 54 alike."""
+        stream = np.tile(np.array([0, 5, 0], np.int64), 200)      # after 5 the only token is the end of the text
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=8, eos=0, budget=1 << 22, max_context=8, growth=False,
+            limits=dict(max_concepts=4, max_layers=1), start=dict(dim=4, concepts=4), seed=0)
+        model.add(stream, stream, [np.array([0, 5, 0], np.int64)], lambda: None)
+        self.assertEqual(int(np.argmax(model.distribution([5]))), 0)     # what it wants to write is the end ...
+        answer = model.generate([5], 5, stop={0}, temperature=0.0, seed=0)
+        self.assertTrue(answer)                                          # ... but an empty answer is no answer
+        self.assertEqual(answer, [5])                                    # and the end closes it at the second token
+        self.assertEqual(len(model.generate([5], 5, stop=(), temperature=0.0, seed=0)), 5)   # the rule stays a rule
+
+    def test_a_prompt_that_ends_with_the_end_of_the_text_is_still_read(self):
+        """A chat prompt ends with ``<|im_end|>``: the cursor skipped to the empty text after it, and the model
+        answered without having read the question — the question it closes is still the question."""
+        stream = np.tile(np.array([0, 5, 0], np.int64), 200)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=8, eos=0, budget=1 << 22, max_context=8, growth=False,
+            limits=dict(max_concepts=4, max_layers=1), start=dict(dim=4, concepts=4), seed=0)
+        model.add(stream, stream, [np.array([0, 5, 0], np.int64)], lambda: None)
+        self.assertFalse(np.allclose(model.distribution([5, 0]), model.distribution([])))   # read, not ignored
+        self.assertTrue(np.allclose(model.distribution([5, 0]), model.distribution([5])))   # same text, same read
+        self.assertEqual(model.generate([5, 0], 3, stop=()), [0, 0, 0])
+
+    def test_the_graph_of_a_single_level_draws_the_chain_of_its_concepts(self):
+        """A network that has not needed a second level still has an order: its concepts follow one another in the
+        text. One level alone drew no lines at all, so the page showed an elenco of points where a graph was
+        promised (19 concepts, zero edges, on the deployed run)."""
+        stream = _make_contextual_corpus(n_docs=120, seed=41)
+        val = _make_contextual_corpus(n_docs=40, seed=42)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=1 << 24, max_context=64, growth=False,
+            limits=dict(max_concepts=16, max_layers=1), start=dict(dim=8, concepts=8, layers=1), seed=0)
+        model.add(stream, stream, [val], lambda: None)
+        self.assertEqual(len(model.levels), 1)
+        graph = model.graph([val[:60], val[60:120]])
+        self.assertGreater(len(graph['nodes']), 1)
+        self.assertTrue(graph['edges'], 'a one-level network still links the concepts that follow one another')
+        self.assertEqual({edge['kind'] for edge in graph['edges']}, {'segue'})
+        for edge in graph['edges']:
+            self.assertGreater(edge['weight'], 0.2)                  # a link, not a coincidence
+            self.assertLessEqual(edge['weight'], 1.0)
+
+    def test_the_queue_opens_the_levels_it_asked_for_at_the_first_text(self):
+        """``concept_start_layers`` is a request, not a wish: with the growth on it was ignored, the first piece left
+        one level, and one level has no link to the next for the graph to draw."""
+        stream = _make_contextual_corpus(n_docs=120, seed=51)
+        val = _make_contextual_corpus(n_docs=40, seed=52)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=1 << 24, max_context=64, growth=True,
+            limits=dict(max_concepts=32, max_layers=3), start=dict(dim=8, concepts=6, layers=2), seed=0)
+        self.assertEqual(model.start_layers, 2)                      # the queue carried its request to the model
+        model.add(stream, stream, [val], lambda: None)
+        self.assertGreaterEqual(len(model.levels), 2)
+        opened = [row for row in model.growth_history if row['event'] == 'add_level']
+        self.assertTrue(opened)
+        self.assertEqual(opened[0]['round'], 0)                      # opened by the first text, not by a race
+        graph = model.graph([val[:60], val[60:120]])
+        self.assertIn('porta a', {edge['kind'] for edge in graph['edges']})
+
+    def test_the_trace_is_the_error_the_validation_measures(self):
+        """The curve drawn inside a step must be nats per token on text the model did not count — the same number as
+        the validation — not a second scale beside it (4.6 against 2.9, on the deployed run, never meeting)."""
+        stream = _make_contextual_corpus(n_docs=120, seed=31)
+        val = _make_contextual_corpus(n_docs=40, seed=32)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=1 << 24, max_context=64, growth=True,
+            limits=dict(max_concepts=32, max_layers=2), start=dict(dim=8, concepts=6), seed=0)
+        watched = val[200:400]
+        model.watch = [watched]
+        model.add(stream, stream, [val], lambda: None)
+        self.assertTrue(model.trace)
+        measured = float(-model.logp(watched, np.arange(1, len(watched))).mean())
+        self.assertAlmostEqual(model.trace[-1][1], measured, places=9)
+
+
 class TokenSpaceDeterminismTest(unittest.TestCase):
     """The token coordinates must not depend on the arbitrary choices a LAPACK build is free to make."""
 

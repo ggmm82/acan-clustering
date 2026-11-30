@@ -567,6 +567,7 @@ def network_graph_view(graph):
                   "legge lo scarto che lo strato precedente non spiega. Quanti concetti ha ogni strato, e quale è più generale, lo "
                   "decidono le gare. Ogni nodo indica «contesto riconosciuto → token predetto» e la sua quota nel gruppo. "
                   "Le linee blu legano un concetto ai concetti dello strato dopo in cui cadono le stesse posizioni (anche più d'uno). "
+                  "Quando la rete ha un solo strato, le linee verdi legano i concetti che nel testo si seguono. "
                   "Clicca su un nodo per vedere da quali concetti dello strato prima arrivano le sue posizioni, dove vanno nello strato dopo e i legami contestuali.",
                   className='small text-muted mt-1')
     return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
@@ -635,8 +636,9 @@ def network_graph_figure(graph, selected=None, head=1):
         for child_edges in by_child.values():
             ranked = sorted(child_edges, key=lambda e: -(e.get('parent_share', e['weight'])))
             multi_parents.extend(ranked[:2])
+        chained = [e for e in edges_pool if e.get('kind') == 'segue']   # un solo strato: i concetti che si seguono
         seen_pairs, shown = set(), []
-        for e in list(strongest.values()) + multi_parents:
+        for e in list(strongest.values()) + multi_parents + chained:
             pair = (e['source'], e['target'])
             if pair not in seen_pairs:
                 seen_pairs.add(pair)
@@ -647,16 +649,22 @@ def network_graph_figure(graph, selected=None, head=1):
     for e in shown:
         (x0, y0), (x1, y1) = place[e['source']], place[e['target']]
         inside = e['kind'] == 'legge'
-        xs = [x0, (x0 + x1) / 2., x1]
-        ys = [y0, y0 - .22, y1] if inside else [y0, (y0 + y1) / 2., y1]
-        rel = 'legge nel contesto' if inside else 'specializza in'
-        pshare = f" · quota padre {e['parent_share']:.0%}" if not inside and 'parent_share' in e else ''
-        strength = e.get('parent_share', e['weight']) if not inside else e['weight']
+        chained = e.get('kind') == 'segue'
+        if chained:                                            # same level: what follows what, in the text
+            xs, ys = [x0, x1], [y0, y1]
+            rel, dash, color = 'segue nel testo', 'dash', 'rgba(30,140,90,.60)'
+        else:
+            xs = [x0, (x0 + x1) / 2., x1]
+            ys = [y0, y0 - .22, y1] if inside else [y0, (y0 + y1) / 2., y1]
+            rel = 'legge nel contesto' if inside else 'specializza in'
+            dash = 'dot' if inside else 'solid'
+            color = 'rgba(217,72,15,.65)' if inside else 'rgba(44,111,187,.52)'
+        pshare = (f" · quota padre {e['parent_share']:.0%}"
+                  if not inside and not chained and 'parent_share' in e else '')
+        strength = e['weight'] if (inside or chained) else e.get('parent_share', e['weight'])
         figure.add_scatter(x=xs, y=ys, mode='lines', showlegend=False, hoverinfo='text',
                            hovertext=f"{e['source']} → {e['target']} ({rel}) · peso {e['weight']:.2f}{pshare}",
-                           line=dict(width=1.3 + 4. * min(float(strength), 1.),
-                                     dash='dot' if inside else 'solid',
-                                     color='rgba(217,72,15,.65)' if inside else 'rgba(44,111,187,.52)'))
+                           line=dict(width=1.3 + 4. * min(float(strength), 1.), dash=dash, color=color))
 
     faded = lambda n: near is not None and n['id'] not in near
     level_palette = {1: '#1c7ed6', total_layers: '#0ca678'}
