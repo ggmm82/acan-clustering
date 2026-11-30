@@ -285,8 +285,12 @@ class UnifiedConceptLMTests(unittest.TestCase):
         """With max_concepts=0 and max_levels=0, real Italian prose grows a multi-level non-flat DAG."""
         import re
         from pathlib import Path
+        import acan
         root = Path(__file__).resolve().parents[1]
-        text = (root / 'acan' / 'MODEL.md').read_text(encoding='utf-8')
+        doc = root/'acan'/'MODEL.md'
+        if not doc.exists():                                      # installed package (the Docker image): the document travels with it
+            doc = Path(acan.__file__).resolve().parent/'MODEL.md'
+        text = doc.read_text(encoding='utf-8')
         toks = re.findall(r"[A-Za-zÀ-ÿ0-9_]+|[^\sA-Za-zÀ-ÿ0-9_]", text.lower())
         vals, counts = np.unique(toks, return_counts=True)
         order = np.argsort(-counts, kind='stable')[:254]
