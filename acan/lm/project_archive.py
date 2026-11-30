@@ -220,8 +220,9 @@ def _register(store, owner, folder, data):
         if state['step'] != manifest['step'] or not 0 <= state['step'] <= config['total_steps']:
             raise ValueError('Passo del checkpoint non valido.')
         with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
-            if 'net_text' not in model.keys():
-                raise ValueError('Checkpoint della rete a concetti non valido.')
+            keys = set(model.keys())
+        if 'unified_lm.config' not in keys and 'net_text' not in keys:      # the unified model or the earlier one
+            raise ValueError('Checkpoint della rete a concetti non valido.')
         state['identity'] = new_identity
         state.pop('structure', None)
         atomic_json(directory/'state.json', state)
