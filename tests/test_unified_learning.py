@@ -445,6 +445,7 @@ class GradualTabularEMTest(unittest.TestCase):
         queue = dict(profile(False), name='coda', passes=1., save_steps=10)
         config = validate_options(queue)
         self.assertEqual((config['concept_start_layers'], config['concept_start_concepts']), (1, 16))
+        self.assertEqual((config['concept_max_layers'], config['concept_max_concepts']), (0, 0))  # 0: nessun tetto
         # The width, the heads and the gates of the network of before are read from a saved project and dropped.
         legacy = validate_options(dict(queue, concept_start_dim=16, concept_start_heads=4, concept_max_dim=64,
                                        concept_max_heads=0, concept_split_usage=95, concept_layer_usage=50))

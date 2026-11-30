@@ -33,12 +33,15 @@ def profile(cuda, size=None):
     ``size`` is accepted for earlier callers and ignored.
 
     Only the numbers the unified model reads are set: the concepts and the levels a text starts from, the ceilings
-    of levels and of concepts per level, and the growths allowed to race. Nothing of the network of before — its
-    size, its heads, its gates — is chosen or read any more; a saved project that still carries them keeps working."""
+    of levels and of concepts per level, and the growths allowed to race. The ceilings are zero — nessun tetto — so
+    that a long learning stops growing when the held-out race stops winning, not when a number chosen here is
+    reached: they are meant for the memory of the machine, not to fix the size of the network. Nothing of the
+    network of before — its size, its heads, its gates — is chosen or read any more; a saved project that still
+    carries them keeps working."""
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=250_000,
-                concept_max_layers=4, concept_max_concepts=256,
+                concept_max_layers=0, concept_max_concepts=0,
                 concept_start_layers=1, concept_start_concepts=16,
                 concept_growth_kinds=['concetti', 'strato'])
 
@@ -453,7 +456,7 @@ def concept_footprint_view(item):
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'tutto il documento: le somme delle famiglie di concetti lessicali (al più 128 gruppi di token simili, la radice del vocabolario), la vista sugli ultimi token e la memoria dei token del documento'),
+            ('Contesto letto', 'gli ultimi tre token parola per parola e tre medie causali della storia del documento (frase, periodo, argomento), letti attraverso i concetti lessicali del vocabolario (al più 128 gruppi di token simili) e con la memoria dei token già letti nello stesso passo'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -662,6 +665,7 @@ def network_graph_figure(graph, selected=None, head=1):
         for n in visible_nodes
     ]
     show_head = chosen_head == 0 and len(heads) > 1
+    multi = len(heads) > 1                                  # un solo gruppo: il gruppo non aggiunge niente
     figure.add_scatter(
         x=[place[n['id']][0] for n in visible_nodes],
         y=[place[n['id']][1] for n in visible_nodes],
@@ -677,7 +681,8 @@ def network_graph_figure(graph, selected=None, head=1):
             line=dict(width=2, color='#ffffff'),
         ),
         hovertext=[
-            f"<b>{n.get('role', 'concetto').capitalize()} {n['id']}</b> (gruppo {n['group']} · {n['mass']:.1%})<br>"
+            f"<b>{n.get('role', 'concetto').capitalize()} {n['id']}</b> ({n['mass']:.1%}"
+            + (f" · gruppo {n['group']}" if multi else '') + ")<br>"
             f"Contesto riconosciuto: {', '.join(n.get('enters') or ())}<br>"
             f"Token predetti: {', '.join(n.get('follows') or ())}"
             for n in visible_nodes
@@ -686,13 +691,17 @@ def network_graph_figure(graph, selected=None, head=1):
     )
     max_cols = max(1, max(sum(1 for n in visible_nodes if n['layer'] == lyr) for lyr in layers))
     half_span = max(2.2, (max_cols * 1.35) / 2. + .7)
-    view_title = f'Gruppo di token {chosen_head}' if chosen_head > 0 else 'Tutti i gruppi di token'
     extra_note = f' · principali su +{omitted} concetti minori' if omitted > 0 else ''
+    if multi:
+        view_title = f'Gruppo di token {chosen_head}' if chosen_head > 0 else 'Tutti i gruppi di token'
+        title = f'Gerarchia dei concetti ({view_title}{extra_note})'
+    else:
+        title = f'Gerarchia dei concetti{extra_note}'
     figure.update_layout(
         height=max(260, 155 * len(layers) + 85),
         margin=dict(l=180, r=30, t=45, b=45),
         plot_bgcolor='#f8f9fa',
-        title=f'Gerarchia dei concetti ({view_title}{extra_note})',
+        title=title,
         uirevision=f'network-graph:{chosen_head}',
         clickmode='event',
         hovermode='closest',
@@ -818,18 +827,18 @@ layout = html.Div([
              html.Small("Un passo è un pezzo di testo nuovo (250.000 token al massimo con le impostazioni proposte), e ogni pezzo si legge una volta sola: dopo ogni passo la rete misura l'errore su brani che non ha mai letto, ed è quella misura a decidere se cresce. "
                         "Si salva anche ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Il grafo di concetti cresce con i dati'),
-             html.Small("Come nel modello tabulare non c'è alcun numero di concetti da scegliere: la validazione decide da sola se dividere un concetto in due, se crearne uno nuovo e se aggiungere un livello. "
-                        "La rete resta decine di volte più leggera di un LLM (nessuna matrice quadratica): questi sono gli unici numeri da fissare, e «0» vuol dire il valore proposto.",
+             html.Small("Come nel modello tabulare non c'è alcun numero di concetti da scegliere: dopo ogni passo la validazione dice se dividere un concetto in due o aggiungere uno strato, e la rete cresce finché quella misura migliora sul testo mai letto. "
+                        "I due massimi qui sotto non servono a fissare la taglia: con «0» la crescita si ferma da sola, e un numero chiede soltanto di fermarsi prima perché la macchina non regge di più.",
                         className='text-muted d-block mb-2'),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali per livello'), dbc.Input(id='lm-long-start-concepts', type='number', value=16, min=0, step=1)]), md=6, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Livelli al massimo'), dbc.Input(id='lm-long-max-layers', type='number', value=4, min=0, step=1)]), md=6, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Livelli al massimo («0» = nessun tetto)'), dbc.Input(id='lm-long-max-layers', type='number', value=0, min=0, step=1)]), md=6, className='mb-1'),
              ], className='mb-1'),
-             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti per livello al massimo'),
-                                              dbc.Input(id='lm-long-max-concepts', type='number', value=256, min=0, step=1)]), md=6, className='mb-1')]),
+             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti per livello al massimo («0» = nessun tetto)'),
+                                              dbc.Input(id='lm-long-max-concepts', type='number', value=0, min=0, step=1)]), md=6, className='mb-1')]),
              html.Small("I concetti iniziali valgono per il primo testo della coda e i testi successivi ripartono dalla rete appresa: "
                         "l'indirizzo di un concetto (centro, dispersione, massa) lo fissa il modello. Con la crescita spenta la rete resta della "
-                        "taglia iniziale, entro i due massimi; «0» in un massimo = nessun tetto.",
+                        "taglia iniziale; con la crescita accesa si ferma da sola, entro i due massimi, e «0» in un massimo vuol dire nessun tetto.",
                         className='text-muted d-block mb-2'),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
          # Earlier controls kept for the callbacks they feed: a concept model has no size, no passes and no piece length to choose.

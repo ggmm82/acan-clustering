@@ -185,12 +185,13 @@ def apply_growth_options(model, config):
     names as they are, for its own races."""
     model.growth = bool(config.get('concept_network_growth', True))
     kinds = config.get('concept_growth_kinds')
+    ceilings = dict(max_layers=config.get('concept_max_layers'), max_concepts=config.get('concept_max_concepts'))
     if hasattr(model, '_run_morphogenesis'):
         model.kinds_allowed = set(growth_kinds(kinds))
+        model.set_limits(ceilings)                          # 0: nessun tetto, la crescita si ferma da sola
     else:
         model.kinds_allowed = None if kinds is None else set(kinds)
-    model.limits = model._clean_limits(dict(max_layers=config.get('concept_max_layers'),
-                                            max_concepts=config.get('concept_max_concepts')))
+        model.limits = model._clean_limits(ceilings)
 
 
 def answer_path(model, ids, produced, tokenizer, state):
@@ -279,7 +280,7 @@ def run_training(root, identifier, stop_event=None):
         if previous:
             model, state = load(previous, identity, budget)
             model.max_context = config.get('concept_context', 512)   # used if the scales are not learned yet
-            model.limits = model._clean_limits(limits)
+            model.set_limits(limits)
             with store.db() as db:
                 db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, state['step']))
         else:

@@ -393,6 +393,34 @@ class ProgressPanelTest(unittest.TestCase):
         self.assertIn('lm-network-graph', str(graph_section(item)))
         self.assertNotIn('lm-network-graph', str(concept_footprint_view(item)))
 
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_the_page_asks_for_no_ceiling_and_one_group_of_tokens_only(self):
+        """La pagina propone zero nei due massimi — nessun tetto — e, con un solo gruppo di token, non nomina il gruppo
+        nel grafo: è un residuo del modello di prima, non una scelta da fare."""
+        from acan.vis.long_training import concept_footprint_view, network_graph_figure, profile
+        guess = profile(False)
+        self.assertEqual((guess['concept_max_layers'], guess['concept_max_concepts']), (0, 0))
+        self.assertEqual((guess['concept_start_layers'], guess['concept_start_concepts']), (1, 16))
+        item = dict(progress=dict(step=1, reading=dict(vocabulary=8)),
+                    config=dict(architecture='concepts', total_steps=10, concept_piece=1_000_000,
+                                concept_network_growth=True, concept_growth_kinds=['concetti', 'strato'],
+                                concept_start_concepts=16, concept_max_layers=0, concept_max_concepts=0),
+                    status='paused', checkpoint_bytes=1024,
+                    checkpoints={k: dict(count=0, bytes=0) for k in ('step', 'milestone', 'best')},
+                    token_bytes=1024, corpus_bytes=2048, disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
+        details = str(concept_footprint_view(item))
+        self.assertIn('strati al massimo nessun tetto', details)
+        self.assertIn('concetti per livello al massimo nessun tetto', details)
+        node = dict(id='1.1.1', layer=1, group=1, concept=1, role='concetto', mass=1., enters=['ciao'], follows=['mondo'])
+        one = network_graph_figure(dict(nodes=[node], edges=[]))
+        self.assertEqual(one.layout.title.text, 'Gerarchia dei concetti')
+        self.assertIn('C1', one.data[0].text[0])                     # no group in the badge either
+        self.assertNotIn('gruppo 1', one.data[0].hovertext[0])
+        # Due gruppi: la scelta resta e il grafo dice quale si sta guardando.
+        two = network_graph_figure(dict(nodes=[node, dict(node, id='2.1.1', group=2)], edges=[]), head=0)
+        self.assertIn('Tutti i gruppi di token', two.layout.title.text)
+        self.assertIn('gruppo 2', two.data[0].hovertext[1])
+
     def test_a_project_saved_with_the_growths_of_before_asks_for_the_ones_the_model_reads(self):
         # The names are read where the worker reads them, which is also the image without the page: no dash needed.
         from acan.lm.queue_options import GROWTH_KINDS, growth_kinds

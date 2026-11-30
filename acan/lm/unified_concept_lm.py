@@ -40,6 +40,9 @@ from acan.concept_algebra import (
 )
 
 VERSION = 2
+# How much of the growth history a queue keeps: a long learning reads thousands of pieces, and the page shows the
+# races of the current step, not every one of them.
+RACES_KEPT, GROWTH_KEPT = 64, 256
 EPS = 1e-12
 
 
@@ -854,8 +857,8 @@ class UnifiedConceptLM:
         self.lags = int(lags)
         self.decays = tuple(float(d) for d in decays)
         self.start_concepts = max(2, int(start_concepts))
-        self.max_concepts = max(self.start_concepts, int(max_concepts))
-        self.max_levels = max(1, int(max_levels))
+        self.max_concepts = max(0, int(max_concepts))     # 0: nessun tetto, la gara decide dove fermarsi
+        self.max_levels = max(0, int(max_levels))         # 0: nessun tetto
         self.target_weight = float(target_weight)
         self.use_cache = bool(use_cache)
         self.seed = int(seed)
@@ -895,14 +898,18 @@ class UnifiedConceptLM:
 
     @classmethod
     def for_queue(cls, vocabulary, eos, budget, max_context=512, growth=True, limits=None, start=None, seed=0):
-        """Factory matching ``concept_trainer.run_training`` configuration options."""
+        """Factory matching ``concept_trainer.run_training`` configuration options.
+
+        The two ceilings are the ones the queue asks for, and ``0`` is none of them: a queue that names no ceiling
+        grows while the held-out race keeps winning, which is what a long learning needs. What it starts from (the
+        concepts of the first text) is chosen apart from the ceilings."""
         clean = cls._clean_limits(limits)
         start = dict(start or {})
         embed_dim = int(start.get('dim') or 0) or (clean['max_dim'] if 0 < clean['max_dim'] <= 32 else 16)
         embed_dim = max(4, min(embed_dim, 32))
         start_k = int(start.get('concepts') or 0) or 16
-        max_k = clean['max_concepts'] if clean['max_concepts'] > 0 else max(256, start_k)
-        max_l = clean['max_layers'] if clean['max_layers'] > 0 else 4
+        max_k = clean['max_concepts']                      # 0: nessun tetto
+        max_l = clean['max_layers']                        # 0: nessun tetto
         if not growth:
             start_k = clean['max_concepts'] if clean['max_concepts'] > 0 else start_k
             max_k = start_k
@@ -932,15 +939,37 @@ class UnifiedConceptLM:
     def layers(self):
         return len(self.levels)
 
+    def ceilings(self):
+        """I due tetti della crescita, con ``0`` che vuol dire nessun tetto (infinito).
+
+        Il numero di concetti e di strati non lo fissa nessuno all'inizio: la rete smette di crescere quando dividere
+        un concetto o aggiungere uno strato non migliora più la lettura del testo mai visto. Un tetto chiede soltanto
+        di fermarsi prima — è la capacità della macchina, non una scelta dell'algoritmo — e non scende mai sotto la
+        struttura già appresa, che altrimenti il primo passo farebbe finta di niente."""
+        k = int(self.limits.get('max_concepts') or 0) or int(self.max_concepts or 0)
+        l = int(self.limits.get('max_layers') or 0) or int(self.max_levels or 0)
+        learned_k = max((lvl.k for lvl in self.levels), default=0)
+        return (float(max(k, learned_k)) if k > 0 else math.inf,
+                float(max(l, len(self.levels))) if l > 0 else math.inf)
+
+    def set_limits(self, limits):
+        """I tetti che la coda chiede adesso (``0``: nessun tetto): valgono dal passo seguente, anche a metà coda."""
+        self.limits = self._clean_limits(limits)
+        self.max_concepts = self.limits['max_concepts']
+        self.max_levels = self.limits['max_layers']
+
+    def over_budget(self):
+        """Le statistiche stanno nei byte concessi alla coda (``concept_memory_mb``).
+
+        Una crescita che non ci sta si rifiuta e la coda continua a leggere, invece di riempire la macchina a metà
+        di un apprendimento lungo. Con budget zero (nessun limite chiesto) la domanda non si pone."""
+        return bool(self.budget_bytes) and self.nbytes() > self.budget_bytes
+
     def prepare_warm_start(self, growth=None, limits=None):
         if growth is not None:
             self.growth = bool(growth)
         if limits is not None:
-            self.limits = self._clean_limits(limits)
-            if self.limits['max_concepts'] > 0:
-                self.max_concepts = max(self.limits['max_concepts'], max((l.k for l in self.levels), default=self.start_concepts))
-            if self.limits['max_layers'] > 0:
-                self.max_levels = max(self.limits['max_layers'], len(self.levels))
+            self.set_limits(limits)                        # 0: nessun tetto, come per un testo nuovo
         self.tail = np.empty(0, np.int64)
         self.read = 0
         self.trace = []
@@ -1047,8 +1076,7 @@ class UnifiedConceptLM:
         allowed = self.kinds_allowed
         allow_split = allowed is None or 'concetti' in allowed
         allow_layer = allowed is None or 'strato' in allowed
-        max_k = self.limits['max_concepts'] if self.limits.get('max_concepts') else self.max_concepts
-        max_l = self.limits['max_layers'] if self.limits.get('max_layers') else self.max_levels
+        max_k, max_l = self.ceilings()                     # 0 nella coda: nessun tetto, si ferma la gara
 
         base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
         if not self.growth_history:
@@ -1073,7 +1101,7 @@ class UnifiedConceptLM:
                 mean_k = lvl.loss_sum / np.maximum(lvl.loss_mass, 1e-9)
                 priority = np.where((lvl.loss_mass >= 4.0) & (mean_k > 0.15), lvl.loss_sum, 0.0)
                 ranked = [int(i) for i in np.argsort(-priority) if priority[i] > 0]
-                n_split = min(split_batch, max(1, max_k - lvl.k))
+                n_split = int(min(split_batch, max(1, max_k - lvl.k)))
                 batches_to_try = ([ranked[:n_split]] if len(ranked) > 1 else []) + [[s] for s in ranked[:max(n_split, 12)]]
 
                 for batch_try in batches_to_try:
@@ -1085,7 +1113,7 @@ class UnifiedConceptLM:
                     merged = lvl.merge_redundant()
                     self._calibrate_kappas(x_va, y_va, level_idx=cur_idx)
                     new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
-                    if _paired_better(new_lp, base_lp):
+                    if _paired_better(new_lp, base_lp) and not self.over_budget():
                         ref_nll = float(-base_lp.mean())
                         base_lp = new_lp
                         grew = True
@@ -1113,14 +1141,14 @@ class UnifiedConceptLM:
                     self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                     target_weight=self.target_weight,
                 )
-                k_next = max(4, min(self.start_concepts, max_k))
+                k_next = int(max(4, min(self.start_concepts, max_k)))
                 next_lvl.initialize(x_tr_next, y_tr_emb, y_tr_grp, y_tr, k_next, rng)
                 next_lvl.em_update(x_tr_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=em_iters, unigram=self.unigram)
                 next_lvl.merge_redundant()
                 self.levels.append(next_lvl)
                 self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
                 new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
-                if _paired_better(new_lp, base_lp):
+                if _paired_better(new_lp, base_lp) and not self.over_budget():
                     ref_nll = float(-base_lp.mean())
                     base_lp = new_lp
                     grew = True
@@ -1284,6 +1312,8 @@ class UnifiedConceptLM:
 
                 self._run_morphogenesis(x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
                                         growth_rounds=3, split_batch=4, em_iters=2, check=between_rounds)
+                self.races = self.races[-RACES_KEPT:]         # a long queue does not keep the history of every piece
+                self.growth_history = self.growth_history[-GROWTH_KEPT:]
             self._calibrate_cache(val_docs)
 
         self.read += len(ids)

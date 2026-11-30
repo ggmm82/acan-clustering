@@ -1,4 +1,5 @@
 """Tests for UnifiedConceptLM: multi-scale context, target-weighted EM, selective morphogenesis, and parity."""
+import math
 import unittest
 from unittest import mock
 
@@ -99,7 +100,60 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertNotIn('concetti', [race['choice'] for race in only_layers.races])
         self.assertNotIn('selective_split', [event['event'] for event in only_layers.growth_history])
 
-    def test_a_step_reports_the_piece_it_is_reading_while_it_reads_it(self):
+    def test_a_queue_with_no_ceiling_grows_where_the_form_says_zero(self):
+        """«0» nelle due voci della coda vuol dire nessun tetto: la crescita si ferma quando la gara sul testo mai letto
+        non vince più, non a un numero scelto nel modulo. Un tetto scritto vale, non scende mai sotto ciò che è già
+        appreso, e sopravvive a un salvataggio."""
+        none = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=0, growth=True,
+            limits=dict(max_concepts=0, max_layers=0), start=dict(dim=8, concepts=6), seed=0)
+        self.assertEqual(none.ceilings(), (math.inf, math.inf))
+        capped = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=0, growth=True,
+            limits=dict(max_concepts=256, max_layers=4), start=dict(dim=8, concepts=6), seed=0)
+        self.assertEqual(capped.ceilings(), (256.0, 4.0))
+        # Un progetto salvato con i suoi massimi li conserva; chiedendone zero la coda li toglie.
+        saved = from_checkpoint_arrays(capped.arrays())
+        self.assertEqual(saved.ceilings(), (256.0, 4.0))
+        saved.prepare_warm_start(growth=True, limits=dict(max_concepts=0, max_layers=0))
+        self.assertEqual(saved.ceilings(), (math.inf, math.inf))
+        # Il tetto non scende mai sotto la struttura già appresa, che altrimenti resterebbe ferma per finta.
+        saved.levels = [mock.Mock(k=400)]
+        saved.set_limits(dict(max_concepts=256, max_layers=1))
+        self.assertEqual(saved.ceilings(), (400.0, 1.0))
+
+    def test_a_queue_without_ceilings_grows_on_the_text_it_reads(self):
+        """Con la coda che non chiede tetti il passo di crescita arriva in fondo (il tetto infinito non è un numero da
+        confrontare con i concetti) e la rete cresce oltre ciò da cui è partita."""
+        train = _make_contextual_corpus(n_docs=150, seed=41)
+        val = _make_contextual_corpus(n_docs=50, seed=42)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=0, max_context=64, growth=True,
+            limits=dict(max_concepts=0, max_layers=0), start=dict(dim=8, concepts=4), seed=0)
+        model.decide_on = val
+        model.add(train, train, [val], lambda: None)
+        self.assertGreater(sum(model.concepts()), 4, 'senza tetto la rete cresce sul testo che legge')
+        self.assertTrue(model.races)
+        self.assertGreater(model.levels[0].k, 4)
+        self.assertLessEqual(len(model.races), 64)              # una coda lunga tiene le ultime gare, non tutte
+        self.assertLessEqual(len(model.growth_history), 256)
+
+    def test_a_growth_that_does_not_fit_the_memory_of_the_queue_is_refused(self):
+        """Il budget di memoria della coda si applica davvero: una crescita che non ci sta si rifiuta e il passo
+        continua a leggere invece di riempire la macchina a metà di un apprendimento lungo."""
+        train = _make_contextual_corpus(n_docs=150, seed=41)
+        val = _make_contextual_corpus(n_docs=50, seed=42)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=1, max_context=64, growth=True,
+            limits=dict(max_concepts=0, max_layers=0), start=dict(dim=8, concepts=4), seed=0)
+        model.decide_on = val
+        model.add(train, train, [val], lambda: None)
+        self.assertTrue(model.over_budget())
+        self.assertEqual([lvl.k for lvl in model.levels], [4])  # niente è cresciuto: non ci sta
+        self.assertEqual(model.races, [])
+        self.assertEqual(model.tokens, len(train))               # il testo si è letto lo stesso
+
+
         """A piece of a million tokens is minutes of counting: the queue hears how much of it has been read before its
         end, so the page moves between one step and the next instead of waiting for the whole piece."""
         stream = _make_contextual_corpus(n_docs=120, seed=31)
