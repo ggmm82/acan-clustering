@@ -70,9 +70,8 @@ def inside_figure(trace, uirevision=None):
     points = [point for point in trace if step < point[0] <= step + 1 or (point[0] == step and len(point) == 2)]
     if len(points) < 2:
         return None
-    names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'larghezza': 'Gara · il doppio della larghezza',
-             'strato': 'Gara · uno strato in più', 'concetti': 'Gara · concetti divisi in due',
-             'teste': 'Gara · il doppio delle teste'}
+    names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'strato': 'Morfogenesi · livello residuo',
+             'concetti': 'Morfogenesi · split selettivo concetti'}
     racing = any(len(point) > 2 for point in points)
     figure = go.Figure()
     lines = {}
@@ -81,7 +80,7 @@ def inside_figure(trace, uirevision=None):
         round_number = point[3] if len(point) > 3 else None
         lines.setdefault((kind, round_number), []).append(point)
     for (kind, round_number), line in lines.items():
-        label = names.get(kind, f'Gara · {kind}')
+        label = names.get(kind, 'Gara · una variante del passo')
         if round_number is not None:
             label = f'Tornata {round_number} · {label.removeprefix("Gara · ")}'
         figure.add_scatter(x=[100 * (point[0] - step) for point in line], y=[point[1] for point in line],
@@ -96,8 +95,8 @@ def inside_figure(trace, uirevision=None):
 
 layout = dbc.Container([
     html.H4('Il modello a concetti che scrive', className='mt-3'),
-    html.P("Gli stessi concetti della scheda Modello, applicati al testo: ogni posizione è una riga e il token successivo è il "
-           "target. Qui i concetti formano una rete che impara lungo il gradiente e cresce con il testo. Si usa in cinque passi, dall'alto in "
+    html.P("Gli stessi concetti della scheda Modello, applicati al testo in NumPy puro: ogni posizione è codificata come riga contestuale multi-scala (lag posizionali + EMA causali) e il token successivo è il "
+           "target dell'EM naturale supervisionato, con split/merge selettivo e memoria episodica. Si usa in cinque passi, dall'alto in "
            "basso: prepari i testi, crei la coda, la segui, provi e scarichi il modello, e se vuoi lo usi da altri programmi. "
            "Come funziona: schede Matematica e Informatica.", className='small'),
     dcc.Store(id='lm-workspace', storage_type='local'), dcc.Store(id='lm-state'),
@@ -230,7 +229,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo è letto da una rete di concetti a livelli: ogni posizione appartiene ai concetti di ogni livello, ciascun concetto aggiunge il suo contenuto, e la rete prevede il token che segue; concetti, livelli e punti di vista crescono con i dati.', className='small text-muted'),
+                html.P('Il testo è letto dal modello unificato a concetti: ogni posizione diventa una riga contestuale multi-scala, i livelli apprendono statistiche congiunte contesto+target con EM naturale supervisionato e crescono tramite split/merge selettivo e livelli residui calibrati con categorical_reading.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -817,7 +816,7 @@ def register(app):
             numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
         if shape:
             numbers.append(f"{shape['layers']} strati, {shape['dim']} numeri di stato, "
-                           + ', '.join(f'{g}×{k}' for g, k in shape['groups']) + ' concetti, '
+                           + ', '.join(f'{k:,}' for k in long_training.level_concepts(shape)) + ' concetti, '
                            + f"{shape['parameters']:,} parametri")
         head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
                 html.P(job['error'], className='text-danger') if job['error'] else None]

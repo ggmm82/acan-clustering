@@ -252,7 +252,7 @@ def create_app(root=None, token=None):
             raise KeyError(queue)
         last = max(members, key=lambda job: job['config']['series']['order'])
         base = {key: value for key, value in last['config'].items() if key not in ('series', 'corpus_id', 'name', 'warm_start')}
-        for key in ('concept_network_growth', 'concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts'):
+        for key in ('concept_network_growth', 'concept_max_layers', 'concept_max_concepts'):
             if key in payload and payload[key] is not None:
                 base[key] = payload[key]
         base['name'] = last['config']['name'].split(' · ')[0]
@@ -281,8 +281,7 @@ def create_app(root=None, token=None):
         members = [job for job in store.jobs(request.workspace) if (job['config'].get('series') or {}).get('id') == queue]
         if not members:
             raise KeyError(queue)
-        keys = ('concept_network_growth', 'concept_growth_kinds', 'concept_max_dim', 'concept_max_layers',
-                'concept_max_heads', 'concept_max_concepts', 'concept_split_usage', 'concept_layer_usage')
+        keys = ('concept_network_growth', 'concept_growth_kinds', 'concept_max_layers', 'concept_max_concepts')
         changed = []
         for job in members:
             if job['status'] == 'completed':

@@ -202,11 +202,11 @@ b,?,no
         self.assertEqual(xs, [0.0, 1.0, None, 5.2, 6.0])
         self.assertEqual(ys, [10.3, 6.1, None, 5.4, 5.3])
 
-        figure = inside_figure([[10.0, 6.0], [10.25, 5.9, 'larghezza', 1], [11., 5.8, 'larghezza', 1],
-                                [10.25, 5.7, 'larghezza', 2], [11., 5.6, 'larghezza', 2]])
+        figure = inside_figure([[10.0, 6.0], [10.25, 5.9, 'concetti', 1], [11., 5.8, 'concetti', 1],
+                                [10.25, 5.7, 'concetti', 2], [11., 5.6, 'concetti', 2]])
         rounds = [line for line in figure.data if line.name.startswith('Tornata')]
-        self.assertEqual([line.name for line in rounds], ['Tornata 1 · il doppio della larghezza',
-                                                        'Tornata 2 · il doppio della larghezza'])
+        self.assertEqual([line.name for line in rounds], ['Tornata 1 · Morfogenesi · split selettivo concetti',
+                                                          'Tornata 2 · Morfogenesi · split selettivo concetti'])
         self.assertEqual([list(line.x) for line in rounds], [[25., 100.], [25., 100.]])
 
     def test_lm_chart_explains_baseline_and_repeated_validation(self):
