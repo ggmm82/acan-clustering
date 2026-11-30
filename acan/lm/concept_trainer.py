@@ -1,8 +1,8 @@
-"""Train, validate and checkpoint the concept network of text (acan/lm/net_text.py) from the long queue.
+"""Train, validate and checkpoint the concept language model from the long queue.
 
-The generative model is the concept network: every position of the text belongs to concepts of every layer, each
-concept adds its content to the state, and the network predicts the next token; concepts, layers and points of view
-grow with the data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
+The generative model is the concept network: every position of the text belongs to concepts of every level, each
+concept adds its content to the state, and the network predicts the next token; concepts and levels grow with the
+data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
 """
 import json
 import math
@@ -14,6 +14,7 @@ import numpy as np
 
 from . import checkpoints
 from .corpus_data import PreparationPaused
+from .queue_options import growth_kinds
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -177,14 +178,20 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
 
 
 def apply_growth_options(model, config):
-    """The growth options of the queue, as they are now: whether it grows, which growths may race, the ceilings."""
+    """The growth options of the queue, as they are now: whether it grows, which growths may race, the ceilings.
+
+    The unified concept model knows two growths, its concepts and its layers: the names an older project used are
+    read as those two, so a saved project grows instead of staying still. The network of before still receives the
+    names as they are, for its own races."""
     model.growth = bool(config.get('concept_network_growth', True))
     kinds = config.get('concept_growth_kinds')
-    model.kinds_allowed = None if kinds is None else set(kinds)
-    model.split_usage = max(0, min(100, int(config.get('concept_split_usage') or 0)))
-    model.layer_usage = max(0, min(100, int(config.get('concept_layer_usage') or 0)))
-    model.limits = model._clean_limits(dict(max_dim=config.get('concept_max_dim'), max_layers=config.get('concept_max_layers'),
-                                            max_heads=config.get('concept_max_heads'), max_concepts=config.get('concept_max_concepts')))
+    ceilings = dict(max_layers=config.get('concept_max_layers'), max_concepts=config.get('concept_max_concepts'))
+    if hasattr(model, '_run_morphogenesis'):
+        model.kinds_allowed = set(growth_kinds(kinds))
+        model.set_limits(ceilings)                          # 0: nessun tetto, la crescita si ferma da sola
+    else:
+        model.kinds_allowed = None if kinds is None else set(kinds)
+        model.limits = model._clean_limits(ceilings)
 
 
 def answer_path(model, ids, produced, tokenizer, state):
@@ -220,7 +227,7 @@ def run_training(root, identifier, stop_event=None):
     from transformers import AutoTokenizer
     from .concept_lm import default_budget, load, save
     from .tokenizer import resolve
-    from .net_text import NetText
+    from .unified_concept_lm import UnifiedConceptLM
     from .corpus_data import Blocks, prepare
     from .retention import retain_with_milestones
     store = Store(root)
@@ -268,14 +275,12 @@ def run_training(root, identifier, stop_event=None):
         budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
         growth = bool(config.get('concept_network_growth', True))
-        limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
-                      max_layers=int(config.get('concept_max_layers') or 0),
-                      max_heads=int(config.get('concept_max_heads') or 0),
+        limits = dict(max_layers=int(config.get('concept_max_layers') or 0),
                       max_concepts=int(config.get('concept_max_concepts') or 0))
         if previous:
             model, state = load(previous, identity, budget)
             model.max_context = config.get('concept_context', 512)   # used if the scales are not learned yet
-            model.limits = model._clean_limits(limits)
+            model.set_limits(limits)
             with store.db() as db:
                 db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, state['step']))
         else:
@@ -289,27 +294,16 @@ def run_training(root, identifier, stop_event=None):
                 start.prepare_warm_start(growth=growth, limits=limits)
                 model = start
             else:
-                fixed_net = None
-                if not growth:
-                    fixed_net = {k: v for k, v in (
-                        ('dim', limits['max_dim']),
-                        ('layers', limits['max_layers']),
-                        ('heads', limits['max_heads']),
-                    ) if v > 0}
-                    if limits['max_concepts'] > 0:
-                        n_lvl = fixed_net.get('layers', NetText.NETWORK['layers'])
-                        k_max = limits['max_concepts']
-                        fixed_net['concepts'] = ([k_max] * n_lvl                 # every layer alike, as when it grows
-                                                 if n_lvl > 1 and k_max >= 4 else k_max)
-                    fixed_net = fixed_net or None
-                # the model of a text is the concept network alone: its concepts learned along the gradient
-                model = NetText(len(tokenizer), tokenizer.eos_token_id, budget,
-                                config.get('concept_context', 512),
-                                network=fixed_net, growth=growth, limits=limits,
-                                start=dict(dim=int(config.get('concept_start_dim') or 0),
-                                           layers=int(config.get('concept_start_layers') or 0),
-                                           heads=int(config.get('concept_start_heads') or 0),
-                                           concepts=int(config.get('concept_start_concepts') or 0)))
+                # Unified pure-NumPy concept model: multi-scale context encoder, target-weighted Natural-EM,
+                # hierarchical calibrated categorical_reading and selective local split/merge morphogenesis.
+                model = UnifiedConceptLM.for_queue(
+                    len(tokenizer), tokenizer.eos_token_id, budget,
+                    max_context=config.get('concept_context', 512),
+                    growth=growth, limits=limits,
+                    start=dict(layers=int(config.get('concept_start_layers') or 0),
+                               concepts=int(config.get('concept_start_concepts') or 0)),
+                    seed=int(config.get('seed', 42)),
+                )
             model.tail = np.empty(0, np.int64)                   # a new text starts with an empty prefix
             state = dict(step=0, tokens_trained=0, device=device, identity=identity, model_contract=contract(profile), profile=profile,
                          dataset={key: tokens[key] for key in ('tokens', 'documents', 'duplicates', 'sha256')},
@@ -333,15 +327,13 @@ def run_training(root, identifier, stop_event=None):
                 return
             target = state if dest is None else dest
             target['network_concepts'] = net.describe(docs, tokenizer.decode)
-            # The concepts every layer has in use and the gates of the layers, measured as the races measure them: the
-            # same count, on the piece learned, so the page shows what the next race will see
+            # The concepts every level has in use, measured as the races measure them: the same count, on the piece
+            # learned, so the page shows what the next race will see
             source = measurer if measurer is not None else model    # the copy that is learning has the count
-            used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
+            used = source.race_measures(net)[0] if hasattr(source, 'race_measures') else None
             if used is None:                                    # nothing learned yet: the concepts of the validation text
                 used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
-                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
             target['concepts_used'] = [round(u, 1) for u in used]
-            target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
 
         model.device = state['device'] = device
@@ -380,28 +372,36 @@ def run_training(root, identifier, stop_event=None):
             live_extra = {k: state[k] for k in ('network_graph', 'network_concepts') if k in state}
             last_live_graph = [0.]
 
-            def structure(phase, width, seconds, **facts):
-                live = dict(phase=phase, width=int(width), seconds=float(seconds),
-                            **facts)
+            def structure(phase, unused, seconds, **facts):
+                """What the step is doing, for the page. The model says how much of the piece it has read, how long it
+                has been counting and what it measured; the second argument stays for the network of before."""
+                live = dict(phase=phase, seconds=float(seconds), **facts)
                 now_mono = time.monotonic()
                 race_done = (facts.get('race_projection') is not None
                              and len(facts.get('race_scores') or ()) == facts.get('race_total'))
                 need_first = not (live_extra.get('network_graph') or {}).get('nodes')
+                time_to_draw = need_first or race_done or now_mono - last_live_graph[0] >= 20.
                 grower = getattr(updated, '_learner', None)
                 live_net = (grower.learner.network if grower is not None
                             and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0 else None)
-                if live_net is not None and (need_first or race_done or now_mono - last_live_graph[0] >= 20.):
+                if live_net is not None and time_to_draw:
                     refresh_graph(live_net.export(), live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
-                elif need_first and getattr(getattr(updated, 'model', None), 'net', None) is not None:
-                    refresh_graph(updated.model.net, live_extra, quick=True, measurer=updated)
-                    last_live_graph[0] = now_mono
+                elif time_to_draw:
+                    # The concept model of the queue is the network itself: the graph drawn inside the step comes from
+                    # the levels it is learning now, not only from the first one (which left the page frozen).
+                    live_model = getattr(getattr(updated, 'model', None), 'net', None)
+                    if live_model is not None:
+                        refresh_graph(live_model, live_extra, quick=True, measurer=updated)
+                        last_live_graph[0] = now_mono
                 store.update(identifier, progress=dict(state, **live_extra, structure=live, network_trace=list(updated.trace)))
 
             updated.report = structure
             if model.model is not None:
                 updated.model = copy(model.model)
                 updated.model.tables = dict(model.model.tables)
+                if getattr(updated.model, 'net', None) is model:
+                    updated.model.net = updated
             try:
                 with threadpool_limits(limits=threads):
                     updated.add(ids, train[:read], tune, check)
@@ -429,7 +429,7 @@ def run_training(root, identifier, stop_event=None):
             state.update(quantities(model, config))
             if getattr(model.model, 'net', None) is not None:
                 # What the concepts of the network hold, on validation text, for the page
-                refresh_graph(model.model.net)
+                refresh_graph(model.model.net, measurer=model)
                 state['network_stopped'] = bool(model.network_done)
             if last:
                 previous = save(root_checkpoints, model, state, identity)
@@ -446,7 +446,7 @@ def run_training(root, identifier, stop_event=None):
             model.judge(tune)
             state.update(quantities(model, config))
             if getattr(model.model, 'net', None) is not None:
-                refresh_graph(model.model.net)
+                refresh_graph(model.model.net, measurer=model)
                 state['network_stopped'] = bool(model.network_done)
             state['validation_nll'] = measure(model, judge, kinds, state)
             state['validation_perplexity'] = math.exp(state['validation_nll'])
