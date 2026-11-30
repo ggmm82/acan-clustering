@@ -1,5 +1,6 @@
 """A language model made of concepts, for transformers: AutoModelForCausalLM, generate and pipeline work as for any
-model. The network itself is computed with numpy (concept_net.py); torch only carries the results."""
+model. The network itself is computed with numpy (unified_concept_lm.py, the unified model of the queue; concept_net.py,
+the earlier one); torch only carries the results."""
 import numpy as np
 import torch
 from torch.nn import functional as F
@@ -15,19 +16,12 @@ class _Reader:
     """Reads a text one token at a time; the model's own words do not go into the memory of the document."""
 
     def __init__(self, net, eos, ids=()):
-        self._unified = isinstance(net, UnifiedConceptLM)
-        if self._unified:
-            self.cursor = net.prediction_cursor(np.asarray(ids, np.int64))
-        else:
-            self.cursor = net.cursor()
-            self.cursor.observe(int(eos))
-            if len(ids):
-                self.cursor.prefill(np.asarray(ids, np.int64))
+        self.cursor = net.cursor()
+        self.cursor.observe(int(eos))
+        if len(ids):
+            self.cursor.prefill(np.asarray(ids, np.int64))
 
     def observe(self, token, remember=True):
-        if self._unified:
-            self.cursor.observe(int(token), remember=remember)
-            return
         keys = len(self.cursor.keys)
         self.cursor.observe(int(token))
         if not remember and len(self.cursor.keys) > keys:
@@ -37,6 +31,21 @@ class _Reader:
         return self.cursor.distribution()
 
 
+class _UnifiedReader:
+    """The same reading on the unified concept model: its cursor already opens the document, and the words it writes
+    are read without entering the memory of that document."""
+
+    def __init__(self, net, ids=()):
+        self.net, self.cursor = net, net.prediction_cursor(ids)
+
+    def observe(self, token, remember=True):
+        if self.cursor is not None:
+            self.cursor.observe(int(token), remember=remember)
+
+    def distribution(self):
+        return self.net.unigram.copy() if self.cursor is None else self.cursor.distribution()
+
+
 class ConceptLMForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = ConceptLMConfig
     main_input_name = "input_ids"
@@ -44,6 +53,7 @@ class ConceptLMForCausalLM(PreTrainedModel, GenerationMixin):
     def __init__(self, config, net=None):
         super().__init__(config)
         self.net = net
+        self.unified = net is not None and hasattr(net, 'prediction_cursor')
         self.anchor = torch.nn.Parameter(torch.zeros(1), requires_grad=False)   # device and dtype for transformers
 
     def _init_weights(self, module):
@@ -57,7 +67,8 @@ class ConceptLMForCausalLM(PreTrainedModel, GenerationMixin):
         if config is None:
             config = ConceptLMConfig.from_pretrained(name, **hub)
         arrays = load_file(cached_file(name, "concepts.safetensors", **hub))
-        net = UnifiedConceptLM.from_arrays(arrays) if "unified_lm.config" in arrays else ConceptNet.from_arrays(arrays, "net.")
+        net = (UnifiedConceptLM.from_arrays(arrays) if "unified_lm.config" in arrays
+               else ConceptNet.from_arrays(arrays, "net."))
         model = cls(config, net)
         model.eval()
         return model
@@ -65,15 +76,16 @@ class ConceptLMForCausalLM(PreTrainedModel, GenerationMixin):
     def _reader(self, ids):
         ids = np.asarray(ids, np.int64)
         ends = np.flatnonzero(ids == self.config.eos_token_id)
-        return _Reader(self.net, self.config.eos_token_id, ids[int(ends[-1]) + 1:] if len(ends) else ids)
+        ids = ids[int(ends[-1]) + 1:] if len(ends) else ids
+        return _UnifiedReader(self.net, ids) if self.unified else _Reader(self.net, self.config.eos_token_id, ids)
 
     def _row(self, ids):
         """The probabilities of the next token after every position of a text."""
         out = np.empty((len(ids), self.config.vocab_size), np.float32)
-        reader = _Reader(self.net, self.config.eos_token_id)
+        reader = _UnifiedReader(self.net) if self.unified else _Reader(self.net, self.config.eos_token_id)
         for t, token in enumerate(ids):
             if token == self.config.eos_token_id:
-                reader = _Reader(self.net, self.config.eos_token_id)
+                reader = _UnifiedReader(self.net) if self.unified else _Reader(self.net, self.config.eos_token_id)
             else:
                 reader.observe(token)
             out[t] = reader.distribution()

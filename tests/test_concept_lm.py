@@ -148,7 +148,8 @@ class ConceptLongLearningTests(unittest.TestCase):
             hub = zipfile.ZipFile(export_huggingface(store, done, done['checkpoint']))
             names = set(hub.namelist())
             self.assertTrue({'README.md', 'config.json', 'generation_config.json', 'concepts.safetensors', 'tokenizer.json',
-                             'tokenizer_config.json', 'modeling_concept_lm.py', 'configuration_concept_lm.py', 'concept_net.py'} <= names)
+                             'tokenizer_config.json', 'modeling_concept_lm.py', 'configuration_concept_lm.py', 'concept_net.py',
+                             'unified_concept_lm.py'} <= names)
             texts = {name: hub.read(name).decode() for name in names if name.endswith(('.md', '.json', '.py')) and 'tokenizer' not in name}
             self.assertFalse([name for name, text in texts.items() if 'acan' in text.lower()])   # not called acan anywhere
             card = texts['README.md']
