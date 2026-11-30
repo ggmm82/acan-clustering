@@ -22,8 +22,9 @@ def export_bundle(store, job, name):
 
 CONCEPT_README = """Modello linguistico a concetti ACAN.
 
-concepts.safetensors   i parametri della rete a concetti (le voci net.*): i concetti dei token e di ogni strato,
-                       imparati col gradiente, e la memoria del documento. Tutto si legge con numpy, senza PyTorch.
+concepts.safetensors   le statistiche sufficienti del modello unificato a concetti (voci unified_lm.*):
+                       encoder contestuale multi-scala, concetti gerarchici appresi con EM naturale supervisionato
+                       e memoria episodica del documento. Tutto gira in NumPy puro, senza PyTorch.
                        (safetensors: un formato standard e sicuro per tabelle di numeri)
 tokenizer/             il tokenizer che trasforma il testo in token e viceversa
 scrivi.py              uno script pronto: carica il modello e scrive
@@ -275,7 +276,7 @@ def export_huggingface(store, job, name):
     if destination.exists():
         return destination
     model, state = load(snapshot)
-    net_config = dict(model.model.net.config, vocabulary=model.vocabulary)
+    net_config = dict((model.model.net.config if getattr(model, 'model', None) is not None else model.config), vocabulary=model.vocabulary)
     texts = queue_provenance(store, job)
     licence = weights_license(texts)
     test = test_error(store, job, model, directory/'tokenizer')
