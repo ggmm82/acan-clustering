@@ -93,6 +93,7 @@ class OpenAICompatibleTests(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(str(root/'tokenizer'), local_files_only=True)
         ids = tokenizer(chat_prompt('Ciao 3'))['input_ids']
         produced = model.generate(ids, 12, stop=set(stop_tokens(tokenizer)), temperature=0.)
+        self.assertTrue(produced, 'an answer cannot be empty: the markers of the turn are in stop')
         self.assertEqual(answer['choices'][0]['message']['content'], tokenizer.decode(produced, skip_special_tokens=True))
         self.assertEqual(answer['usage']['completion_tokens'], len(produced))
         self.assertEqual(answer['usage']['prompt_tokens'], len(ids))
