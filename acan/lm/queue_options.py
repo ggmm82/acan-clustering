@@ -1,10 +1,12 @@
 """The options of a queue of the concept network, checked before it starts (no hidden range)."""
 
 BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
+# A step is a piece of new text, and the page sees the step move only when the piece is read: a quarter of a million
+# tokens read in minutes, not a million read in a quarter of an hour.
 EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
            validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
-           concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,
+           concept_memory_mb=0,concept_piece=250_000,concept_context=512,concept_network_growth=True,
            concept_max_layers=0,concept_max_concepts=0,concept_start_layers=0,concept_start_concepts=0,
            concept_growth_kinds=['concetti','strato'])
 # Options of the earlier generative models and of the retired networks grafted into language models: accepted from

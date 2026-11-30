@@ -394,10 +394,15 @@ class ProgressPanelTest(unittest.TestCase):
         self.assertNotIn('lm-network-graph', str(concept_footprint_view(item)))
 
     def test_a_project_saved_with_the_growths_of_before_asks_for_the_ones_the_model_reads(self):
-        from acan.vis.long_training import GROWTH_KINDS, growth_kinds
+        # The names are read where the worker reads them, which is also the image without the page: no dash needed.
+        from acan.lm.queue_options import GROWTH_KINDS, growth_kinds
         self.assertEqual(GROWTH_KINDS, ('concetti', 'strato'))
         self.assertEqual(growth_kinds(['larghezza', 'teste']), ['concetti', 'strato'])   # nothing read: both
         self.assertEqual(growth_kinds(['concetti', 'larghezza', 'teste']), ['concetti'])
         self.assertEqual(growth_kinds(['strato', 'concetti']), ['strato', 'concetti'])
         self.assertEqual(growth_kinds(None), ['concetti', 'strato'])
         self.assertEqual(growth_kinds([]), ['concetti', 'strato'])
+        if UI:                                    # the form of the page asks for the same two growths, in the same words
+            from acan.vis.long_training import GROWTH_KINDS as form_kinds, growth_kinds as form_growths
+            self.assertEqual(form_kinds, GROWTH_KINDS)
+            self.assertEqual(form_growths(['larghezza', 'teste']), ['concetti', 'strato'])
