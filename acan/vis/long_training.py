@@ -30,8 +30,9 @@ def profile(cuda, size=None):
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
-                concept_max_dim=32, concept_max_layers=0, concept_max_heads=1, concept_max_concepts=0, concept_start_dim=32,
-                concept_start_layers=1, concept_start_heads=1, concept_start_concepts=32, concept_split_usage=90, concept_layer_usage=90)
+                concept_max_dim=32, concept_max_layers=4, concept_max_heads=1, concept_max_concepts=256, concept_start_dim=16,
+                concept_start_layers=1, concept_start_heads=1, concept_start_concepts=16, concept_split_usage=0, concept_layer_usage=0,
+                concept_growth_kinds=['concetti', 'strato'])
 
 
 def reading(progress):
@@ -917,24 +918,23 @@ layout = html.Div([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza iniziale'), dbc.Input(id='lm-long-start-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati iniziali'), dbc.Input(id='lm-long-start-layers', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste iniziali'), dbc.Input(id='lm-long-start-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali'), dbc.Input(id='lm-long-start-concepts', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali'), dbc.Input(id='lm-long-start-concepts', type='number', value=16, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-max-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-max-layers', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-max-layers', type='number', value=4, min=0, step=1)]), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
+                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=256, min=0, step=1)]), md=3, className='mb-1'),
              ], className='mb-1'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
-                                              dbc.Input(id='lm-long-split-usage', type='number', value=90, min=0, max=100, step=1),
+                                              dbc.Input(id='lm-long-split-usage', type='number', value=0, min=0, max=100, step=1),
                                               dbc.InputGroupText('%')]), md=6, className='mb-1'),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
-                                              dbc.Input(id='lm-long-layer-usage', type='number', value=90, min=0, max=100, step=1),
+                                              dbc.Input(id='lm-long-layer-usage', type='number', value=0, min=0, max=100, step=1),
                                               dbc.InputGroupText('% delle altre')]), md=6, className='mb-1')], className='mb-1'),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
-                        "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
-                        "i concetti iniziali sono quelli di ogni strato: tutti gli strati partono uguali e le gare decidono dove servono più concetti. "
-                        "Da lì la rete cresce se vince le gare, fino ai massimi. "
+                        "«0» = automatico (embedding 16, contesto multi-scala a 3 lag + 3 EMA, 16 concetti iniziali, fino a 4 livelli residui). "
+                        "Il modello unificato apprende in NumPy puro con EM naturale supervisionato, divide selettivamente solo i concetti ad alto errore predittivo e fonde quelli ridondanti. "
                         "Massimi: fin dove la rete può crescere; i valori proposti tengono il modello leggero, «0» = nessun limite. "
                         "Non ci sono altri limiti oltre a questi (con la crescita spenta, i massimi fissano la rete).",
                         className='text-muted d-block mb-2'),
@@ -959,9 +959,9 @@ layout = html.Div([
                         "che restano. Una crescita spenta non partecipa più alle gare; i massimi «0» non hanno tetto.",
                         className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-growth-on', value=True, label='Il grafo di concetti cresce con i dati', className='mb-1'),
-             dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['larghezza', 'strato', 'concetti', 'teste'],
-                           options=[dict(label='larghezza', value='larghezza'), dict(label='strato in più', value='strato'),
-                                    dict(label='concetti divisi', value='concetti'), dict(label='teste raddoppiate', value='teste')]),
+             dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['concetti', 'strato'],
+                           options=[dict(label='split selettivo concetti', value='concetti'), dict(label='livello residuo in più', value='strato'),
+                                    dict(label='larghezza (legacy)', value='larghezza'), dict(label='teste (legacy)', value='teste')]),
              dbc.Row([
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-growth-max-dim', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
                  dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-growth-max-layers', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
