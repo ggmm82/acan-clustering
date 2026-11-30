@@ -99,6 +99,68 @@ def _split_large_groups(classes, freq, limit):
     return group
 
 
+def _signed_eigenvectors(block):
+    """Eigenvectors with the largest-magnitude component of every column positive.
+
+    LAPACK is free to return either sign of an eigenvector, and the two differ between library
+    builds: the sign of a coordinate would then depend on the machine the model was trained on.
+    """
+    block = np.array(block, np.float64, copy=True)
+    for column in range(block.shape[1]):
+        vector = block[:, column]
+        pivot = int(np.argmax(np.abs(vector)))
+        if vector[pivot] < 0.0:
+            block[:, column] = -vector
+    return block
+
+
+def _subspace_basis(block):
+    """Orthonormal basis of ``span(block)`` built from the coordinate axes.
+
+    Inside a degenerate eigenspace the eigenvectors are defined up to a rotation, again chosen by
+    the library. Projecting the coordinate axes onto the subspace and orthonormalizing them gives a
+    basis that depends only on the subspace, hence only on the matrix.
+    """
+    projector = block @ block.T
+    width = projector.shape[0]
+    basis = []
+    for column in range(width):
+        vector = projector[:, column].copy()
+        for _ in range(2):                                   # twice against the rounding of the first pass
+            for known in basis:
+                vector -= float(known @ vector) * known
+        length = float(np.linalg.norm(vector))
+        if length > 1e-8:
+            basis.append(vector / length)
+            if len(basis) == block.shape[1]:
+                return np.stack(basis, axis=1)
+    return _signed_eigenvectors(block)
+
+
+def canonical_eigenbasis(matrix, tolerance=1e-9):
+    """Eigenvalues and eigenvectors of a symmetric matrix in a canonical, build-independent frame.
+
+    The token coordinates of ``build_token_space`` are a projection on the top eigenvectors of the
+    PPMI Gram matrix: the arbitrary sign of every eigenvector and the arbitrary rotation inside a
+    degenerate eigenspace would make them differ between LAPACK builds. Eigenvalues equal within
+    ``tolerance`` (relative to the largest one) form one degenerate eigenspace; every eigenvector is
+    returned with a fixed sign.
+    """
+    values, vectors = np.linalg.eigh(np.asarray(matrix, np.float64))
+    values, vectors = values[::-1], vectors[:, ::-1]
+    columns = []
+    scale = max(float(values[0]), 1e-30) if len(values) else 1.0
+    start = 0
+    while start < len(values):
+        stop = start + 1
+        while stop < len(values) and values[start] - values[stop] <= tolerance * scale:
+            stop += 1
+        block = vectors[:, start:stop]
+        columns.append(_subspace_basis(block) if stop - start > 1 else _signed_eigenvectors(block))
+        start = stop
+    return values, np.concatenate(columns, axis=1)
+
+
 def build_token_space(sample, vocabulary, embed_dim=16, eos=None, max_groups=None):
     """Discover distributional token embeddings and semantic lexical groups via PPMI-SVD + Fisher-EM."""
     sample = np.asarray(sample, np.int64)
@@ -134,9 +196,9 @@ def build_token_space(sample, vocabulary, embed_dim=16, eos=None, max_groups=Non
     denom = (cooc.sum(1, keepdims=True) + 1e-9) * (cooc.sum(0, keepdims=True) + 1e-9)
     ppmi = np.maximum(np.log((cooc * total) / denom + 1e-9), 0.0)
     ppmi /= np.maximum(np.linalg.norm(ppmi, axis=1, keepdims=True), 1e-6)
-    _, evecs = np.linalg.eigh(ppmi.T @ ppmi)
+    _, evecs = canonical_eigenbasis(ppmi.T @ ppmi)
     d_take = min(embed_dim, width)
-    coords = ppmi @ evecs[:, ::-1][:, :d_take]
+    coords = ppmi @ evecs[:, :d_take]
     if d_take < embed_dim:
         coords = np.concatenate([coords, np.zeros((vocabulary, embed_dim - d_take), np.float64)], axis=1)
 

@@ -2,7 +2,8 @@
 
 Runs two pure-NumPy benchmarks:
   1. Multi-scale contextual language task (local order + long-range topic + repeated entity).
-  2. Real Italian technical prose from ``acan/MODEL.md`` (85% train / 15% held-out test).
+  2. Real Italian technical prose: a snapshot of ``acan/MODEL.md`` frozen in ``scripts/corpus_italiano.txt``
+     (85% train / 15% held-out test), so that updating a score in the documentation cannot move the corpus.
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from pathlib import Path
 import numpy as np
 
 from acan.lm.unified_concept_lm import UnifiedConceptLM
+
+CORPUS = Path(__file__).resolve().parent / 'corpus_italiano.txt'    # the prose, frozen: see tokenize_italian_repo
 
 
 def make_multiscale_corpus(n_docs=240, seed=10):
@@ -32,8 +35,17 @@ def make_multiscale_corpus(n_docs=240, seed=10):
     return np.concatenate(docs)
 
 
-def tokenize_italian_repo(root: Path, max_vocab=512):
-    text = (root / 'acan' / 'MODEL.md').read_text(encoding='utf-8')
+def tokenize_italian_repo(max_vocab=512):
+    """Tokens of the Italian technical prose of ``acan/MODEL.md``, frozen in ``corpus_italiano.txt``.
+
+    The benchmark must not read the live documentation: every update of a score inside it would move the
+    corpus and the very number being documented. The snapshot is that documentation as it stood before this
+    section published its own scores (commit 07fcd04).
+    """
+    text = CORPUS.read_text(encoding='utf-8')
+    # Numeric literals collapse on one placeholder token, so the tables of measured accuracies that
+    # the prose carries cannot move the corpus either.
+    text = re.sub(r'\d+', '0', text)
     tokens = re.findall(r"[A-Za-zÀ-ÿ0-9_]+|[^\sA-Za-zÀ-ÿ0-9_]", text.lower())
     # Map frequent tokens to 1..max_vocab-1, rare to UNK=max_vocab-1, EOS=0
     vals, counts = np.unique(tokens, return_counts=True)
@@ -77,9 +89,8 @@ def run_benchmark():
     print(f'  Unified grown ({m_uni.concepts()}) NLL: {nll_uni_final:.4f} (PPL={np.exp(nll_uni_final):.2f}) [{elapsed1:.2f}s]')
     print(f'  Diagnostics                : {m_uni.diagnostics()}')
 
-    print('\n=== BENCHMARK 2: Real Italian Technical Prose (acan/MODEL.md, 85/15 split) ===')
-    root = Path(__file__).resolve().parents[1]
-    ids, vocab_size = tokenize_italian_repo(root, max_vocab=512)
+    print('\n=== BENCHMARK 2: Real Italian Technical Prose (acan/MODEL.md snapshot, 85/15 split) ===')
+    ids, vocab_size = tokenize_italian_repo(max_vocab=512)
     cut = int(len(ids) * 0.85)
     tr_it, va_it = ids[:cut], ids[cut:]
     t1 = time.monotonic()

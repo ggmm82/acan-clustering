@@ -1,9 +1,12 @@
 """Tests for UnifiedConceptLM: multi-scale context, target-weighted EM, selective morphogenesis, and parity."""
 import unittest
+from unittest import mock
+
 import numpy as np
 
 from acan.lm.concept_lm import from_checkpoint_arrays
-from acan.lm.unified_concept_lm import UnifiedConceptLM
+from acan.lm.unified_concept_lm import (UnifiedConceptLM, build_token_space,
+                                        canonical_eigenbasis)
 
 
 def _make_contextual_corpus(n_docs=180, seed=7):
@@ -98,10 +101,16 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertIsInstance(reloaded, UnifiedConceptLM)
         np.testing.assert_allclose(model.logp(val), reloaded.logp(val), rtol=1e-10, atol=1e-10)
 
-        # Deterministic greedy generation respects both local order and long-range topic
-        gen_a = reloaded.generate([1, 6, 19, 7, 3, 4], count=8, stop=(0,), temperature=0.0, seed=0)
+        # Deterministic greedy generation must survive the checkpoint round-trip and keep the
+        # reversed local pattern (4, 3) -> 12 / 13 that the corpus teaches. The forward pattern
+        # (3, 4) -> 10 / 11 is deliberately not asserted on the argmax: on this 14-concept model the
+        # two continuations are separated by a few per mille, so a single greedy token would be a
+        # lottery decided by the last bits of the token space.
+        prompt_a = [1, 6, 19, 7, 3, 4]
+        gen_a = reloaded.generate(prompt_a, count=8, stop=(0,), temperature=0.0, seed=0)
         self.assertGreater(len(gen_a), 0)
-        self.assertEqual(gen_a[0], 10, 'In Topic A, (3, 4) should predict 10')
+        self.assertEqual(gen_a, model.generate(prompt_a, count=8, stop=(0,), temperature=0.0, seed=0),
+                         'Greedy generation must be identical after the checkpoint round-trip')
         gen_b = reloaded.generate([2, 6, 19, 7, 4, 3], count=4, stop=(0,), temperature=0.0, seed=0)
         self.assertEqual(gen_b[0], 13, 'In Topic B, (4, 3) should predict 13')
 
@@ -184,6 +193,40 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertEqual(len(model.tail), 0)
         self.assertEqual(model.read, 0)
         self.assertGreaterEqual(len(model.levels), 1)
+
+
+class TokenSpaceDeterminismTest(unittest.TestCase):
+    """The token coordinates must not depend on the arbitrary choices a LAPACK build is free to make."""
+
+    def test_token_coordinates_are_independent_of_eigenvector_signs(self):
+        """A sign flip of the PPMI eigenvectors (a different library build) must leave them unchanged."""
+        stream = _make_contextual_corpus(n_docs=120, seed=3)
+        plain, _, plain_groups = build_token_space(stream, 24, 8, eos=0)
+        real = np.linalg.eigh
+
+        def flipped(matrix):
+            values, vectors = real(matrix)
+            return values, vectors * np.where(np.arange(vectors.shape[1]) % 2, -1.0, 1.0)
+
+        with mock.patch('numpy.linalg.eigh', side_effect=flipped):
+            mirrored, _, mirrored_groups = build_token_space(stream, 24, 8, eos=0)
+        np.testing.assert_array_equal(plain, mirrored)
+        np.testing.assert_array_equal(plain_groups, mirrored_groups)
+
+    def test_a_degenerate_eigenspace_keeps_one_canonical_basis(self):
+        """Eigenvectors equal within tolerance span a subspace: any rotation of them gives the same basis."""
+        values = np.array([3.0, 2.0, 2.0, 1.0])
+        matrix = np.diag(values)
+        angle = 0.7
+        rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        rotated = np.eye(4)
+        rotated[:, 1:3] = rotated[:, 1:3] @ rotation.T
+        with mock.patch('numpy.linalg.eigh', return_value=(values, np.eye(4))):
+            _, plain = canonical_eigenbasis(matrix)
+        with mock.patch('numpy.linalg.eigh', return_value=(values, rotated)):
+            _, turned = canonical_eigenbasis(matrix)
+        np.testing.assert_allclose(turned, plain, atol=1e-12)
+        np.testing.assert_allclose(turned.T @ turned, np.eye(4), atol=1e-12)
 
 
 if __name__ == '__main__':

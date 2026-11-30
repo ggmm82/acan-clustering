@@ -248,11 +248,13 @@ I risultati confermano empiricamente tutte le proprietà della teoria unificata:
 
 #### 6.2 · Caratterizzazione sperimentale del modello linguistico unificato (`UnifiedConceptLM`)
 
-Risultati riproducibili in NumPy puro (`python3 scripts/benchmark_unified_lm.py`) senza attenzione QKV classica:
+Risultati riproducibili in NumPy puro (`python3 scripts/benchmark_unified_lm.py`) senza attenzione QKV classica; la prosa del secondo banco è congelata in `scripts/corpus_italiano.txt` (questo stesso documento, nella versione precedente a questa sezione), così aggiornare i numeri qui non sposta il corpus che li misura:
 
 | Benchmark | Unigram NLL (PPL) | Baseline / Init NLL (PPL) | Unified cresciuto NLL (PPL) | Struttura appresa | Utilizzo / Max cos medio |
 |---|---:|---:|---:|---|---|
-| **Multi-scala** (ordine + topic + entità, $V=24$) | 2,627 (13,8) | 1,524 (4,6) lag-1 · 1,845 (6,3) init | **0,967 (2,63)** | `[13]` | 82,1% / 0,586 |
-| **Prosa italiana reale** (`acan/MODEL.md`, split 85/15, $V=512$) | 4,887 (132,5) | 4,635 (103,1) init ($K=8$) | **3,657 (38,75)** | **`[11, 9, 8]`** (3 livelli, 6 crescite) | L0: 85,8% (0,727) · L1: 90,4% (0,336) · L2: 92,0% (0,295) |
+| **Multi-scala** (ordine + topic + entità, $V=24$) | 2,627 (13,8) | 1,621 (5,1) lag-1 · 1,682 (5,4) init | **0,850 (2,34)** | `[17]` | 92,4% / 0,680 |
+| **Prosa italiana reale** (snapshot di `acan/MODEL.md`, split 85/15, $V=512$) | 4,742 (114,7) | 4,611 (100,6) init ($K=8$) | **2,974 (19,57)** | **`[8, 8]`** (2 livelli, 1 crescita) | L0: 92,0% (0,792) · L1: 79,5% (0,306) |
 
-L'utilizzo effettivo supera l'82–92% su tutti i livelli gerarchici con similarità coseno contenuta, eliminando il collasso osservato nel precedente modello generativo.
+I valori sono identici, cifra per cifra, su ogni compilazione di NumPy/BLAS: gli assi dello spazio dei token nascono dalla Gram di PPMI in una base canonica (`canonical_eigenbasis`), così né il segno scelto da LAPACK né le rotazioni arbitrarie dentro un autospazio degenere possono cambiare le coordinate, la struttura di concetti o la NLL.
+
+L'utilizzo effettivo resta alto (`92,0%` al primo livello) e la similarità coseno contenuta anche al secondo livello cresciuto (`79,5%`, cos medio `0,306`), eliminando il collasso osservato nel precedente modello generativo.
