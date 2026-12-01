@@ -46,6 +46,11 @@ cookie is marked Secure in this deployment, so use HTTPS.
 
 ## Operations
 
+- The worker learns one piece of text per step. Its size is capped by the worker's
+  memory (about 3.5 kB per token, measured), so the default million-token step
+  becomes shorter on a small worker instead of exhausting it: raise
+  `ACAN_LM_MEMORY` to learn bigger pieces per step. The tokens read in total, and
+  therefore what the model learns, do not change.
 - The default limit is 1 GiB RAM and two CPU cores, with a 256 MiB temporary
   filesystem. Start with small datasets. Increase resource limits only after
   checking the VPS capacity alongside RigHaven and other applications.

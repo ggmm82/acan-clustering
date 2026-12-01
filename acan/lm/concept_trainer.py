@@ -14,6 +14,7 @@ import numpy as np
 
 from . import checkpoints
 from .corpus_data import PreparationPaused
+from .queue_options import piece_tokens
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -29,13 +30,6 @@ def contract(profile=PROFILE):
 
 def training_contract(config):
     return contract(config['routing_profile'])
-
-
-
-
-def piece_tokens(config):
-    """Tokens read by one step."""
-    return int(config.get('concept_piece', 1_000_000))
 
 
 def previous_checkpoint(store, job):
@@ -220,7 +214,7 @@ def run_training(root, identifier, stop_event=None):
     from transformers import AutoTokenizer
     from .concept_lm import default_budget, load, save
     from .tokenizer import resolve
-    from .net_text import NetText
+    from .unified_concept_lm import UnifiedConceptLM
     from .corpus_data import Blocks, prepare
     from .retention import retain_with_milestones
     store = Store(root)
@@ -253,7 +247,8 @@ def run_training(root, identifier, stop_event=None):
         check()
         blocks = Blocks(directory, config['sequence_length'], config['seed'], config['validation_batches'])
         train = blocks.tokens['train']
-        piece = piece_tokens(config)
+        budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
+        piece = piece_tokens(config, budget)
         share = min(config.get('passes') or 1., 1.)              # counting a text twice teaches nothing new
         read = math.ceil(len(train)*share)
         steps = max(1, math.ceil(read/piece))
@@ -265,7 +260,6 @@ def run_training(root, identifier, stop_event=None):
         root_checkpoints = directory/'checkpoints'
         root_checkpoints.mkdir(exist_ok=True)
         previous = checkpoints.for_resume(root_checkpoints, identity, job['checkpoint'], job['progress'].get('step', 0))
-        budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
         growth = bool(config.get('concept_network_growth', True))
         limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
@@ -289,27 +283,18 @@ def run_training(root, identifier, stop_event=None):
                 start.prepare_warm_start(growth=growth, limits=limits)
                 model = start
             else:
-                fixed_net = None
-                if not growth:
-                    fixed_net = {k: v for k, v in (
-                        ('dim', limits['max_dim']),
-                        ('layers', limits['max_layers']),
-                        ('heads', limits['max_heads']),
-                    ) if v > 0}
-                    if limits['max_concepts'] > 0:
-                        n_lvl = fixed_net.get('layers', NetText.NETWORK['layers'])
-                        k_max = limits['max_concepts']
-                        fixed_net['concepts'] = ([k_max] * n_lvl                 # every layer alike, as when it grows
-                                                 if n_lvl > 1 and k_max >= 4 else k_max)
-                    fixed_net = fixed_net or None
-                # the model of a text is the concept network alone: its concepts learned along the gradient
-                model = NetText(len(tokenizer), tokenizer.eos_token_id, budget,
-                                config.get('concept_context', 512),
-                                network=fixed_net, growth=growth, limits=limits,
-                                start=dict(dim=int(config.get('concept_start_dim') or 0),
-                                           layers=int(config.get('concept_start_layers') or 0),
-                                           heads=int(config.get('concept_start_heads') or 0),
-                                           concepts=int(config.get('concept_start_concepts') or 0)))
+                # Unified pure-NumPy concept model: multi-scale context encoder, target-weighted Natural-EM,
+                # hierarchical calibrated categorical_reading and selective local split/merge morphogenesis.
+                model = UnifiedConceptLM.for_queue(
+                    len(tokenizer), tokenizer.eos_token_id, budget,
+                    max_context=config.get('concept_context', 512),
+                    growth=growth, limits=limits,
+                    start=dict(dim=int(config.get('concept_start_dim') or 0),
+                               layers=int(config.get('concept_start_layers') or 0),
+                               heads=int(config.get('concept_start_heads') or 0),
+                               concepts=int(config.get('concept_start_concepts') or 0)),
+                    seed=int(config.get('seed', 42)),
+                )
             model.tail = np.empty(0, np.int64)                   # a new text starts with an empty prefix
             state = dict(step=0, tokens_trained=0, device=device, identity=identity, model_contract=contract(profile), profile=profile,
                          dataset={key: tokens[key] for key in ('tokens', 'documents', 'duplicates', 'sha256')},
@@ -339,7 +324,7 @@ def run_training(root, identifier, stop_event=None):
             used, gates = source.race_measures(net) if hasattr(source, 'race_measures') else (None, None)
             if used is None:                                    # nothing learned yet: the concepts of the validation text
                 used = [sum(layer['in_use']) / max(len(layer['in_use']), 1) for layer in target['network_concepts']]
-                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)]
+                gates = [float(np.abs(net.p[f'layers.{i}.gate']).mean()) for i in range(net.layers)] if hasattr(net, 'p') else [1.0] * len(used)
             target['concepts_used'] = [round(u, 1) for u in used]
             target['layer_gates'] = [round(g, 3) for g in gates]
             target['network_graph'] = net.graph(docs, tokenizer.decode)
@@ -402,6 +387,8 @@ def run_training(root, identifier, stop_event=None):
             if model.model is not None:
                 updated.model = copy(model.model)
                 updated.model.tables = dict(model.model.tables)
+                if getattr(updated.model, 'net', None) is model:
+                    updated.model.net = updated
             try:
                 with threadpool_limits(limits=threads):
                     updated.add(ids, train[:read], tune, check)
