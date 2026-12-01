@@ -71,7 +71,7 @@ def inside_figure(trace, uirevision=None):
     if len(points) < 2:
         return None
     names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'larghezza': 'Gara · il doppio della larghezza',
-             'strato': 'Gara · uno strato in più', 'concetti': 'Gara · concetti divisi in due',
+             'strato': 'Morfogenesi · livello residuo', 'concetti': 'Morfogenesi · split selettivo concetti',
              'teste': 'Gara · il doppio delle teste'}
     racing = any(len(point) > 2 for point in points)
     figure = go.Figure()
@@ -96,8 +96,8 @@ def inside_figure(trace, uirevision=None):
 
 layout = dbc.Container([
     html.H4('Il modello a concetti che scrive', className='mt-3'),
-    html.P("Gli stessi concetti della scheda Modello, applicati al testo: ogni posizione è una riga e il token successivo è il "
-           "target. Qui i concetti formano una rete che impara lungo il gradiente e cresce con il testo. Si usa in cinque passi, dall'alto in "
+    html.P("Gli stessi concetti della scheda Modello, applicati al testo in NumPy puro: ogni posizione è codificata come riga contestuale multi-scala (lag posizionali + EMA causali) e il token successivo è il "
+           "target dell'EM naturale supervisionato, con split/merge selettivo e memoria episodica. Si usa in cinque passi, dall'alto in "
            "basso: prepari i testi, crei la coda, la segui, provi e scarichi il modello, e se vuoi lo usi da altri programmi. "
            "Come funziona: schede Matematica e Informatica.", className='small'),
     dcc.Store(id='lm-workspace', storage_type='local'), dcc.Store(id='lm-state'),
@@ -230,7 +230,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo è letto da una rete di concetti a livelli: ogni posizione appartiene ai concetti di ogni livello, ciascun concetto aggiunge il suo contenuto, e la rete prevede il token che segue; concetti, livelli e punti di vista crescono con i dati.', className='small text-muted'),
+                html.P('Il testo è letto dal modello unificato a concetti: ogni posizione diventa una riga contestuale multi-scala, i livelli apprendono statistiche congiunte contesto+target con EM naturale supervisionato e crescono tramite split/merge selettivo e livelli residui calibrati con categorical_reading.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -779,6 +779,7 @@ def register(app):
                 continue
             if metrics.get(key) is not None:
                 detail.append(html.P(f"{label}: {metrics[key]:,.5g}"))
+        piece = job['config'].get('concept_piece', 1_000_000)
         validation = metrics.get('validation_nll')
         if validation is not None and baseline is not None:
             best = protected.get('validation_nll') if protected else None
@@ -788,7 +789,7 @@ def register(app):
             parts.append(f'prima di leggere questo testo {baseline:.3f}')
             if validation > baseline:
                 parts.append('ancora peggiore di prima di leggerlo')
-            detail.append(dbc.Alert('; '.join(parts)+'. Ogni passo legge un milione di token del testo; l\'errore è misurato sul '
+            detail.append(dbc.Alert('; '.join(parts)+f'. Ogni passo legge fino a {piece:,} token del testo; l\'errore è misurato sul '
                                     'testo di validazione, che la rete non usa mai per imparare.', color='info'))
             if best is not None and validation > best + .05:
                 detail.append(dbc.Alert(f'La validazione è risalita di {validation-best:.3f} rispetto al migliore mentre il training continua a scendere: '
@@ -804,7 +805,7 @@ def register(app):
         if metrics.get('gradient_norm') is not None:
             detail.append(html.P(f"Ampiezza dell'ultima correzione (norma del gradiente): {metrics['gradient_norm']:.5g}"))
         last_step = max((s['step'] for s in job['snapshots']), default=0)
-        detail.append(html.P(f'Un passo conta un milione di token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
+        detail.append(html.P(f'Un passo legge fino a {piece:,} token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
         available = [dict(label=("Migliore conservato · " if s.get('best') else "")+f"Passo {s['step']}"+(f" · validazione {s['validation_nll']:.3f}" if s.get('validation_nll') is not None else ""), value=s['name']) for s in job['snapshots']]
         selected_snapshot = checkpoint if checkpoint in {s['value'] for s in available} else available[0]['value'] if available else None
         # The concept model: the main numbers as tiles, its concept graph directly visible, everything else folded.

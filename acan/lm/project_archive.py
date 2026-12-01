@@ -220,7 +220,8 @@ def _register(store, owner, folder, data):
         if state['step'] != manifest['step'] or not 0 <= state['step'] <= config['total_steps']:
             raise ValueError('Passo del checkpoint non valido.')
         with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
-            if 'net_text' not in model.keys():
+            # the concept network of text, or the unified concept LM that took its place
+            if not {'net_text', 'unified_lm.config'} & set(model.keys()):
                 raise ValueError('Checkpoint della rete a concetti non valido.')
         state['identity'] = new_identity
         state.pop('structure', None)
