@@ -252,7 +252,7 @@ Risultati riproducibili in NumPy puro (`python3 scripts/benchmark_unified_lm.py`
 
 | Benchmark | Unigram NLL (PPL) | Baseline / Init NLL (PPL) | Unified cresciuto NLL (PPL) | Struttura appresa | Utilizzo / Max cos medio |
 |---|---:|---:|---:|---|---|
-| **Multi-scala** (ordine + topic + entità, $V=24$) | 2,627 (13,8) | 1,524 (4,6) lag-1 · 1,845 (6,3) init | **0,967 (2,63)** | `[13]` | 82,1% / 0,586 |
-| **Prosa italiana reale** (`acan/MODEL.md`, split 85/15, $V=512$) | 4,887 (132,5) | 4,635 (103,1) init ($K=8$) | **3,657 (38,75)** | **`[11, 9, 8]`** (3 livelli, 6 crescite) | L0: 85,8% (0,727) · L1: 90,4% (0,336) · L2: 92,0% (0,295) |
+| **Multi-scala** (ordine + topic + entità, $V=24$) | 2,627 (13,8) | 1,596 (4,9) lag-1 · 2,071 (7,9) init | **0,572 (1,77)** | **`[12, 25]`** (2 livelli) | L0: 82,5% (0,447) · L1: 87,5% (0,477) |
+| **Prosa italiana reale** (`acan/MODEL.md`, split 85/15, $V=512$) | 5,132 (169,3) | 5,073 (159,6) init ($K=8$) | **3,587 (36,13)** | **`[10, 20, 20]`** (3 livelli, 6 crescite) | L0: 94,2% (0,542) · L1: 89,5% (0,389) · L2: 76,7% (0,427) |
 
-L'utilizzo effettivo supera l'82–92% su tutti i livelli gerarchici con similarità coseno contenuta, eliminando il collasso osservato nel precedente modello generativo.
+L'utilizzo effettivo supera il 76–94% su tutti i livelli gerarchici con similarità coseno contenuta, eliminando il collasso e mantenendo il modello compatto in pochi megabyte senza tabelle hash di n-grammi grezzi.

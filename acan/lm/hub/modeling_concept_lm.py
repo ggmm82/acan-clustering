@@ -13,10 +13,8 @@ from .unified_concept_lm import UnifiedConceptLM
 # the modules this file imports, and then reads the imports of those copies from the cache itself: the folder of the Hub
 # must therefore carry them beside this file, or the model would not load with numpy alone.
 from .concept_algebra import natural_em_step
-from .category_table import Table
-from .conditional import calibrated_weights
 
-CODE_DEPENDENCIES = (natural_em_step, Table, calibrated_weights)
+CODE_DEPENDENCIES = (natural_em_step,)
 
 
 class _Reader:

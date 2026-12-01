@@ -119,24 +119,11 @@ def hub_code_files():
         return re.sub(r"\bACAN('s)?\b", 'the model', text)
 
     algebra = neutral((here.parent/'concept_algebra.py').read_text(encoding='utf-8'))
-    cat_table = neutral((here.parent/'core'/'category_table.py').read_text(encoding='utf-8'))
-    cond = (here.parent/'core'/'conditional.py').read_text(encoding='utf-8')
-    cond = cond.replace('from acan.concept_algebra import', 'from .concept_algebra import')
-    # The pairs module serves the proposal of subconcepts, which the exported model never calls: its names become
-    # placeholders, so that the folder of the Hub carries the calibrated weights alone.
-    cond = cond.replace('from .category_pairs import PairColumns', 'PairColumns = type("PairColumns", (), {})')
-    cond = cond.replace('from .category_pairs import CategoryPairs, category_rows, judged_subconcepts',
-                        'CategoryPairs = type("CategoryPairs", (), {}); '
-                        'category_rows = judged_subconcepts = lambda *args, **kwargs: None')
     unified = (here/'unified_concept_lm.py').read_text(encoding='utf-8')
     unified = unified.replace('from acan.concept_algebra import', 'from .concept_algebra import')
-    unified = unified.replace('from acan.core.category_table import', 'from .category_table import')
-    unified = unified.replace('from acan.core.conditional import', 'from .conditional import')
     return {'configuration_concept_lm.py': (here/'hub'/'configuration_concept_lm.py').read_bytes(),
             'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes(),
             'concept_algebra.py': algebra.encode(),
-            'category_table.py': cat_table.encode(),
-            'conditional.py': neutral(cond).encode(),
             'unified_concept_lm.py': neutral(unified).encode(),
             'concept_net.py': neutral((here/'concept_net.py').read_text(encoding='utf-8')).encode()}
 

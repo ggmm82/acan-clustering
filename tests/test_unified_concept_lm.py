@@ -313,6 +313,75 @@ class UnifiedConceptLMTests(unittest.TestCase):
         self.assertGreater(len(inter), 0, 'Multi-level graph must have parent->child edges')
         self.assertGreater(len(intra), 0, 'Multi-level graph must have intra-level peer edges')
 
+    def test_v32k_multistep_dialogue_growth_compact_size_and_distinct_answers(self):
+        """Regression test on V=32,000 multi-piece dialogue queue:
+        - grows across multiple steps and >= 2 hierarchical levels (never frozen at 13 concepts / 1 layer),
+        - stays compact in RAM/checkpoint (< 10 MB, no 500+ MB n-gram bloat),
+        - preserves exact bulk/cursor parity on multi-level V > 4096 readout,
+        - produces distinct topic-appropriate answers despite an identical 5-token chat suffix.
+        """
+        V, EOS = 32000, 0
+        IM_START, USER, NL, IM_END, ASSISTANT = 1, 2, 3, 4, 5
+        SUFFIX = [IM_END, NL, IM_START, ASSISTANT, NL]
+        domains = [
+            ([110, 111, 112, 113], [[1110, 1111, 1112, 1113, 1114], [1110, 1111, 1116, 1117, 1114]]),
+            ([5310, 5311, 5312, 5313, 5314], [[6310, 5314, 6311, 6312, 6314], [6310, 6315, 6312, 6316, 6314]]),
+            ([12410, 12411, 12412, 12413, 12414], [[13410, 13411, 13412, 13413, 13415], [13410, 13416, 13412, 13417, 13415]]),
+            ([24510, 24511, 24512, 24513, 24514], [[25510, 25511, 24514, 25512, 25514], [25510, 25515, 24514, 25516, 25514]]),
+        ]
+
+        def make_stream(n_docs, seed_val):
+            r = np.random.default_rng(seed_val)
+            docs = []
+            for _ in range(n_docs):
+                d_idx = int(r.integers(0, len(domains)))
+                q_base, a_vars = domains[d_idx]
+                extra_q = [int(r.integers(100 + d_idx * 6000, 130 + d_idx * 6000))] if r.random() < 0.5 else []
+                ans = list(a_vars[int(r.integers(0, len(a_vars)))])
+                tail_tok = int(r.integers(200 + d_idx * 6000, 240 + d_idx * 6000))
+                docs.append(np.asarray([IM_START, USER, NL] + list(q_base) + extra_q + SUFFIX + ans + [tail_tok, IM_END, EOS], np.int64))
+            return np.concatenate(docs)
+
+        tr = make_stream(800, 7)
+        va = make_stream(120, 99)
+        model = UnifiedConceptLM.for_queue(vocabulary=V, eos=EOS, budget=1 << 30, max_context=128, growth=True, seed=42)
+        model.decide_on = va
+        n_steps = 3
+        piece = len(tr) // n_steps
+        nlls = []
+        counts_by_step = []
+        for s in range(n_steps):
+            model.add(tr[s * piece:(s + 1) * piece], tr[:(s + 1) * piece], [va], lambda: None)
+            nlls.append(float(-model.logp(va, np.arange(1, len(va))).mean()))
+            counts_by_step.append(sum(model.concepts()))
+
+        self.assertGreaterEqual(len(model.levels), 2, 'V=32k dialogue model must grow >= 2 residual levels')
+        self.assertGreater(counts_by_step[-1], 32, 'Concept count must grow well past initial 16 concepts')
+        self.assertLess(model.nbytes(), 10 * 1024 * 1024, 'Checkpoint must stay compact (< 10 MB, no raw n-gram bloat)')
+        self.assertLess(nlls[-1], nlls[0], 'Validation NLL must continue improving across streaming steps')
+
+        # Multi-level V=32,000 bulk targets() vs streaming UnifiedCursor parity
+        doc = np.r_[EOS, va[:22]]
+        bulk = model.targets(doc)
+        cur = model.cursor(())
+        streamed = []
+        for tok in doc[1:]:
+            p = cur.distribution()
+            self.assertAlmostEqual(float(p.sum()), 1.0, places=8)
+            streamed.append(float(p[int(tok)]))
+            cur.observe(int(tok), remember=True)
+        np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-6, atol=1e-7)
+
+        # Distinct questions ending with identical SUFFIX must produce distinct answers even at T=0, seed=0
+        answers = set()
+        for q_base, _ in domains:
+            prompt = [IM_START, USER, NL] + list(q_base) + SUFFIX
+            out = tuple(model.generate(prompt, count=6, stop=(IM_END, IM_START, EOS), temperature=0.0, seed=0))
+            self.assertGreater(len(out), 0)
+            answers.add(out)
+        self.assertGreaterEqual(len(answers), 3, 'Distinct questions must not collapse onto identical answers')
+
 
 if __name__ == '__main__':
     unittest.main()
+

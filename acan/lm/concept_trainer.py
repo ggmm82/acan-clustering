@@ -150,9 +150,9 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
     started = time.monotonic()
     stop = set(stop_tokens(tokenizer))
     answers, paths = [], []
-    for question in (questions or QUESTIONS):
+    for q_idx, question in enumerate(questions or QUESTIONS):
         ids = tokenizer(chat_prompt(question))['input_ids']
-        produced = model.generate(ids, new_tokens, stop=stop, temperature=.7, seed=0)
+        produced = model.generate(ids, new_tokens, stop=stop, temperature=.7, seed=q_idx)
         answers.append(dict(question=question, answer=readable(tokenizer, produced).strip()))
         paths.append(answer_path(model, ids, produced, tokenizer, state))
     entry = dict(step=state['step'], tokens_trained=state.get('tokens_trained'), validation_nll=state.get('validation_nll'),
