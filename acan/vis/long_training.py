@@ -13,6 +13,13 @@ import dash_bootstrap_components as dbc
 
 
 
+from acan.lm.queue_options import piece_tokens
+
+
+def _effective_piece(config, progress=None):
+    return piece_tokens(config, (progress or {}).get('budget_bytes'))
+
+
 def backend(*args, **kwargs):
     """The generative tab's connection to the worker (looked up at call time, so tests can replace it)."""
     from . import generative
@@ -30,8 +37,9 @@ def profile(cuda, size=None):
     return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
-                concept_max_dim=32, concept_max_layers=0, concept_max_heads=1, concept_max_concepts=0, concept_start_dim=32,
-                concept_start_layers=1, concept_start_heads=1, concept_start_concepts=32, concept_split_usage=90, concept_layer_usage=90)
+                concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
+                concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
+                concept_growth_kinds=['concetti', 'strato'])
 
 
 def reading(progress):
@@ -340,12 +348,12 @@ def _by_kind(by_kind):
 
 def _concepts_used_tile(used, shape, threshold=0):
     """How many of its concepts each layer has in use (a concept counts when it holds at least a tenth of the share
-    of a fair split, as the race of the concepts counts them), mean over the heads."""
+    of a fair split, as the race of the concepts counts them)."""
     if not used:
-        return _tile('Concetti usati', '—', 'si conta sul pezzo imparato, come la gara')
+        return _tile('Concetti usati', '—', 'si conta sul pezzo in corso, strato per strato')
     have = [concepts for _, concepts in (shape or {}).get('groups', [])]
     parts = [f'{u:.0f} di {have[i]}' if i < len(have) else f'{u:.0f}' for i, u in enumerate(used)]
-    note = 'concetti in uso per testa, strato per strato, contati come la gara sullo stesso testo'
+    note = 'concetti attivi per livello, strato per strato (almeno un decimo della quota uniforme)'
     if threshold and have:
         racing = [i + 1 for i, u in enumerate(used) if i < len(have) and u >= threshold / 100 * have[i]]
         note += (f' · la gara dei concetti parte dal {threshold}%: '
@@ -354,11 +362,10 @@ def _concepts_used_tile(used, shape, threshold=0):
 
 
 def _layers_tile(gates, threshold=0):
-    """How open the gate of every layer is (the gradient opens the gate of a layer that helps), and whether the last
-    one works enough for the race of one more layer."""
+    """Effective utilization / gate openness of every layer, and whether the last layer qualifies for depth growth."""
     if not gates:
-        return _tile('Strati', '—', 'le porte degli strati, al prossimo salvataggio')
-    note = 'porta di ogni strato: aperta = lo strato lavora'
+        return _tile('Strati', '—', 'copertura effettiva dei livelli, aggiornata mentre impara')
+    note = 'utilizzo effettivo di ogni livello (1.00 = piena copertura dei concetti)'
     if len(gates) > 1:
         before = sum(gates[:-1]) / len(gates[:-1])
         share = 100 * gates[-1] / before if before > 0 else 100.
@@ -370,7 +377,7 @@ def _layers_tile(gates, threshold=0):
 
 def _network_details(shape):
     groups = ', '.join(f'{heads}×{concepts}' for heads, concepts in shape['groups'])
-    return f"{shape['dim']} numeri di stato · {groups} (teste × concetti per testa, per strato) · {shape['parameters']:,} parametri"
+    return f"{shape['dim']} numeri di stato · {groups} (viste × concetti per livello) · {shape['parameters']:,} parametri"
 
 
 def _race_live(network):
@@ -420,15 +427,19 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
     step, total = progress.get('step', 0), config.get('total_steps') or 0
     ready = bool(reading(progress))
     speed = progress.get('tokens_per_second')
-    piece = config.get('concept_piece', 1_000_000)
-    remaining = (total-step)*piece/speed if speed and ready and status not in ('completed',) else None
-    share = 100*step/max(total, 1) if ready else 0
-    error, before = progress.get('validation_nll'), progress.get('baseline_nll')
-    perplexity = progress.get('validation_perplexity')
-    when = lambda seconds: '—' if seconds is None else f'{seconds/3600:,.1f} ore' if seconds > 3600 else f'{max(seconds, 0)/60:,.0f} minuti'
+    piece = _effective_piece(config, progress)
     structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
     learning = structure if ready and step == 0 else None
     network = structure if structure.get('phase') == 'network' else None
+    live_speed = speed or (network.get('speed') if network and network.get('speed') else None)
+    sub_part = (min(1., max(0., network.get('done', 0) / max(network.get('piece') or piece, 1)))
+                if network and ('done' in network) else 0.)
+    eff_step = min(float(total), step + sub_part) if total else float(step)
+    remaining = max(0., total - eff_step) * piece / live_speed if live_speed and ready and status not in ('completed',) else None
+    share = 100 * eff_step / max(total, 1) if ready else 0
+    error, before = progress.get('validation_nll'), progress.get('baseline_nll')
+    perplexity = progress.get('validation_perplexity')
+    when = lambda seconds: '—' if seconds is None else f'{seconds/3600:,.1f} ore' if seconds > 3600 else f'{max(seconds, 0)/60:,.0f} minuti'
     shape = (network or {}).get('network') or progress.get('network')
     size = shape.get('bytes', progress.get('statistics_bytes')) if shape else None
     if learning and learning.get('phase') not in ('done', 'network'):
@@ -463,7 +474,8 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
                           f"{race}° di {candidates}, {label}")
             else:
                 doing = 'rilegge tutto il testo' if network.get('again') else 'impara il pezzo'
-                inside = f" · la rete {doing}: {network.get('learned', 0):,} token imparati"
+                pct_step = f" ({100 * part:.0f}% del passo)" if network.get('piece') else ''
+                inside = f" · la rete {doing}: {network.get('learned', 0):,} token imparati{pct_step}"
             if network.get('held_milli'):
                 inside += f", validazione migliore {network['held_milli'] / 1000:.3f}"
             if network.get('seconds'):
@@ -497,7 +509,7 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
 
 
 def _race_summary(race):
-    heads = f"{race['heads']} teste, " if 'heads' in race else ''
+    heads = f"{race['heads']} viste, " if race.get('heads', 1) > 1 else ''
     layer = f" nello strato {race['layer']}" if race.get('layer') else ''
     winner = (f"{race['choice']}{layer} · larghezza {race['dim']}, {race['layers']} strati, "
               f"{heads}concetti {race['concepts']}, NLL {race['held_out']:.3f}")
@@ -508,7 +520,7 @@ def _race_summary(race):
     if race.get('usage'):
         winner += ' · concetti usati per strato ' + ', '.join(f'{u:.0%}' for u in race['usage'])
     if race.get('gates'):
-        winner += ' · porte degli strati ' + ', '.join(f'{g:.2f}' for g in race['gates'])
+        winner += ' · copertura strati ' + ', '.join(f'{g:.2f}' for g in race['gates'])
     tested = race.get('candidates')
     if not tested:
         return winner
@@ -522,44 +534,46 @@ def concept_footprint_view(item):
     progress, config = item['progress'] or {}, item['config']
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
-    piece = config.get('concept_piece', 1_000_000)
-    remaining = (total-step)*piece/speed if speed else None
+    piece = _effective_piece(config, progress)
     live = (progress.get('structure') or {}) if item.get('status') in ('running', 'pausing') else {}
+    live_speed = speed or (live.get('speed') if live.get('phase') == 'network' and live.get('speed') else None)
+    remaining = max(0, total - step) * piece / live_speed if live_speed else None
     shape = live.get('network') or progress.get('network')
     levels = [heads * concepts for heads, concepts in shape['groups']] if shape else progress.get('concepts_per_level') or []
     size = shape.get('bytes', progress.get('statistics_bytes')) if shape else None
     number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
     kinds = config.get('concept_growth_kinds')
-    cap_parts = [f"{label} iniziale {int(config[key])}" for label, key in (
-        ('larghezza', 'concept_start_dim'), ('strati', 'concept_start_layers'), ('teste', 'concept_start_heads'),
-        ('concetti', 'concept_start_concepts')) if config.get(key)] + (
-        [f"crescite ammesse: {', '.join(kinds) or 'nessuna'}"] if kinds is not None and len(kinds) < 4 else []) + [
-        f"{label} {int(config.get(key) or 0) or 'illimitato'}" for label, key in (
-        ('larghezza', 'concept_max_dim'), ('livelli', 'concept_max_layers'),
-        ('gruppi', 'concept_max_heads'), ('concetti/gruppo', 'concept_max_concepts'))]
+    explicit_caps = [f"{label} iniziale {int(config[key])}" for label, key in (
+        ('larghezza', 'concept_start_dim'), ('strati', 'concept_start_layers'), ('concetti', 'concept_start_concepts'))
+        if config.get(key)] + [
+        f"{label} max {int(config[key])}" for label, key in (
+        ('larghezza', 'concept_max_dim'), ('livelli', 'concept_max_layers'), ('concetti/livello', 'concept_max_concepts'))
+        if int(config.get(key) or 0) > 0]
+    cap_parts = ([f"crescite ammesse: {', '.join(kinds) or 'nessuna'}"] if kinds is not None else []) + (
+        explicit_caps or ['automatica dai dati (nel solo limite della memoria disponibile)'])
     layer_p = (shape or {}).get('layer_parameters') or 0
     concept_p = (shape or {}).get('layer_concept_parameters') or 0
     concept_share = (f"{100 * concept_p / layer_p:.0f}% ({concept_p:,} su {layer_p:,} parametri degli strati)"
                      if layer_p > 0 else None)
     rows = [
         ('Modello', [
-            ('Tipo', 'rete di concetti a livelli: ogni concetto ha un indirizzo (centro, dispersione, massa) e un contenuto proprio che aggiunge allo stato'),
+            ('Tipo', 'modello unificato a concetti in NumPy puro: statistiche sufficienti additive (centro, varianza, massa e seguaci), apprese con EM naturale supervisionato e morfogenesi selettiva'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'tutto il documento: le somme delle famiglie di concetti (al più 32 per gruppo), la vista sugli ultimi token e la memoria dei token del documento'),
+            ('Contesto letto', 'codifica causale multi-scala (lag posizionali esatti + medie esponenziali pesate per salienza), livelli residui gerarchici, raffinamento lessicale compatto e memoria episodica del documento'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
-            *( [('Tetti di crescita', ' · '.join(cap_parts))] if config.get('concept_network_growth', True) else [('Taglia fissa', 'crescita disattivata')] ),
+            *([('Crescita', ' · '.join(cap_parts))] if config.get('concept_network_growth', True) else [('Taglia fissa', 'crescita disattivata')]),
             ('Dimensione dei parametri', _bytes(size) if size else '—')]),
         ('Avanzamento e velocità', [
             ('Dispositivo di addestramento', (progress.get('device') or '—').upper()),
             ('Passo', f'{step:,} di {total:,}' if reading(progress) else '— (il totale si conosce quando i token del testo sono pronti)'),
             ('Token letti', f"{progress.get('tokens_trained', 0):,}"),
-            ('Velocità', f'{speed:,.0f} token al secondo' if speed else '—'),
+            ('Velocità', f'{live_speed:,.0f} token al secondo' if live_speed else '—'),
             ('Tempo che manca, stima', '—' if remaining is None else f'{remaining/3600:,.1f} ore' if remaining > 3600 else f'{remaining/60:,.0f} minuti'),
-            ('Token per passo', f'{piece:,} nuovi al massimo. Durante la crescita, ogni tornata rilegge lo stesso pezzo.')]),
+            ('Token per passo', f'{piece:,} nuovi al massimo (adattati alla memoria del worker). Le statistiche si sommano da un passo al successivo.')]),
         ('Qualità', [
             ('Errore sul testo che sta per leggere', number(progress.get('training_nll'))),
             ('Errore su testo mai visto', number(progress.get('validation_nll'))),
@@ -906,35 +920,32 @@ layout = html.Div([
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Un passo è un pezzo di al massimo un milione di token nuovi. Alla fine, la rete rilegge tutto il testo finché la validazione migliora. "
+             html.Small("Un passo è un pezzo di testo, il più grande che la memoria del worker regge (fino a un milione di token). Alla fine, la rete rilegge tutto il testo finché la validazione migliora. "
                         "Si salva anche ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Il grafo di concetti cresce con i dati'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti da scegliere: «0» lascia che concetti, punti di vista "
                         "e livelli di sotto-concetti con più concetti padre siano scelti automaticamente dalla validazione, "
                         "mantenendo il modello decine di volte più leggero di un LLM (senza matrici quadratiche; i tetti sono solo quelli scritti qui sotto).",
                         className='text-muted d-block mb-2'),
-             dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza iniziale'), dbc.Input(id='lm-long-start-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati iniziali'), dbc.Input(id='lm-long-start-layers', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste iniziali'), dbc.Input(id='lm-long-start-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti iniziali'), dbc.Input(id='lm-long-start-concepts', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-             ], className='mb-1'),
-             dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-max-dim', type='number', value=32, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-max-layers', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-max-heads', type='number', value=1, min=0, step=1)]), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-max-concepts', type='number', value=0, min=0, step=1)]), md=3, className='mb-1'),
-             ], className='mb-1'),
-             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
-                                              dbc.Input(id='lm-long-split-usage', type='number', value=90, min=0, max=100, step=1),
-                                              dbc.InputGroupText('%')]), md=6, className='mb-1'),
-                      dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
-                                              dbc.Input(id='lm-long-layer-usage', type='number', value=90, min=0, max=100, step=1),
-                                              dbc.InputGroupText('% delle altre')]), md=6, className='mb-1')], className='mb-1'),
+             html.Small("Crescita interamente guidata dai dati: nessun minimo o massimo da impostare. "
+                        "Concetti e livelli residui emergono automaticamente tramite split/merge selettivo finché la validazione migliora (> 1 SE), nel solo limite della memoria disponibile.",
+                        className='text-muted d-block mb-2'),
+             # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
+             html.Div([
+                 dbc.Input(id='lm-long-start-dim', type='number', value=0),
+                 dbc.Input(id='lm-long-start-layers', type='number', value=0),
+                 dbc.Input(id='lm-long-start-heads', type='number', value=0),
+                 dbc.Input(id='lm-long-start-concepts', type='number', value=0),
+                 dbc.Input(id='lm-long-max-dim', type='number', value=0),
+                 dbc.Input(id='lm-long-max-layers', type='number', value=0),
+                 dbc.Input(id='lm-long-max-heads', type='number', value=0),
+                 dbc.Input(id='lm-long-max-concepts', type='number', value=0),
+                 dbc.Input(id='lm-long-split-usage', type='number', value=0),
+                 dbc.Input(id='lm-long-layer-usage', type='number', value=0),
+             ], style={'display': 'none'}),
              html.Small("Valori iniziali: la rete da cui parte il primo testo della coda (i successivi ripartono dalla rete appresa); "
-                        "«0» = automatico (larghezza 32, 2 strati, 4 teste, 16 concetti). La larghezza deve essere divisibile per le teste; "
-                        "i concetti iniziali sono quelli di ogni strato: tutti gli strati partono uguali e le gare decidono dove servono più concetti. "
-                        "Da lì la rete cresce se vince le gare, fino ai massimi. "
+                        "«0» = automatico (embedding 16, contesto multi-scala a 3 lag + 3 EMA, 16 concetti iniziali, fino a 4 livelli residui). "
+                        "Il modello unificato apprende in NumPy puro con EM naturale supervisionato, divide selettivamente solo i concetti ad alto errore predittivo e fonde quelli ridondanti. "
                         "Massimi: fin dove la rete può crescere; i valori proposti tengono il modello leggero, «0» = nessun limite. "
                         "Non ci sono altri limiti oltre a questi (con la crescita spenta, i massimi fissano la rete).",
                         className='text-muted d-block mb-2'),
@@ -959,21 +970,17 @@ layout = html.Div([
                         "che restano. Una crescita spenta non partecipa più alle gare; i massimi «0» non hanno tetto.",
                         className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-growth-on', value=True, label='Il grafo di concetti cresce con i dati', className='mb-1'),
-             dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['larghezza', 'strato', 'concetti', 'teste'],
-                           options=[dict(label='larghezza', value='larghezza'), dict(label='strato in più', value='strato'),
-                                    dict(label='concetti divisi', value='concetti'), dict(label='teste raddoppiate', value='teste')]),
-             dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-growth-max-dim', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-growth-max-layers', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-growth-max-heads', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-growth-max-concepts', type='number', min=0, step=1)], size='sm'), md=3, className='mb-1'),
-             ], className='mb-2'),
-             dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Gara dei concetti quando lo strato ne usa almeno'),
-                                              dbc.Input(id='lm-growth-split-usage', type='number', min=0, max=100, step=1),
-                                              dbc.InputGroupText('%')], size='sm'), md=6, className='mb-2'),
-                      dbc.Col(dbc.InputGroup([dbc.InputGroupText("Strato in più quando la porta dell'ultimo è almeno"),
-                                              dbc.Input(id='lm-growth-layer-usage', type='number', min=0, max=100, step=1),
-                                              dbc.InputGroupText('% delle altre')], size='sm'), md=6, className='mb-2')]),
+             dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['concetti', 'strato'],
+                           options=[dict(label='split selettivo concetti', value='concetti'),
+                                    dict(label='nuovo livello residuo', value='strato')]),
+             html.Div([
+                 dbc.Input(id='lm-growth-max-dim', type='number', value=0),
+                 dbc.Input(id='lm-growth-max-layers', type='number', value=0),
+                 dbc.Input(id='lm-growth-max-heads', type='number', value=0),
+                 dbc.Input(id='lm-growth-max-concepts', type='number', value=0),
+                 dbc.Input(id='lm-growth-split-usage', type='number', value=0),
+                 dbc.Input(id='lm-growth-layer-usage', type='number', value=0),
+             ], style={'display': 'none'}),
              dbc.Button('Applica alla coda', id='lm-growth-apply', size='sm', color='primary'),
              html.Div(id='lm-growth-status', role='status', className='small mt-1'), dcc.Store(id='lm-growth-queue'),
          ], title='Crescita della coda (si cambia mentre impara)')], start_collapsed=True, className='my-2'),
@@ -981,14 +988,14 @@ layout = html.Div([
              dbc.Row([dbc.Col(dcc.Dropdown(id='lm-long-add-corpus', placeholder='Un testo già preparato'), md=8),
                       dbc.Col(dbc.Button('Aggiungi in fondo alla coda', id='lm-long-add', outline=True, color='primary'), md=4)], className='mb-2'),
              dbc.Checkbox(id='lm-long-add-growth', value=True, label='Continua a far crescere il grafo di concetti sul nuovo testo', className='small mb-1'),
-             dbc.Row([
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Larghezza max'), dbc.Input(id='lm-long-add-max-dim', type='number', value=32, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Strati max'), dbc.Input(id='lm-long-add-max-layers', type='number', value=0, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Teste max'), dbc.Input(id='lm-long-add-max-heads', type='number', value=1, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-                 dbc.Col(dbc.InputGroup([dbc.InputGroupText('Concetti/testa max'), dbc.Input(id='lm-long-add-max-concepts', type='number', value=0, min=0, step=1)], size='sm'), md=3, className='mb-1'),
-             ], className='mb-2'),
+             html.Div([
+                 dbc.Input(id='lm-long-add-max-dim', type='number', value=0),
+                 dbc.Input(id='lm-long-add-max-layers', type='number', value=0),
+                 dbc.Input(id='lm-long-add-max-heads', type='number', value=0),
+                 dbc.Input(id='lm-long-add-max-concepts', type='number', value=0),
+             ], style={'display': 'none'}),
              html.Small(f'Oppure un documento dal computer ({FORMATS}): viene caricato, convertito in testo e aggiunto in fondo alla coda scelta. '
-                        'Usa il vocabolario della coda, imparato all\'avvio («0» = automatico dai dati senza tetto utente).', className='text-muted d-block'),
+                        'Usa il vocabolario della coda, imparato all\'avvio, e continua ad accrescere i concetti automaticamente dai dati.', className='text-muted d-block'),
              html.Div(id='lm-long-file-upload'), html.Div(id='lm-long-upload-status', role='status', className='small'),
              dcc.Store(id='lm-long-upload-state'),
          ], title='Aggiungi un testo alla coda')], start_collapsed=True, className='my-2'),
@@ -1370,7 +1377,10 @@ def register(app):
             return None, None
         current = current_item(items)
         progress = current['progress'] or {}
-        key = [current['id'], current['status'], current.get('checkpoint'), progress.get('step'), bool(reading(progress))]
+        live_shape = ((progress.get('structure') or {}).get('network') or progress.get('network') or {}).get('groups')
+        has_graph = bool(progress.get('has_graph') or (progress.get('network_graph') or {}).get('nodes'))
+        key = [current['id'], current['status'], current.get('checkpoint'), progress.get('step'),
+               bool(reading(progress)), has_graph, live_shape]
         if key == shown:
             return dash.no_update, dash.no_update
         try:

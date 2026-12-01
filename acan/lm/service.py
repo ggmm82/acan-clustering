@@ -126,9 +126,19 @@ def create_app(root=None, token=None):
         for job in jobs:
             detailed=not summaries or job['id']==selected
             if not detailed:
-                job['progress']={key:job['progress'][key] for key in ('step','tokens_trained','validation_nll','best_validation_nll','tokens_per_second','reading','graft') if key in job['progress']}
+                summary_keys = ('step', 'tokens_trained', 'validation_nll', 'best_validation_nll', 'tokens_per_second',
+                                'reading', 'graft', 'budget_bytes')
+                if job['status'] in ACTIVE:
+                    summary_keys += ('structure', 'network', 'concepts_per_level')
+                has_graph = bool((job['progress'].get('network_graph') or {}).get('nodes'))
+                job['progress'] = {key: job['progress'][key] for key in summary_keys if key in job['progress']}
+                if has_graph:
+                    job['progress']['has_graph'] = True
             else:                                               # polled every few seconds: the graph of concepts goes with the footprint
-                job['progress']={key:value for key,value in job['progress'].items() if key!='network_graph'}
+                has_graph = bool((job['progress'].get('network_graph') or {}).get('nodes'))
+                job['progress'] = {key: value for key, value in job['progress'].items() if key != 'network_graph'}
+                if has_graph:
+                    job['progress']['has_graph'] = True
             job['snapshots'] = snapshots(store, job) if detailed else []
             job['history'] = [{key:row[key] for key in ('step','training_nll','validation_nll') if key in row}
                               for row in store.history(job['id'],request.workspace,overview=True)] if detailed else []

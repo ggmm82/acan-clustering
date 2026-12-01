@@ -87,7 +87,10 @@ def load(directory, expected=None, budget_bytes=None):
 
 
 def from_checkpoint_arrays(arrays, budget_bytes=None):
-    """The model of a checkpoint: the concept network of text (profile concept-pairs-v1)."""
+    """The model of a checkpoint: the concept network or unified concept LM of text."""
+    if 'unified_lm.config' in arrays:
+        from .unified_concept_lm import UnifiedConceptLM
+        return UnifiedConceptLM.from_arrays(arrays, budget_bytes)
     if 'net_text' not in arrays:
         raise ValueError(OLD_CHECKPOINT)
     from .net_text import NetText
