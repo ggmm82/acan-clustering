@@ -14,6 +14,7 @@ import numpy as np
 
 from . import checkpoints
 from .corpus_data import PreparationPaused
+from .queue_options import piece_tokens
 from .store import Store
 
 PROFILE = 'concept-pairs-v1'
@@ -29,13 +30,6 @@ def contract(profile=PROFILE):
 
 def training_contract(config):
     return contract(config['routing_profile'])
-
-
-
-
-def piece_tokens(config):
-    """Tokens read by one step."""
-    return int(config.get('concept_piece', 1_000_000))
 
 
 def previous_checkpoint(store, job):
@@ -253,7 +247,8 @@ def run_training(root, identifier, stop_event=None):
         check()
         blocks = Blocks(directory, config['sequence_length'], config['seed'], config['validation_batches'])
         train = blocks.tokens['train']
-        piece = piece_tokens(config)
+        budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
+        piece = piece_tokens(config, budget)
         share = min(config.get('passes') or 1., 1.)              # counting a text twice teaches nothing new
         read = math.ceil(len(train)*share)
         steps = max(1, math.ceil(read/piece))
@@ -265,7 +260,6 @@ def run_training(root, identifier, stop_event=None):
         root_checkpoints = directory/'checkpoints'
         root_checkpoints.mkdir(exist_ok=True)
         previous = checkpoints.for_resume(root_checkpoints, identity, job['checkpoint'], job['progress'].get('step', 0))
-        budget = int(config.get('concept_memory_mb') or 0)*(1 << 20) or default_budget()
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
         growth = bool(config.get('concept_network_growth', True))
         limits = dict(max_dim=int(config.get('concept_max_dim') or 0),

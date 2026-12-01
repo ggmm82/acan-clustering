@@ -779,6 +779,7 @@ def register(app):
                 continue
             if metrics.get(key) is not None:
                 detail.append(html.P(f"{label}: {metrics[key]:,.5g}"))
+        piece = job['config'].get('concept_piece', 1_000_000)
         validation = metrics.get('validation_nll')
         if validation is not None and baseline is not None:
             best = protected.get('validation_nll') if protected else None
@@ -788,7 +789,7 @@ def register(app):
             parts.append(f'prima di leggere questo testo {baseline:.3f}')
             if validation > baseline:
                 parts.append('ancora peggiore di prima di leggerlo')
-            detail.append(dbc.Alert('; '.join(parts)+'. Ogni passo legge un milione di token del testo; l\'errore è misurato sul '
+            detail.append(dbc.Alert('; '.join(parts)+f'. Ogni passo legge fino a {piece:,} token del testo; l\'errore è misurato sul '
                                     'testo di validazione, che la rete non usa mai per imparare.', color='info'))
             if best is not None and validation > best + .05:
                 detail.append(dbc.Alert(f'La validazione è risalita di {validation-best:.3f} rispetto al migliore mentre il training continua a scendere: '
@@ -804,7 +805,7 @@ def register(app):
         if metrics.get('gradient_norm') is not None:
             detail.append(html.P(f"Ampiezza dell'ultima correzione (norma del gradiente): {metrics['gradient_norm']:.5g}"))
         last_step = max((s['step'] for s in job['snapshots']), default=0)
-        detail.append(html.P(f'Un passo conta un milione di token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
+        detail.append(html.P(f'Un passo legge fino a {piece:,} token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
         available = [dict(label=("Migliore conservato · " if s.get('best') else "")+f"Passo {s['step']}"+(f" · validazione {s['validation_nll']:.3f}" if s.get('validation_nll') is not None else ""), value=s['name']) for s in job['snapshots']]
         selected_snapshot = checkpoint if checkpoint in {s['value'] for s in available} else available[0]['value'] if available else None
         # The concept model: the main numbers as tiles, its concept graph directly visible, everything else folded.

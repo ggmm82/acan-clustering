@@ -30,6 +30,17 @@ class DocumentMemoryTests(unittest.TestCase):
         self.assertIn('Riaddestra', OLD_CHECKPOINT)
 
 
+class PieceBudgetTests(unittest.TestCase):
+    def test_a_step_is_capped_by_the_memory_of_the_worker(self):
+        # One token of a piece costs about 3.5 kB: the configured piece is shortened so that it fits the worker.
+        from acan.lm.queue_options import piece_tokens
+        self.assertEqual(piece_tokens(dict(concept_piece=1_000_000)), 1_000_000)          # no budget: as asked
+        self.assertEqual(piece_tokens(dict(concept_piece=1_000_000), 1 << 30), 262_144)    # a gigabyte of budget
+        self.assertEqual(piece_tokens(dict(concept_piece=1_000_000), 64 << 20), 16_384)    # a small worker
+        self.assertEqual(piece_tokens(dict(concept_piece=10_000), 1 << 30), 10_000)        # never above the request
+        self.assertEqual(piece_tokens(dict(concept_piece=1_000_000), 1 << 20), 10_000)     # never below one step
+
+
 @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('transformers', 'tokenizers', 'torch')),
                      'Worker dependencies required')
 class ConceptLongLearningTests(unittest.TestCase):

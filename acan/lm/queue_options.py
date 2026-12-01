@@ -1,5 +1,19 @@
 """The options of a queue of the concept network, checked before it starts (no hidden range)."""
 
+# One token of a piece costs about 3.5 kB while it is learned: its row of the multi-scale encoder, the float64 copy of
+# its target embedding and the candidates of the morphogenesis. Measured from 50k to 400k tokens on one thread (262 MB,
+# 789 MB, 1503 MB). The step is capped with this estimate so that a piece fits the memory the worker really has.
+PIECE_BYTES_PER_TOKEN = 4096
+
+
+def piece_tokens(config, budget=None):
+    """Tokens read by one step: the configured piece, limited by what the memory budget can hold."""
+    piece = int(config.get('concept_piece', 1_000_000))
+    if budget:
+        piece = min(piece, max(10_000, int(budget) // PIECE_BYTES_PER_TOKEN))
+    return piece
+
+
 BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
 EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
            validation_batches=8,
