@@ -381,6 +381,104 @@ class UnifiedConceptLMTests(unittest.TestCase):
             answers.add(out)
         self.assertGreaterEqual(len(answers), 3, 'Distinct questions must not collapse onto identical answers')
 
+    def test_multistep_nll_descent_live_progress_and_explain_walk(self):
+        """Regression test verifying:
+        1. NLL continues descending across steps 1 -> 2 -> 3 -> 4 on V > 4096 with Zipfian stopwords + topic rules,
+        2. Additive sufficient statistics accumulate across steps (C.sum() grows monotonically, never stuck at step 1),
+        3. Live intra-step report() events and fractional trace points populate inside_figure() and concept_summary(),
+        4. copy(model) isolates in-flight updates on pause, and explain() populates says, effect, and looked for GUI walk.
+        """
+        from copy import copy
+        import importlib.util
+
+        V, EOS = 6000, 0
+        stopwords = np.arange(1, 60)
+        stop_w = 1.0 / np.arange(1, len(stopwords) + 1) ** 0.95
+        stop_w /= stop_w.sum()
+        topics = []
+        for m in range(25):
+            base = 60 + m * 220
+            pool = np.arange(base, min(V, base + 220))
+            pw = 1.0 / np.arange(1, len(pool) + 1) ** 1.05
+            pw /= pw.sum()
+            rules = {int(pool[i]): int(pool[(i * 7 + 3) % len(pool)]) for i in range(min(50, len(pool)))}
+            topics.append((pool, pw, rules))
+
+        def make_corpus(n_docs, seed_val):
+            r = np.random.default_rng(seed_val)
+            out = []
+            for _ in range(n_docs):
+                t_id = int(r.integers(0, len(topics)))
+                pool, pw, rules = topics[t_id]
+                doc = [int(pool[0])]
+                for _ in range(36):
+                    prev = doc[-1]
+                    if prev in rules and r.random() < 0.75:
+                        nxt = rules[prev]
+                    elif r.random() < 0.40:
+                        nxt = int(r.choice(stopwords, p=stop_w))
+                    else:
+                        nxt = int(r.choice(pool, p=pw))
+                    doc.append(nxt)
+                doc.append(EOS)
+                out.extend(doc)
+            return np.asarray(out, np.int64)
+
+        train_all = make_corpus(480, seed_val=1)
+        tune_piece = make_corpus(60, seed_val=2)
+        judge_piece = make_corpus(60, seed_val=3)
+        pieces = np.array_split(train_all, 4)
+
+        reports = []
+        model = UnifiedConceptLM.for_queue(vocabulary=V, eos=EOS, budget=1 << 29, max_context=128, growth=True, seed=42)
+        model.decide_on = tune_piece
+        model.watch = [judge_piece]
+        model.report = lambda phase, width, sec, **facts: reports.append((phase, dict(facts)))
+
+        step_nlls, step_masses = [], []
+        for s_idx, piece_ids in enumerate(pieces):
+            reports.clear()
+            if s_idx == 1:
+                snapshot_before = copy(model)
+                mass_before = float(snapshot_before.levels[0].C.sum())
+            model.add(piece_ids, pieces[0], [tune_piece], lambda: None)
+            if s_idx == 1:
+                self.assertAlmostEqual(float(snapshot_before.levels[0].C.sum()), mass_before, places=6,
+                                       msg='copy(model) must isolate previous checkpoint state from in-flight add()')
+            self.assertGreaterEqual(len(reports), 3, f'Step {s_idx + 1} must emit live intra-step progress updates')
+            self.assertTrue(any(ph == 'network' and 'done' in f for ph, f in reports))
+            step_nlls.append(float(-model.logp(judge_piece, np.arange(1, len(judge_piece))).mean()))
+            step_masses.append(float(model.levels[0].C.sum()))
+
+        # Sufficient statistics mass must grow monotonically across all 4 steps, and NLL must keep dropping past step 2!
+        for a, b in zip(step_masses[:-1], step_masses[1:]):
+            self.assertGreater(b, a * 1.15, f'Cumulative concept mass must grow across steps: {step_masses}')
+        self.assertLess(step_nlls[1], step_nlls[0] - 0.15, f'Step 2 NLL must drop substantially below Step 1: {step_nlls}')
+        self.assertLess(step_nlls[3], step_nlls[1] - 0.10, f'Step 4 NLL must continue dropping below Step 2: {step_nlls}')
+
+        # Verify explain() populates says, effect, and looked, and renders cleanly in UI helpers if Dash is installed
+        path = model.explain([60, 67, 5, 74], [81, 12], decode=lambda ts: f'w{int(ts[0])}')
+        step0_lvl0 = path['steps'][0]['levels'][0]
+        self.assertTrue(step0_lvl0.get('says') and step0_lvl0['says'][0][0] != '?')
+        self.assertIsNotNone(step0_lvl0.get('effect'))
+        self.assertTrue(step0_lvl0['lit'][0].get('looked'))
+
+        if importlib.util.find_spec('dash_bootstrap_components') is not None:
+            from acan.vis.generative import inside_figure
+            from acan.vis.long_training import answer_node, concept_summary, token_graph
+            fig = inside_figure(model.trace)
+            self.assertIsNotNone(fig, 'Fractional intra-step trace must produce a visible «Dentro il passo» chart')
+            self.assertGreaterEqual(len(fig.data[0].x), 3)
+            _, lvl_text, _ = answer_node(path, f"level:{path['steps'][0]['position']}:1")
+            self.assertIn('«w', lvl_text)
+            self.assertGreater(len(token_graph(path, path['steps'][0]['position']).data), 2)
+            summary_html = str(concept_summary(
+                dict(step=1, tokens_trained=len(pieces[0]), budget_bytes=1 << 30,
+                     reading=dict(vocabulary=V), structure=reports[-1][1] | dict(phase='network')),
+                dict(total_steps=4, concept_piece=1_000_000), status='running',
+            ))
+            self.assertIn('262,144 token', summary_html)
+
 
 if __name__ == '__main__':
     unittest.main()

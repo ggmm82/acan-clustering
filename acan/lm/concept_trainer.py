@@ -362,7 +362,7 @@ def run_training(root, identifier, stop_event=None):
             updated = copy(model)
             updated.trace = model.trace.copy()
             updated.races = model.races.copy()
-            live_extra = {k: state[k] for k in ('network_graph', 'network_concepts') if k in state}
+            live_extra = {k: state[k] for k in ('network_graph', 'network_concepts', 'concepts_used', 'layer_gates') if k in state}
             last_live_graph = [0.]
 
             def structure(phase, width, seconds, **facts):
@@ -371,17 +371,22 @@ def run_training(root, identifier, stop_event=None):
                 now_mono = time.monotonic()
                 race_done = (facts.get('race_projection') is not None
                              and len(facts.get('race_scores') or ()) == facts.get('race_total'))
+                grew_now = bool(facts.get('grew'))
                 need_first = not (live_extra.get('network_graph') or {}).get('nodes')
                 grower = getattr(updated, '_learner', None)
-                live_net = (grower.learner.network if grower is not None
-                            and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0 else None)
-                if live_net is not None and (need_first or race_done or now_mono - last_live_graph[0] >= 20.):
-                    refresh_graph(live_net.export(), live_extra, quick=True, measurer=updated)
+                if grower is not None and getattr(grower, 'learner', None) is not None and grower.learner.seen > 0:
+                    live_net = grower.learner.network.export()
+                else:
+                    live_net = getattr(getattr(updated, 'model', None), 'net', None)
+                    if live_net is not None and not getattr(live_net, 'levels', True):
+                        live_net = None
+                if live_net is not None and (need_first or race_done or grew_now or now_mono - last_live_graph[0] >= 20.):
+                    refresh_graph(live_net, live_extra, quick=True, measurer=updated)
                     last_live_graph[0] = now_mono
-                elif need_first and getattr(getattr(updated, 'model', None), 'net', None) is not None:
-                    refresh_graph(updated.model.net, live_extra, quick=True, measurer=updated)
-                    last_live_graph[0] = now_mono
-                store.update(identifier, progress=dict(state, **live_extra, structure=live, network_trace=list(updated.trace)))
+                live_progress = dict(state, **live_extra, structure=live, network_trace=list(updated.trace))
+                if updated.races:
+                    live_progress['network_races'] = list(updated.races)
+                store.update(identifier, progress=live_progress)
 
             updated.report = structure
             if model.model is not None:

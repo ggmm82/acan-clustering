@@ -779,7 +779,8 @@ def register(app):
                 continue
             if metrics.get(key) is not None:
                 detail.append(html.P(f"{label}: {metrics[key]:,.5g}"))
-        piece = job['config'].get('concept_piece', 1_000_000)
+        from acan.lm.queue_options import piece_tokens
+        piece = piece_tokens(job['config'], metrics.get('budget_bytes'))
         validation = metrics.get('validation_nll')
         if validation is not None and baseline is not None:
             best = protected.get('validation_nll') if protected else None
