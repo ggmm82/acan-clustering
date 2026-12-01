@@ -112,24 +112,28 @@ def hub_code_files():
     """The files transformers loads with trust_remote_code: configuration, model, algebra and numpy engines."""
     import re
     here = Path(__file__).resolve().parent
-    algebra = (here.parent/'concept_algebra.py').read_text()
-    cat_table = (here.parent/'core'/'category_table.py').read_text()
-    cond = (here.parent/'core'/'conditional.py').read_text()
+
+    def neutral(text):                     # the folder of the Hub names no product: paths, modules and the name
+        text = re.sub(r'acan/[\w/.]+', 'the model documentation', text)
+        text = re.sub(r'\bacan\.([\w.]+)', r'\1', text)
+        return re.sub(r"\bACAN('s)?\b", 'the model', text)
+
+    algebra = neutral((here.parent/'concept_algebra.py').read_text(encoding='utf-8'))
+    cat_table = neutral((here.parent/'core'/'category_table.py').read_text(encoding='utf-8'))
+    cond = (here.parent/'core'/'conditional.py').read_text(encoding='utf-8')
     cond = cond.replace('from acan.concept_algebra import', 'from .concept_algebra import')
     cond = cond.replace('from .category_pairs import PairColumns', 'PairColumns = type("PairColumns", (), {})')
-    unified = (here/'unified_concept_lm.py').read_text()
+    unified = (here/'unified_concept_lm.py').read_text(encoding='utf-8')
     unified = unified.replace('from acan.concept_algebra import', 'from .concept_algebra import')
     unified = unified.replace('from acan.core.category_table import', 'from .category_table import')
     unified = unified.replace('from acan.core.conditional import', 'from .conditional import')
-    unified = re.sub(r'acan/[\w/.]+', 'the model documentation', unified)
-    network = re.sub(r'acan/[\w/.]+', 'the model documentation', (here/'concept_net.py').read_text())
     return {'configuration_concept_lm.py': (here/'hub'/'configuration_concept_lm.py').read_bytes(),
             'modeling_concept_lm.py': (here/'hub'/'modeling_concept_lm.py').read_bytes(),
             'concept_algebra.py': algebra.encode(),
             'category_table.py': cat_table.encode(),
-            'conditional.py': cond.encode(),
-            'unified_concept_lm.py': unified.encode(),
-            'concept_net.py': network.encode()}
+            'conditional.py': neutral(cond).encode(),
+            'unified_concept_lm.py': neutral(unified).encode(),
+            'concept_net.py': neutral((here/'concept_net.py').read_text(encoding='utf-8')).encode()}
 
 
 CHAT_TEMPLATE = ("{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"

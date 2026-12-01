@@ -1,6 +1,6 @@
-"""Unified Concept Language Model: tabular ACAN algebra over a multi-scale continuous text context.
+"""Unified Concept Language Model: the tabular concept algebra over a multi-scale continuous text context.
 
-Unifies ACAN's tabular core (acan/core/concepts.py, acan/core/conditional.py) and generative
+Unifies the tabular core (acan/core/concepts.py, acan/core/conditional.py) and generative
 language pipeline in pure NumPy, replacing the parallel Transformer QKV shortcut and global
 K -> 2K doubling races:
 
@@ -9,7 +9,7 @@ K -> 2K doubling races:
    from Layer 0) and multi-scale causal EMAs (phrase, sentence, and document-topic scales).
 2. Target-weighted Natural-EM (``ConceptLevel``): maintains additive sufficient statistics over
    BOTH context x_t and next token y_t (C, Ux, Qx, Uy, Qy, Ng, plus Nv for V <= 4096), updated
-   exclusively via ``natural_em_step`` / ``natural_em_parameters`` from ``acan.concept_algebra``.
+   exclusively via ``natural_em_step`` / ``natural_em_parameters`` from ``concept_algebra``.
    Training routes jointly on (x_t, y_t); inference marginalizes y_t analytically.
 3. Hierarchical calibrated readout + episodic sentinel cache: chains residualized levels via
    ``categorical_reading`` (calibrated on held-out text over ``KAPPA_GRID``) and mixes with a
@@ -960,7 +960,7 @@ class UnifiedCursor:
 
 
 class UnifiedConceptLM:
-    """Pure-NumPy unified ACAN language model with full queue, introspection, and export support."""
+    """Pure-NumPy unified concept language model with full queue, introspection, and export support."""
 
     @staticmethod
     def _clean_limits(limits):
