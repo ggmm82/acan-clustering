@@ -9,6 +9,14 @@ from transformers.modeling_outputs import CausalLMOutput
 from .concept_net import ConceptNet
 from .configuration_concept_lm import ConceptLMConfig
 from .unified_concept_lm import UnifiedConceptLM
+# The modules the unified model imports in turn. They are named here because transformers copies into its own cache only
+# the modules this file imports, and then reads the imports of those copies from the cache itself: the folder of the Hub
+# must therefore carry them beside this file, or the model would not load with numpy alone.
+from .concept_algebra import natural_em_step
+from .category_table import Table
+from .conditional import calibrated_weights
+
+CODE_DEPENDENCIES = (natural_em_step, Table, calibrated_weights)
 
 
 class _Reader:
