@@ -446,7 +446,10 @@ class UnifiedConceptLMTests(unittest.TestCase):
                 self.assertAlmostEqual(float(snapshot_before.levels[0].C.sum()), mass_before, places=6,
                                        msg='copy(model) must isolate previous checkpoint state from in-flight add()')
             self.assertGreaterEqual(len(reports), 3, f'Step {s_idx + 1} must emit live intra-step progress updates')
-            self.assertTrue(any(ph == 'network' and 'done' in f for ph, f in reports))
+            net_dones = [f['done'] for ph, f in reports if ph == 'network' and 'done' in f]
+            self.assertTrue(net_dones, 'Must emit network progress reports with done count')
+            self.assertEqual(net_dones, sorted(net_dones), f'Intra-step done must advance monotonically: {net_dones}')
+            self.assertEqual(net_dones[-1], len(piece_ids), 'Final intra-step report must reach 100% of piece')
             step_nlls.append(float(-model.logp(judge_piece, np.arange(1, len(judge_piece))).mean()))
             step_masses.append(float(model.levels[0].C.sum()))
 
@@ -455,6 +458,31 @@ class UnifiedConceptLMTests(unittest.TestCase):
             self.assertGreater(b, a * 1.15, f'Cumulative concept mass must grow across steps: {step_masses}')
         self.assertLess(step_nlls[1], step_nlls[0] - 0.15, f'Step 2 NLL must drop substantially below Step 1: {step_nlls}')
         self.assertLess(step_nlls[3], step_nlls[1] - 0.10, f'Step 4 NLL must continue dropping below Step 2: {step_nlls}')
+
+        # Trace must contain only clean 2-tuple [pos_x, w_nll] points spanning 0.0 -> 4.0 and matching logp validation NLL!
+        self.assertTrue(all(len(pt) == 2 for pt in model.trace), f'Trace must contain only 2-tuple points: {model.trace}')
+        xs = [pt[0] for pt in model.trace]
+        self.assertEqual(xs, sorted(xs), f'Trace x positions must never jump backward: {xs}')
+        self.assertAlmostEqual(model.trace[-1][0], 4.0, places=3)
+        self.assertAlmostEqual(model.trace[-1][1], step_nlls[-1], places=4,
+                               msg='End-of-step trace NLL must match exact validation NLL')
+
+        # Verify split_indices conserves 100% of multi-step Ng and Sv historical counts
+        lvl_test = model.levels[-1].clone()
+        ng_col_before = lvl_test.Ng.sum(axis=0).copy()
+        sv_tot_before = float(lvl_test.Sv_tot.sum())
+        c_before = float(lvl_test.C.sum())
+        x_sample, y_sample = model._encode_pairs([pieces[-1][:512]])
+        x_lvl = model._inputs_at_level(x_sample, len(model.levels) - 1)
+        top_c = int(np.argmax(lvl_test.C))
+        n_sp = lvl_test.split_indices(
+            [top_c], x_lvl, model.encoder.embeddings[y_sample].astype(np.float64),
+            model.groups[y_sample], y_sample, model.group_prior, unigram=model.unigram,
+        )
+        if n_sp > 0:
+            np.testing.assert_allclose(lvl_test.Ng.sum(axis=0), ng_col_before, rtol=1e-6, atol=1e-6)
+            self.assertAlmostEqual(float(lvl_test.Sv_tot.sum()), sv_tot_before, places=5)
+            self.assertAlmostEqual(float(lvl_test.C.sum()), c_before, places=5)
 
         # Verify explain() populates says, effect, and looked, and renders cleanly in UI helpers if Dash is installed
         path = model.explain([60, 67, 5, 74], [81, 12], decode=lambda ts: f'w{int(ts[0])}')
@@ -469,6 +497,8 @@ class UnifiedConceptLMTests(unittest.TestCase):
             fig = inside_figure(model.trace)
             self.assertIsNotNone(fig, 'Fractional intra-step trace must produce a visible «Dentro il passo» chart')
             self.assertGreaterEqual(len(fig.data[0].x), 3)
+            self.assertEqual(fig.data[0].x[0], 0.0)
+            self.assertEqual(fig.data[0].x[-1], 100.0)
             _, lvl_text, _ = answer_node(path, f"level:{path['steps'][0]['position']}:1")
             self.assertIn('«w', lvl_text)
             self.assertGreater(len(token_graph(path, path['steps'][0]['position']).data), 2)
@@ -477,7 +507,8 @@ class UnifiedConceptLMTests(unittest.TestCase):
                      reading=dict(vocabulary=V), structure=reports[-1][1] | dict(phase='network')),
                 dict(total_steps=4, concept_piece=1_000_000), status='running',
             ))
-            self.assertIn('262,144 token', summary_html)
+            self.assertIn(f"{len(pieces[-1]):,} token", summary_html)
+            self.assertNotIn('gara', summary_html.lower())
 
 
 if __name__ == '__main__':

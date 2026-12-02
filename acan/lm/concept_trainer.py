@@ -1,8 +1,8 @@
-"""Train, validate and checkpoint the concept network of text (acan/lm/net_text.py) from the long queue.
+"""Train, validate and checkpoint the unified concept language model (acan/lm/unified_concept_lm.py) from the long queue.
 
-The generative model is the concept network: every position of the text belongs to concepts of every layer, each
-concept adds its content to the state, and the network predicts the next token; concepts, layers and points of view
-grow with the data (acan/MODEL.md). Checkpoints of the earlier generative models are refused with a clear message.
+The generative model is the unified algebraic concept hierarchy: every position is encoded as a multi-scale contextual
+row, each level learns joint context+target sufficient statistics via online Natural-EM, and concepts and residual levels
+adapt automatically on held-out validation (acan/MODEL.md). Checkpoints of retired models are refused with a clear message.
 """
 import json
 import math
@@ -403,14 +403,14 @@ def run_training(root, identifier, stop_event=None):
                 break
             model = updated
             state.update(step=state['step']+1, tokens_trained=state['tokens_trained']+len(ids))
-            state['network_trace'] = list(model.trace)  # save the complete trace with the step it describes
+            # the error on unseen text, at every piece
+            model.judge(tune, final=state['step'] == config['total_steps'])
+            state['network_trace'] = list(model.trace)  # save the complete trace aligned with validation_nll
             if model.races:
                 state['network_races'] = list(model.races)
             state['tokens_per_second'] = (state['tokens_trained']-initial)/max(time.monotonic()-started, 1e-6)
             due = state['step'] % config['save_steps'] == 0 or time.monotonic()-last_save >= config['save_seconds']
             last = due or should_pause() or state['step'] == config['total_steps']
-            # the error on unseen text, at every piece
-            model.judge(tune, final=state['step'] == config['total_steps'])
             state['validation_nll'] = measure(model, judge, kinds, state)
             state['validation_perplexity'] = math.exp(state['validation_nll']) if state['validation_nll'] < 700 else None
             next_begin = state['step']*piece

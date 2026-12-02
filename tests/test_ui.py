@@ -202,12 +202,12 @@ b,?,no
         self.assertEqual(xs, [0.0, 1.0, None, 5.2, 6.0])
         self.assertEqual(ys, [10.3, 6.1, None, 5.4, 5.3])
 
-        figure = inside_figure([[10.0, 6.0], [10.25, 5.9, 'larghezza', 1], [11., 5.8, 'larghezza', 1],
-                                [10.25, 5.7, 'larghezza', 2], [11., 5.6, 'larghezza', 2]])
-        rounds = [line for line in figure.data if line.name.startswith('Tornata')]
-        self.assertEqual([line.name for line in rounds], ['Tornata 1 · il doppio della larghezza',
-                                                        'Tornata 2 · il doppio della larghezza'])
-        self.assertEqual([list(line.x) for line in rounds], [[25., 100.], [25., 100.]])
+        figure = inside_figure([[10.0, 6.0], [10.25, 5.92], [10.5, 5.86], [10.75, 5.81], [11.0, 5.78]])
+        self.assertEqual(len(figure.data), 1)
+        self.assertEqual(figure.data[0].name, 'Validazione lungo il pezzo')
+        self.assertEqual(list(figure.data[0].x), [0.0, 25.0, 50.0, 75.0, 100.0])
+        self.assertEqual(list(figure.data[0].y), [6.0, 5.92, 5.86, 5.81, 5.78])
+        self.assertNotIn('gara', figure.layout.title.text.lower())
 
     def test_lm_chart_explains_baseline_and_repeated_validation(self):
         job = dict(id='job', progress=dict(step=12, tokens_trained=12288, baseline_nll=4.683,

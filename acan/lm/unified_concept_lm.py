@@ -564,7 +564,9 @@ class ConceptLevel:
         self.root_vy = np.ones(self.dim_y, np.float64)
         self.loss_sum = np.zeros(0, np.float64)
         self.loss_mass = np.zeros(0, np.float64)
+        self.split_cooldown = 0
         self._cache_params = None
+        self._cache_ctx_route = None
         self._cache_sv_sum = None
 
     @property
@@ -573,6 +575,7 @@ class ConceptLevel:
 
     def _invalidate(self):
         self._cache_params = None
+        self._cache_ctx_route = None
         self._cache_sv_sum = None
 
     def _sv_kept_sum(self):
@@ -591,6 +594,47 @@ class ConceptLevel:
         pi = np.maximum(self.C, 1e-30) / max(float(self.C.sum()), 1e-30)
         self._cache_params = (np.log(pi), gx, vx, gy, vy)
         return self._cache_params
+
+    def _ctx_route_factors(self):
+        if self._cache_ctx_route is None:
+            log_pi, gx, vx, _, _ = self.parameters()
+            inv_vx = 1.0 / vx
+            gx_inv_vx = gx * inv_vx
+            const_x = log_pi - 0.5 * self.view_scale * ((gx * gx_inv_vx).sum(axis=-1) + np.log(vx).sum(axis=-1))
+            self._cache_ctx_route = (inv_vx, gx_inv_vx, const_x)
+        return self._cache_ctx_route
+
+    def _joint_route_factors(self, group_prior, unigram=None):
+        log_pi, gx, vx, gy, vy = self.parameters()
+        inv_vx = 1.0 / vx
+        gx_inv_vx = gx * inv_vx
+        const_x = -0.5 * self.view_scale * ((gx * gx_inv_vx).sum(-1) + np.log(vx).sum(-1))
+        inv_vy = 1.0 / vy
+        gy_inv_vy = gy * inv_vy
+        const_y = -0.5 * ((gy * gy_inv_vy).sum(-1) + np.log(vy).sum(-1))
+        use_exact = bool(self.exact_token_table and self.Nv is not None and unigram is not None)
+        if use_exact:
+            dist_v = (self.Nv > 1e-6).sum(axis=1, keepdims=True)
+            p_cat = categorical_reading(self.Nv, self.Nv.sum(axis=1, keepdims=True), dist_v, unigram[None, :], self.token_kappa, np)
+        else:
+            dist_g = (self.Ng > 1e-6).sum(axis=1, keepdims=True)
+            p_cat = categorical_reading(self.Ng, self.Ng.sum(axis=1, keepdims=True), dist_g, group_prior[None, :], self.group_kappa, np)
+        log_cat = np.log(np.maximum(p_cat, 1e-30))
+        wy = self.target_weight * (self.view_scale * self.dim_x / max(self.dim_y, 1))
+        base_const = log_pi + const_x + (wy * 0.5 / max(self.dim_y, 1)) * const_y
+        return inv_vx, gx_inv_vx, inv_vy, gy_inv_vy, log_cat, use_exact, wy, base_const
+
+    def _route_joint_with_factors(self, xb, yb, gb, tb, factors):
+        inv_vx, gx_inv_vx, inv_vy, gy_inv_vy, log_cat, use_exact, wy, base_const = factors
+        x64 = np.asarray(xb, np.float64)
+        y64 = np.asarray(yb, np.float64)
+        quad_x = (x64 * x64) @ inv_vx.T - 2.0 * (x64 @ gx_inv_vx.T)
+        quad_y = (y64 * y64) @ inv_vy.T - 2.0 * (y64 @ gy_inv_vy.T)
+        cat_idx = tb if (use_exact and tb is not None) else gb
+        ll_cat = log_cat[:, cat_idx].T
+        wy_y = wy * 0.5 / max(self.dim_y, 1)
+        scores = base_const[None, :] - (0.5 * self.view_scale) * quad_x - (0.5 * wy_y) * quad_y + wy * ll_cat
+        return _softmax(scores, axis=-1), x64, y64
 
     def initialize(self, x, y_emb, y_grp, y_tok, k_init, rng):
         n = len(x)
@@ -630,16 +674,20 @@ class ConceptLevel:
             dx = (xb * xb) @ inv_vx[:, None] - 2.0 * xb @ (centers_x * inv_vx).T + cx2[None, :]
             dy = (yb * yb) @ inv_vy[:, None] - 2.0 * yb @ (centers_y * inv_vy).T + cy2[None, :]
             assign = (dx + self.target_weight * dy).argmin(axis=1)
-            t = np.zeros((len(xb), k_init), np.float64)
-            t[np.arange(len(xb)), assign] = 1.0
+            m_b = len(xb)
+            t = np.zeros((m_b, k_init), np.float64)
+            t[np.arange(m_b), assign] = 1.0
             bc += t.sum(0)
             bux += t.T @ xb
             bqx += t.T @ (xb * xb)
             buy += t.T @ yb
             bqy += t.T @ (yb * yb)
-            np.add.at(bng, (slice(None), y_grp[start:start + block]), t.T)
+            gb = y_grp[start:start + block]
+            oh_g = np.zeros((m_b, self.n_groups), np.float64)
+            oh_g[np.arange(m_b), gb] = 1.0
+            bng += t.T @ oh_g
             if self.exact_token_table:
-                np.add.at(bnv, (slice(None), y_tok[start:start + block]), t.T)
+                np.add.at(bnv, (assign, y_tok[start:start + block]), 1.0)
         empty = np.flatnonzero(bc < 1.0)
         for e_k in empty:
             c_idx = int(chosen[e_k])
@@ -658,9 +706,10 @@ class ConceptLevel:
         self.Sv_dist = np.zeros(k_init, np.float64)
         self.loss_sum = np.zeros(k_init, np.float64)
         self.loss_mass = np.zeros(k_init, np.float64)
+        self.split_cooldown = 0
         self._invalidate()
 
-    def _batch_stats_chunked(self, x, y_emb, y_grp, y_tok, group_prior, unigram=None, block=4096):
+    def _batch_stats_chunked(self, x, y_emb, y_grp, y_tok, group_prior, unigram=None, block=4096, collect_sparse=False):
         k = self.k
         bc = np.zeros(k, np.float64)
         bux = np.zeros((k, self.dim_x), np.float64)
@@ -669,22 +718,54 @@ class ConceptLevel:
         bqy = np.zeros((k, self.dim_y), np.float64)
         bng = np.zeros((k, self.n_groups), np.float64)
         bnv = np.zeros((k, self.vocabulary), np.float64) if self.exact_token_table else None
+        factors = self._joint_route_factors(group_prior, unigram=unigram)
+        do_sparse = bool(collect_sparse and not self.exact_token_table)
+        c_parts, w_parts, y_parts = ([], [], []) if do_sparse else (None, None, None)
+        top_r = min(3, k)
+
         for start in range(0, len(x), block):
             end = start + block
-            xb = x[start:end]
-            yb = y_emb[start:end]
             gb = y_grp[start:end]
             tb = y_tok[start:end]
-            t = self.route_joint(xb, yb, gb, group_prior, y_tok=tb, unigram=unigram)
+            t, xb, yb = self._route_joint_with_factors(x[start:end], y_emb[start:end], gb, tb, factors)
+            m_b = len(xb)
             bc += t.sum(0)
             bux += t.T @ xb
             bqx += t.T @ (xb * xb)
             buy += t.T @ yb
             bqy += t.T @ (yb * yb)
-            np.add.at(bng, (slice(None), gb), t.T)
+            oh_g = np.zeros((m_b, self.n_groups), np.float64)
+            oh_g[np.arange(m_b), gb] = 1.0
+            bng += t.T @ oh_g
             if self.exact_token_table:
-                np.add.at(bnv, (slice(None), tb), t.T)
-        return bc, bux, bqx, buy, bqy, bng, bnv
+                if self.vocabulary <= 512:
+                    oh_v = np.zeros((m_b, self.vocabulary), np.float64)
+                    oh_v[np.arange(m_b), tb] = 1.0
+                    bnv += t.T @ oh_v
+                else:
+                    np.add.at(bnv, (slice(None), tb), t.T)
+            elif do_sparse:
+                if k > top_r:
+                    top_idx = np.argpartition(-t, top_r - 1, axis=1)[:, :top_r]
+                    w_sub = t[np.arange(m_b)[:, None], top_idx]
+                    cf = top_idx.reshape(-1)
+                    wf = w_sub.reshape(-1)
+                    yf = np.repeat(tb, top_r)
+                else:
+                    cols_grid = np.broadcast_to(np.arange(k)[None, :], (m_b, k))
+                    cf = cols_grid.reshape(-1)
+                    wf = t.reshape(-1)
+                    yf = np.repeat(tb, k)
+                alive = wf >= 0.03
+                if np.any(alive):
+                    c_parts.append(cf[alive])
+                    w_parts.append(wf[alive])
+                    y_parts.append(yf[alive])
+
+        stats = (bc, bux, bqx, buy, bqy, bng, bnv)
+        if do_sparse:
+            return stats, (bc.copy(), c_parts, w_parts, y_parts)
+        return stats
 
     def _apply_stats(self, bc, bux, bqx, buy, bqy, bng, bnv, step, accumulate=False):
         if accumulate and self.k == len(bc) and float(self.C.sum()) > 0.0 and float(bc.sum()) > 0.0:
@@ -720,75 +801,32 @@ class ConceptLevel:
 
     def route_context(self, x):
         """Posterior membership T(z = k | x) using ONLY observed context x (marginalizing y)."""
-        log_pi, gx, vx, _, _ = self.parameters()
-        inv_vx = 1.0 / vx
-        log_det = np.log(vx).sum(axis=-1)
-        g2 = (gx * gx * inv_vx).sum(axis=-1)
-        x64 = np.asarray(x, np.float64)
-        quad = (x64 * x64) @ inv_vx.T - 2.0 * x64 @ (gx * inv_vx).T + g2[None, :]
-        return _softmax(log_pi[None, :] - 0.5 * self.view_scale * (quad + log_det[None, :]), axis=-1)
+        inv_vx, gx_inv_vx, const_x = self._ctx_route_factors()
+        n = len(x)
+        scale = 0.5 * self.view_scale
+        if n <= 8192:
+            x64 = np.asarray(x, np.float64)
+            quad = (x64 * x64) @ inv_vx.T - 2.0 * (x64 @ gx_inv_vx.T)
+            return _softmax(const_x[None, :] - scale * quad, axis=-1)
+        out = np.empty((n, self.k), np.float64)
+        for start in range(0, n, 8192):
+            end = min(start + 8192, n)
+            x64 = np.asarray(x[start:end], np.float64)
+            quad = (x64 * x64) @ inv_vx.T - 2.0 * (x64 @ gx_inv_vx.T)
+            out[start:end] = _softmax(const_x[None, :] - scale * quad, axis=-1)
+        return out
 
     def route_joint(self, x, y_emb, y_grp, group_prior, y_tok=None, unigram=None):
         """Target-weighted posterior membership T(z = k | x, y) during training."""
-        log_pi, gx, vx, gy, vy = self.parameters()
-        x64 = np.asarray(x, np.float64)
-        y64 = np.asarray(y_emb, np.float64)
-        inv_vx = 1.0 / vx
-        quad_x = (x64 * x64) @ inv_vx.T - 2.0 * x64 @ (gx * inv_vx).T + (gx * gx * inv_vx).sum(-1)[None, :]
-        ll_x = -0.5 * self.view_scale * (quad_x + np.log(vx).sum(-1)[None, :])
+        factors = self._joint_route_factors(group_prior, unigram=unigram)
+        t, _, _ = self._route_joint_with_factors(x, y_emb, y_grp, y_tok, factors)
+        return t
 
-        inv_vy = 1.0 / vy
-        quad_y = (y64 * y64) @ inv_vy.T - 2.0 * y64 @ (gy * inv_vy).T + (gy * gy * inv_vy).sum(-1)[None, :]
-        ll_y = -0.5 * (quad_y + np.log(vy).sum(-1)[None, :])
-
-        if self.exact_token_table and self.Nv is not None and y_tok is not None and unigram is not None:
-            dist_v = (self.Nv > 1e-6).sum(axis=1, keepdims=True)
-            p_v = categorical_reading(self.Nv, self.Nv.sum(axis=1, keepdims=True), dist_v, unigram[None, :], self.token_kappa, np)
-            ll_cat = np.log(np.maximum(p_v[:, y_tok].T, 1e-30))
-        else:
-            dist_g = (self.Ng > 1e-6).sum(axis=1, keepdims=True)
-            p_g = categorical_reading(self.Ng, self.Ng.sum(axis=1, keepdims=True), dist_g, group_prior[None, :], self.group_kappa, np)
-            ll_cat = np.log(np.maximum(p_g[:, y_grp].T, 1e-30))
-
-        wy = self.target_weight * (self.view_scale * self.dim_x / max(self.dim_y, 1))
-        return _softmax(log_pi[None, :] + ll_x + wy * (0.5 * ll_y / max(self.dim_y, 1) + ll_cat), axis=-1)
-
-    def _update_sparse_from_pairs(self, x, y_emb, y_grp, y_tok, group_prior, step, unigram=None, accumulate=False):
-        """Accumulate compact top-B soft sparse token counts per concept (sorted by token ID) for V > 4096."""
+    def _commit_sparse_pairs(self, batch_tot, c_parts, w_parts, y_parts, step, unigram=None, accumulate=False):
         if self.exact_token_table:
             return
         k = self.k
         B = self.sparse_cap
-        batch_tot = np.zeros(k, np.float64)
-        c_parts, w_parts, y_parts = [], [], []
-        block = 4096
-        top_r = min(3, k)
-        for start in range(0, len(x), block):
-            end = start + block
-            tb_tok = y_tok[start:end]
-            t = self.route_joint(x[start:end], y_emb[start:end], y_grp[start:end], group_prior, y_tok=tb_tok, unigram=unigram)
-            batch_tot += t.sum(0)
-            if k > top_r:
-                top_idx = np.argpartition(-t, top_r - 1, axis=1)[:, :top_r]
-                rows = np.arange(len(t))[:, None]
-                w_sub = t[rows, top_idx]
-                cf = top_idx.reshape(-1)
-                wf = w_sub.reshape(-1)
-                yf = np.repeat(tb_tok, top_r)
-                alive = wf >= 0.03
-                c_parts.append(cf[alive])
-                w_parts.append(wf[alive])
-                y_parts.append(yf[alive])
-            else:
-                rows_grid, cols_grid = np.meshgrid(np.arange(len(t)), np.arange(k), indexing='ij')
-                cf = cols_grid.reshape(-1)
-                wf = t.reshape(-1)
-                yf = np.repeat(tb_tok, k)
-                alive = wf >= 0.03
-                c_parts.append(cf[alive])
-                w_parts.append(wf[alive])
-                y_parts.append(yf[alive])
-
         c_flat = np.concatenate(c_parts) if c_parts else np.zeros(0, np.int64)
         w_flat = np.concatenate(w_parts) if w_parts else np.zeros(0, np.float64)
         y_flat = np.concatenate(y_parts) if y_parts else np.zeros(0, np.int64)
@@ -811,6 +849,12 @@ class ConceptLevel:
         for ci in range(k):
             a, b = int(cuts[ci]), int(cuts[ci + 1])
             tot_ci = (keep_s * float(self.Sv_tot[ci]) if has_prev else 0.0) + batch_s * float(batch_tot[ci])
+            if b <= a and has_prev and keep_s > 0.0:
+                new_idx[ci] = self.Sv_idx[ci]
+                new_val[ci] = self.Sv_val[ci] * keep_s
+                new_tot[ci] = max(tot_ci, float(new_val[ci, new_idx[ci] >= 0].sum()))
+                new_dist[ci] = float(self.Sv_dist[ci])
+                continue
             tok_parts, val_parts = [], []
             if keep_s > 0.0 and has_prev:
                 valid = self.Sv_idx[ci] >= 0
@@ -853,7 +897,6 @@ class ConceptLevel:
         k = self.k
         out = np.zeros((N, k), np.float64)
         for ci in range(k):
-            m_len = int(min(self.Sv_dist[ci], self.Sv_idx.shape[1]))
             valid = self.Sv_idx[ci] >= 0
             if not np.any(valid):
                 continue
@@ -870,27 +913,59 @@ class ConceptLevel:
         return out
 
     def em_update(self, x, y_emb, y_grp, y_tok, group_prior, step=1.0, iters=1, unigram=None, accumulate=False):
-        """Run target-weighted Natural-EM iterations (or exact online accumulation across pieces)."""
+        """Run single-pass target-weighted Natural-EM iterations (or exact online accumulation across pieces)."""
+        want_sparse = not self.exact_token_table
         if accumulate:
-            stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram)
-            self._apply_stats(*stats, step=step, accumulate=True)
-            if not self.exact_token_table:
-                self._update_sparse_from_pairs(x, y_emb, y_grp, y_tok, group_prior, step=step, unigram=unigram, accumulate=True)
+            if want_sparse:
+                stats, sp_data = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram, collect_sparse=True)
+                self._apply_stats(*stats, step=step, accumulate=True)
+                self._commit_sparse_pairs(*sp_data, step=step, unigram=unigram, accumulate=True)
+            else:
+                stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram)
+                self._apply_stats(*stats, step=step, accumulate=True)
             return
-        for _ in range(iters):
-            stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram)
-            self._apply_stats(*stats, step=step)
-        if not self.exact_token_table:
-            self._update_sparse_from_pairs(x, y_emb, y_grp, y_tok, group_prior, step=step, unigram=unigram)
+        n_it = max(1, int(iters))
+        for it in range(n_it):
+            last_it = (it == n_it - 1)
+            if want_sparse and last_it:
+                stats, sp_data = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram, collect_sparse=True)
+                self._apply_stats(*stats, step=step)
+                self._commit_sparse_pairs(*sp_data, step=step, unigram=unigram, accumulate=False)
+            else:
+                stats = self._batch_stats_chunked(x, y_emb, y_grp, y_tok, group_prior, unigram=unigram)
+                self._apply_stats(*stats, step=step)
+
+    def residual_only(self, x):
+        """L3-cache-friendly standardized residual without materializing the full (N, K) float64 responsibility matrix."""
+        _, gx, vx, _, _ = self.parameters()
+        inv_vx, gx_inv_vx, const_x = self._ctx_route_factors()
+        n = len(x)
+        scale = 0.5 * self.view_scale
+        out = np.empty((n, self.dim_x), np.float32)
+        for start in range(0, n, 8192):
+            end = min(start + 8192, n)
+            x64 = np.asarray(x[start:end], np.float64)
+            quad = (x64 * x64) @ inv_vx.T - 2.0 * (x64 @ gx_inv_vx.T)
+            tb = _softmax(const_x[None, :] - scale * quad, axis=-1)
+            out[start:end] = ((x64 - tb @ gx) / np.sqrt(tb @ vx + 1e-4)).astype(np.float32)
+        return out
 
     def residual(self, x, t=None):
         """Standardized context residual (x - g_bar) / s_bar passed to the next level."""
         if t is None:
             t = self.route_context(x)
         _, gx, vx, _, _ = self.parameters()
-        g_bar = t @ gx
-        s_bar = np.sqrt(t @ vx + 1e-4)
-        return ((x - g_bar) / s_bar).astype(np.float32), t
+        n = len(x)
+        if n <= 8192:
+            g_bar = t @ gx
+            s_bar = np.sqrt(t @ vx + 1e-4)
+            return ((x - g_bar) / s_bar).astype(np.float32), t
+        out = np.empty((n, self.dim_x), np.float32)
+        for start in range(0, n, 8192):
+            end = min(start + 8192, n)
+            tb = t[start:end]
+            out[start:end] = ((x[start:end] - tb @ gx) / np.sqrt(tb @ vx + 1e-4)).astype(np.float32)
+        return out, t
 
     def group_probs(self, t, prior_g):
         dist_g = (self.Ng > 1e-6).sum(axis=1, keepdims=True)
@@ -903,7 +978,8 @@ class ConceptLevel:
         return t @ (self.Ng / denom[:, None]) + (t @ (w_k / denom))[:, None] * prior_g
 
     def token_probs_full(self, t, prior_v, prior_g, unit_embeddings, members_by_group, unigram,
-                         groups=None, group_log_pu=None):
+                         groups=None, group_log_pu=None, group_pu=None,
+                         grp_order=None, grp_cuts=None, grp_nonempty=None):
         N = len(t)
         V = self.vocabulary
         if self.exact_token_table and self.Nv is not None:
@@ -920,14 +996,23 @@ class ConceptLevel:
             _, _, _, gy, _ = self.parameters()
             y_hat = t @ gy
             scale = self.inv_scale
-            if groups is not None and group_log_pu is not None and scale == 0.0:
-                p_cont = pg[:, groups] * np.exp(group_log_pu)[None, :]
+            if groups is not None and scale == 0.0 and (group_pu is not None or group_log_pu is not None):
+                pu_vec = group_pu if group_pu is not None else np.exp(group_log_pu)
+                p_cont = pg[:, groups] * pu_vec[None, :]
             elif groups is not None and group_log_pu is not None and N == 1:
                 logits_1d = (y_hat[0] @ unit_embeddings.T) * scale + group_log_pu
-                g_max = np.full(self.n_groups, -np.inf, np.float64)
-                np.maximum.at(g_max, groups, logits_1d)
-                e = np.exp(logits_1d - g_max[groups])
-                g_sum = np.bincount(groups, weights=e, minlength=self.n_groups)
+                if grp_order is not None and grp_cuts is not None and grp_nonempty is not None and len(grp_cuts):
+                    ls = logits_1d[grp_order]
+                    g_max = np.full(self.n_groups, -np.inf, np.float64)
+                    g_max[grp_nonempty] = np.maximum.reduceat(ls, grp_cuts)
+                    e = np.exp(logits_1d - g_max[groups])
+                    g_sum = np.zeros(self.n_groups, np.float64)
+                    g_sum[grp_nonempty] = np.add.reduceat(e[grp_order], grp_cuts)
+                else:
+                    g_max = np.full(self.n_groups, -np.inf, np.float64)
+                    np.maximum.at(g_max, groups, logits_1d)
+                    e = np.exp(logits_1d - g_max[groups])
+                    g_sum = np.bincount(groups, weights=e, minlength=self.n_groups)
                 p_cont = (pg[0, groups] * (e / np.maximum(g_sum[groups], 1e-300)))[None, :]
             else:
                 p_cont = np.empty((N, V), np.float64)
@@ -949,13 +1034,17 @@ class ConceptLevel:
             denom = self.Sv_tot + w_k
             carry = (t @ ((rem_k + w_k) / denom))[:, None]
             out = carry * out
-            for ci in range(self.k):
+            active_c = np.flatnonzero(t.max(axis=0) > 1e-12)
+            for ci in active_c:
                 valid = self.Sv_idx[ci] >= 0
                 if not np.any(valid):
                     continue
                 toks = self.Sv_idx[ci, valid]
-                vals = (self.Sv_val[ci, valid] / denom[ci]).astype(np.float64)
-                out[:, toks] += t[:, ci:ci + 1] * vals[None, :]
+                vals = self.Sv_val[ci, valid] / denom[ci]
+                if N == 1:
+                    out[0, toks] += float(t[0, ci]) * vals
+                else:
+                    out[:, toks] += t[:, ci:ci + 1] * vals[None, :]
         return out, pg
 
     def target_probs(self, t, y_tok, y_grp, prior_tok, prior_grp, unit_embeddings, members_by_group, unigram):
@@ -1032,6 +1121,7 @@ class ConceptLevel:
             inv_scale=self.inv_scale, level_mix=self.level_mix,
         )
         other.sparse_cap = self.sparse_cap
+        other.split_cooldown = self.split_cooldown
         other.C = self.C.copy()
         other.Ux = self.Ux.copy()
         other.Qx = self.Qx.copy()
@@ -1050,22 +1140,24 @@ class ConceptLevel:
         return other
 
     def split_indices(self, indices, x, y_emb, y_grp, y_tok, group_prior, unigram=None):
-        """Selectively split ONLY the listed concepts via local responsibility-partitioning EM while conserving historical corpus mass."""
+        """Selectively split ONLY the listed concepts via local responsibility-partitioning EM while conserving
+        100% of multi-step historical corpus moments, group counts, and sparse follower counts across the two children."""
         indices = [int(i) for i in indices if 0 <= int(i) < self.k]
         if not indices:
             return 0
-        if len(x) > 131072:
-            stride = max(1, len(x) // 131072)
+        if len(x) > 65536:
+            stride = max(1, len(x) // 65536)
             x, y_emb, y_grp, y_tok = x[::stride], y_emb[::stride], y_grp[::stride], y_tok[::stride]
         t_cols = []
         block = 4096
         idx_arr = np.asarray(indices, np.int64)
+        factors = self._joint_route_factors(group_prior, unigram=unigram)
         for start in range(0, len(x), block):
             end = start + block
-            tb = self.route_joint(x[start:end], y_emb[start:end], y_grp[start:end], group_prior, y_tok=y_tok[start:end], unigram=unigram)
+            tb, _, _ = self._route_joint_with_factors(x[start:end], y_emb[start:end], y_grp[start:end], y_tok[start:end], factors)
             t_cols.append(tb[:, idx_arr])
         t_sub = np.concatenate(t_cols, axis=0) if t_cols else np.zeros((0, len(indices)), np.float64)
-        _, gx, _, gy, _ = self.parameters()
+        _, gx, vx, gy, vy = self.parameters()
         keep_mask = np.ones(self.k, dtype=bool)
         new_C, new_Ux, new_Qx, new_Uy, new_Qy, new_Ng = [], [], [], [], [], []
         new_Nv = [] if self.exact_token_table else None
@@ -1114,56 +1206,106 @@ class ConceptLevel:
 
             w0 = ws * (1.0 - r_right)
             w1 = ws * r_right
-            if min(float(w0.sum()), float(w1.sum())) < 2.0:
+            w0_sum, w1_sum = float(w0.sum()), float(w1.sum())
+            if min(w0_sum, w1_sum) < 2.0:
                 continue
-            w_tot = max(float(w0.sum() + w1.sum()), 1e-9)
+            w_tot = max(w0_sum + w1_sum, 1e-9)
+            f0, f1 = w0_sum / w_tot, w1_sum / w_tot
             parent_c = max(float(self.C[idx]), w_tot)
-            parent_ng_sum = max(float(self.Ng[idx].sum()), 1e-9)
-            parent_ng_dist = self.Ng[idx] / parent_ng_sum
+            has_hist = parent_c > 1.25 * w_tot
             keep_mask[idx] = False
 
-            for wp in (w0, w1):
-                wp_sum = max(float(wp.sum()), 1e-9)
-                frac = wp_sum / w_tot
-                c_child = parent_c * frac
-                scale_c = c_child / wp_sum
-                new_C.append(c_child)
-                new_Ux.append((wp @ xb_s) * scale_c)
-                new_Qx.append((wp @ (xb_s * xb_s)) * scale_c)
-                new_Uy.append((wp @ yb_s) * scale_c)
-                new_Qy.append((wp @ (yb_s * yb_s)) * scale_c)
+            # Sample moments and historical barycenter anchoring (f0 * mu0 + f1 * mu1 == mu_parent)
+            mx_bar = ((w0 + w1) @ xb_s) / w_tot
+            my_bar = ((w0 + w1) @ yb_s) / w_tot
+            ng0 = np.bincount(gb_s, weights=w0, minlength=self.n_groups)
+            ng1 = np.bincount(gb_s, weights=w1, minlength=self.n_groups)
+            tau = 2.0
+            r0_g = (ng0 + tau * f0) / (ng0 + ng1 + tau)
+            r_g_pair = (r0_g, 1.0 - r0_g)
 
-                ng_emp = np.zeros(self.n_groups, np.float64)
-                np.add.at(ng_emp, gb_s, wp)
-                inherit_w = min(0.15 * c_child, 24.0) if parent_c > 1.5 * w_tot else 0.0
-                ng_child = c_child * ((ng_emp + inherit_w * parent_ng_dist) / (wp_sum + inherit_w))
+            if self.exact_token_table:
+                nv0 = np.bincount(tb_s, weights=w0, minlength=self.vocabulary)
+                nv1 = np.bincount(tb_s, weights=w1, minlength=self.vocabulary)
+                r0_v = (nv0 + tau * f0) / (nv0 + nv1 + tau)
+                r_v_pair = (r0_v, 1.0 - r0_v)
+                nv_emp_pair = (nv0, nv1)
+            else:
+                ut_s, inv_s = np.unique(tb_s, return_inverse=True)
+                sv0_emp = np.bincount(inv_s, weights=w0)
+                sv1_emp = np.bincount(inv_s, weights=w1)
+                if has_sv and has_hist:
+                    p_valid = self.Sv_idx[idx] >= 0
+                    p_toks = self.Sv_idx[idx, p_valid].astype(np.int64)
+                    p_vals = self.Sv_val[idx, p_valid]
+                    union_t = np.unique(np.concatenate([ut_s.astype(np.int64), p_toks])) if len(p_toks) else ut_s.astype(np.int64)
+                    emp0_u = np.zeros(len(union_t), np.float64)
+                    emp1_u = np.zeros(len(union_t), np.float64)
+                    pos_e = np.searchsorted(union_t, ut_s)
+                    emp0_u[pos_e] = sv0_emp
+                    emp1_u[pos_e] = sv1_emp
+                    hist_u = np.zeros(len(union_t), np.float64)
+                    if len(p_toks):
+                        pos_p = np.searchsorted(union_t, p_toks)
+                        hist_u[pos_p] = p_vals
+                    r0_u = (emp0_u + tau * f0) / (emp0_u + emp1_u + tau)
+                    hist_rem_scale = max(float(self.Sv_tot[idx]) - w_tot, 0.0) / max(float(self.Sv_tot[idx]), 1e-9)
+                    sv_u_pair = (hist_rem_scale * r0_u * hist_u + emp0_u,
+                                 hist_rem_scale * (1.0 - r0_u) * hist_u + emp1_u)
+                    sv_tot_base = max(parent_c, float(self.Sv_tot[idx]))
+                    sv_dist_base = max(float(len(union_t)), float(self.Sv_dist[idx]))
+                else:
+                    union_t = ut_s.astype(np.int64)
+                    scale_0 = (parent_c * f0) / max(w0_sum, 1e-9)
+                    scale_1 = (parent_c * f1) / max(w1_sum, 1e-9)
+                    sv_u_pair = (sv0_emp * scale_0, sv1_emp * scale_1)
+                    sv_tot_base = parent_c
+                    sv_dist_base = float(len(union_t))
+
+            for child_i, (wp, wp_sum, frac) in enumerate(((w0, w0_sum, f0), (w1, w1_sum, f1))):
+                c_child = parent_c * frac
+                new_C.append(c_child)
+                mx_s = (wp @ xb_s) / wp_sum
+                my_s = (wp @ yb_s) / wp_sum
+                vx_s = np.maximum((wp @ (xb_s * xb_s)) / wp_sum - mx_s * mx_s, 0.015)
+                vy_s = np.maximum((wp @ (yb_s * yb_s)) / wp_sum - my_s * my_s, 0.015)
+                if has_hist:
+                    mx_c = gx[idx] + (mx_s - mx_bar)
+                    my_c = gy[idx] + (my_s - my_bar)
+                    vx_c = 0.5 * vx_s + 0.5 * vx[idx]
+                    vy_c = 0.5 * vy_s + 0.5 * vy[idx]
+                else:
+                    mx_c, my_c, vx_c, vy_c = mx_s, my_s, vx_s, vy_s
+                new_Ux.append(c_child * mx_c)
+                new_Qx.append(c_child * (vx_c + mx_c * mx_c))
+                new_Uy.append(c_child * my_c)
+                new_Qy.append(c_child * (vy_c + my_c * my_c))
+
+                ng_emp = ng0 if child_i == 0 else ng1
+                if has_hist:
+                    hist_ng_scale = max(float(self.Ng[idx].sum()) - w_tot, 0.0) / max(float(self.Ng[idx].sum()), 1e-9)
+                    ng_child = hist_ng_scale * r_g_pair[child_i] * self.Ng[idx] + ng_emp
+                else:
+                    ng_child = ng_emp * (c_child / wp_sum)
                 new_Ng.append(ng_child)
 
                 if self.exact_token_table:
-                    nv_emp = np.zeros(self.vocabulary, np.float64)
-                    np.add.at(nv_emp, tb_s, wp)
-                    if parent_c > 1.5 * w_tot and self.Nv is not None:
-                        par_nv_dist = self.Nv[idx] / max(float(self.Nv[idx].sum()), 1e-9)
-                        nv_child = c_child * ((nv_emp + inherit_w * par_nv_dist) / (wp_sum + inherit_w))
+                    nv_emp = nv_emp_pair[child_i]
+                    if has_hist and self.Nv is not None:
+                        hist_nv_scale = max(float(self.Nv[idx].sum()) - w_tot, 0.0) / max(float(self.Nv[idx].sum()), 1e-9)
+                        nv_child = hist_nv_scale * r_v_pair[child_i] * self.Nv[idx] + nv_emp
                     else:
-                        nv_child = nv_emp * scale_c
+                        nv_child = nv_emp * (c_child / wp_sum)
                     new_Nv.append(nv_child)
                 else:
                     s_idx = np.full(self.sparse_cap, -1, np.int32)
                     s_val = np.zeros(self.sparse_cap, np.float64)
-                    utoks, inv = np.unique(tb_s, return_inverse=True)
-                    uvals = np.bincount(inv, weights=wp) * scale_c
-                    full_dist = float(len(utoks))
-                    if has_sv and parent_c > 1.5 * w_tot:
-                        valid = self.Sv_idx[idx] >= 0
-                        if np.any(valid):
-                            utoks = np.concatenate([utoks.astype(np.int64), self.Sv_idx[idx, valid].astype(np.int64)])
-                            uvals = np.concatenate([uvals * 0.85, self.Sv_val[idx, valid] * (0.15 * frac)])
-                            utoks, inv2 = np.unique(utoks, return_inverse=True)
-                            uvals = np.bincount(inv2, weights=uvals)
-                            full_dist = max(full_dist, float(self.Sv_dist[idx]) * frac)
+                    utoks = union_t
+                    uvals = sv_u_pair[child_i]
+                    pos_nz = uvals > 1e-9
+                    utoks, uvals = utoks[pos_nz], uvals[pos_nz]
                     if len(utoks) > self.sparse_cap:
-                        ord_u = np.argsort(-uvals, kind='stable')[:self.sparse_cap]
+                        ord_u = np.argpartition(-uvals, self.sparse_cap - 1)[:self.sparse_cap]
                         utoks, uvals = utoks[ord_u], uvals[ord_u]
                         ord_k = np.argsort(utoks)
                         utoks, uvals = utoks[ord_k], uvals[ord_k]
@@ -1172,8 +1314,8 @@ class ConceptLevel:
                     s_val[:m_len] = uvals
                     new_Sv_idx.append(s_idx)
                     new_Sv_val.append(s_val)
-                    new_Sv_tot.append(max(c_child, float(uvals.sum())))
-                    new_Sv_dist.append(max(full_dist, float(m_len)))
+                    new_Sv_tot.append(max(sv_tot_base * frac, float(uvals.sum())))
+                    new_Sv_dist.append(max(sv_dist_base * frac, float(m_len)))
 
         if not new_C:
             return 0
@@ -1389,7 +1531,7 @@ class UnifiedCursor:
 
     def observe(self, token, remember=True):
         token = int(token)
-        if remember and self.model.use_cache and self.state_x is not None and self.model._token_cacheable(token):
+        if remember and self.model.use_cache and self.state_x is not None and self.model._pair_cacheable(self.prev1, token):
             norm = max(float(np.linalg.norm(self.state_x)), 1e-12)
             self.keys.append((self.state_x / norm).astype(np.float32))
             self.after.append(token)
@@ -1463,6 +1605,8 @@ class UnifiedConceptLM:
         self.cache_sentinel = 1e6
         self.inv_scale = 1.0
         self.tokens_trained = 0
+        self._calibrated_tokens = -1
+        self._layer_cooldown = 0
         self.growth_history: list[dict] = []
         self.model = None  # populated with SimpleNamespace(net=self, tables={}) once initialized
 
@@ -1478,8 +1622,9 @@ class UnifiedConceptLM:
         other.group_prior = self.group_prior.copy()
         if hasattr(self, 'group_log_pu'):
             other.group_log_pu = self.group_log_pu.copy()
-        if hasattr(self, 'cache_mask'):
-            other.cache_mask = self.cache_mask.copy()
+        for attr in ('group_pu', '_grp_order', '_grp_cuts', '_grp_nonempty', 'cache_mask'):
+            if hasattr(self, attr):
+                setattr(other, attr, getattr(self, attr).copy())
         other.levels = [lvl.clone() for lvl in self.levels]
         other.lex_layers = [lx.clone() for lx in self.lex_layers]
         if self.model is not None:
@@ -1540,6 +1685,10 @@ class UnifiedConceptLM:
         self.read = 0
         self.trace = []
         self.races = []
+        self._calibrated_tokens = -1
+        self._layer_cooldown = 0
+        for lvl in self.levels:
+            lvl.split_cooldown = 0
         self.network_done = False
 
     def _set_groups(self, groups):
@@ -1552,14 +1701,21 @@ class UnifiedConceptLM:
         self.group_prior = np.maximum(self.group_prior, 1e-12)
         self.group_prior /= self.group_prior.sum()
         self.group_log_pu = np.zeros(self.vocabulary, np.float64)
+        self.group_pu = np.zeros(self.vocabulary, np.float64)
         for mem in self.members_by_group:
             if len(mem):
                 pu = self.unigram[mem] / max(float(self.unigram[mem].sum()), 1e-30)
+                self.group_pu[mem] = pu
                 self.group_log_pu[mem] = np.log(np.maximum(pu, 1e-30))
-        cap_u = 0.025 if self.vocabulary > 4096 else 1.0
+        self._grp_order = order
+        self._grp_nonempty = np.flatnonzero(counts > 0)
+        self._grp_cuts = np.r_[0, np.cumsum(counts[self._grp_nonempty])[:-1]] if len(self._grp_nonempty) else np.zeros(0, np.int64)
+        cap_u = 0.012 if self.vocabulary > 4096 else 1.0
         self.cache_mask = (self.unigram <= cap_u)
         if 0 <= self.eos < len(self.cache_mask):
             self.cache_mask[self.eos] = False
+        if self.vocabulary >= 256 and self.eos == 0:
+            self.cache_mask[:min(3, len(self.cache_mask))] = False
 
     def _accumulate_unigram(self, ids):
         ids = np.asarray(ids, np.int64)
@@ -1661,26 +1817,33 @@ class UnifiedConceptLM:
             p_cur = self.lex_layers[1].apply_targets(k2, v2, y, s2, p_cur, kappa=kp2)
         return p_cur if eta >= 1.0 else ((1.0 - eta) * base_p + eta * p_cur)
 
-    def _calibrate_lex(self, val_docs):
-        if not self.lex_layers or not val_docs or self.encoder is None or not self.levels:
-            return
-        if not any(len(lx.keys) > 0 for lx in self.lex_layers):
-            self.lex_mix = 0.0
-            return
-        prepared = []
+    def _prepare_lex_val(self, val_docs):
+        if not val_docs or self.encoder is None:
+            return []
+        ctx = []
         for doc in val_docs[:24]:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
             x = self.encoder.encode_document(doc[:-1], normalize=True)
-            bp = self.target_probs_context(x, doc[1:])
             (k1, v1, s1), (k2, v2, s2) = self._doc_lex_keys_and_saliences(doc)
-            prepared.append((doc[1:], bp, k1, v1, s1, k2, v2, s2))
-        if not prepared:
+            ctx.append((doc[1:], x, k1, v1, s1, k2, v2, s2))
+        return ctx
+
+    def _calibrate_lex(self, val_docs, prepared_ctx=None):
+        if not self.lex_layers or (not val_docs and not prepared_ctx) or self.encoder is None or not self.levels:
             return
+        if not any(len(lx.keys) > 0 for lx in self.lex_layers):
+            self.lex_mix = 0.0
+            return
+        ctx = prepared_ctx if prepared_ctx is not None else self._prepare_lex_val(val_docs)
+        if not ctx:
+            return
+        prepared = [(y, self.target_probs_context(x, y), k1, v1, s1, k2, v2, s2)
+                    for y, x, k1, v1, s1, k2, v2, s2 in ctx]
 
         base_nll = float(-np.log(np.maximum(np.concatenate([it[1] for it in prepared]), 1e-300)).mean())
-        kp_grid = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+        kp_grid = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 
         best_kp1, best_nll1 = self.lex_layers[0].kappa, float('inf')
         for kp1 in kp_grid:
@@ -1709,18 +1872,40 @@ class UnifiedConceptLM:
 
         bp_cat = np.concatenate([it[1] for it in prepared])
         best_eta, best_mix_nll = 0.0, base_nll
-        for eta in (0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0):
+        for eta in (0.0, 0.2, 0.4, 0.6, 0.75, 0.85):
             cand = bp_cat if eta <= 0.0 else (p2_cat if eta >= 1.0 else ((1.0 - eta) * bp_cat + eta * p2_cat))
             nll = float(-np.log(np.maximum(cand, 1e-300)).mean())
             if nll < best_mix_nll - 1e-6:
                 best_mix_nll, best_eta = nll, float(eta)
         self.lex_mix = best_eta
 
-    def _token_cacheable(self, token):
+    def _pair_cacheable(self, prev_token, next_token):
+        nt = int(next_token)
         mask = getattr(self, 'cache_mask', None)
-        if mask is None:
-            return int(token) != self.eos
-        return bool(mask[int(token)])
+        ok_next = bool(mask[nt]) if mask is not None else (nt != self.eos)
+        if not ok_next:
+            return False
+        if self.vocabulary > 4096:
+            pt = int(prev_token)
+            if pt < 0 or pt == self.eos:
+                return False
+            gates = self.encoder.token_gates if self.encoder is not None else None
+            if gates is not None and float(gates[pt]) < 0.20:
+                return False
+        return True
+
+    def _doc_cache_valid_src(self, doc):
+        doc = np.asarray(doc, np.int64)
+        nxt = doc[1:]
+        mask = getattr(self, 'cache_mask', None)
+        v_src = mask[nxt].copy() if mask is not None else (nxt != self.eos)
+        if self.vocabulary > 4096:
+            prv = doc[:-1]
+            v_src &= (prv != self.eos)
+            gates = self.encoder.token_gates if self.encoder is not None else None
+            if gates is not None:
+                v_src &= (gates[prv] >= 0.20)
+        return v_src
 
     def _encode_pairs(self, docs, check=None):
         xs, y_toks = [], []
@@ -1841,27 +2026,50 @@ class UnifiedConceptLM:
             p_tok, p_grp = lvl.target_probs(t, y_val, y_grp, p_tok, p_grp, u_emb, self.members_by_group, self.unigram)
             cur_x, _ = lvl.residual(cur_x, t=t)
 
-    def _calibrate_cache(self, val_docs):
-        if not self.use_cache or not val_docs or self.encoder is None or not self.levels:
-            return
-        doc_data = []
-        mask = getattr(self, 'cache_mask', None)
+    def _prepare_cache_val(self, val_docs):
+        if not self.use_cache or not val_docs or self.encoder is None:
+            return []
+        ctx = []
         for doc in val_docs[:16]:
+            doc = np.asarray(doc, np.int64)
             if len(doc) < 3:
                 continue
             x = self.encoder.encode_document(doc[:-1], normalize=True)
-            base_p = self._apply_lexical_targets(doc, self.target_probs_context(x, doc[1:]))
+            nxt = doc[1:]
+            T = len(nxt)
             norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
-            v_src = mask[doc[1:]] if mask is not None else (doc[1:] != self.eos)
-            doc_data.append((x / norms, doc[1:], base_p, v_src))
-        if not doc_data:
+            xn = x / norms
+            v_src = self._doc_cache_valid_src(doc)
+            earlier = np.tril(np.ones((T, T), dtype=bool), -1) & np.asarray(v_src, dtype=bool)[None, :]
+            dots = xn @ xn.T
+            same = nxt[None, :] == nxt[:, None]
+            ctx.append((doc, x, nxt, dots, earlier, same))
+        return ctx
+
+    def _calibrate_cache(self, val_docs, prepared_ctx=None):
+        if not self.use_cache or (not val_docs and not prepared_ctx) or self.encoder is None or not self.levels:
             return
-        best_nll = float(np.mean([-np.log(np.maximum(bp, 1e-300)).mean() for _, _, bp, _ in doc_data]))
+        ctx = prepared_ctx if prepared_ctx is not None else self._prepare_cache_val(val_docs)
+        if not ctx:
+            return
+        eval_docs = []
+        for doc, x, nxt, dots, earlier, same in ctx:
+            bp = self._apply_lexical_targets(doc, self.target_probs_context(x, nxt))
+            eval_docs.append((bp, dots, earlier, same))
+        best_nll = float(-np.log(np.maximum(np.concatenate([bp for bp, _, _, _ in eval_docs]), 1e-300)).mean())
         best_pair = (self.cache_temp, 1e6)
         for temp in (4.0, 8.0, 12.0):
+            scaled_list = [np.where(earlier, dots * temp, -np.inf) for _, dots, earlier, _ in eval_docs]
+            max_list = [sc.max(axis=1) for sc in scaled_list]
             for sent in (4.0, 6.0, 8.0, 10.0, 14.0):
-                losses = [-np.log(np.maximum(self._apply_cache_targets(bp, xn, nxt, temp, sent, vs), 1e-300))
-                          for xn, nxt, bp, vs in doc_data]
+                losses = []
+                for (bp, _, earlier, same), sc, mx in zip(eval_docs, scaled_list, max_list):
+                    top = np.maximum(mx, sent)
+                    e = np.where(earlier, np.exp(sc - top[:, None]), 0.0)
+                    e0 = np.exp(sent - top)
+                    tot = e.sum(axis=1) + e0
+                    p = (e0 / tot) * bp + (e * same).sum(axis=1) / tot
+                    losses.append(-np.log(np.maximum(p, 1e-300)))
                 nll = float(np.concatenate(losses).mean())
                 if nll < best_nll - 1e-5:
                     best_nll, best_pair = nll, (temp, sent)
@@ -1871,17 +2079,46 @@ class UnifiedConceptLM:
         return self.budget_bytes <= 0 or self.nbytes() < self.budget_bytes
 
     def _build_watch_evaluator(self, fallback_docs):
+        """Precompute validation context encodings matching ``logp(piece, np.arange(1, len(piece)))`` on ``self.watch``."""
+        segments = []
         if self.watch:
-            raw = [doc for p in self.watch for doc in _split_documents(p, self.eos, self.max_context)]
-            docs = _cap_validation_docs(raw, max_tokens=4096)
+            cap_win = max(int(self.max_context or 512), 512)
+            total_toks = 0
+            for piece in self.watch:
+                piece = np.asarray(piece, np.int64)
+                if len(piece) < 2:
+                    continue
+                bounds = np.unique(np.r_[0, np.flatnonzero(piece == self.eos) + 1, len(piece)])
+                for a, b in zip(bounds[:-1], bounds[1:]):
+                    a_i, b_i = int(a), int(b)
+                    if b_i <= a_i:
+                        continue
+                    if b_i - a_i <= max(1024, cap_win):
+                        segments.append((np.r_[self.eos, piece[a_i:b_i]], a_i == 0))
+                        total_toks += (b_i - a_i) - (1 if a_i == 0 else 0)
+                    else:
+                        for off in range(a_i, b_i, cap_win):
+                            end_off = min(off + cap_win, b_i)
+                            drop0 = (off == 0)
+                            segments.append((np.r_[self.eos, piece[off:end_off]], drop0))
+                            total_toks += (end_off - off) - (1 if drop0 else 0)
+                            if total_toks >= 8192:
+                                break
+                if total_toks >= 16384:
+                    break
         else:
-            docs = _cap_validation_docs(fallback_docs, max_tokens=4096)
-        if not docs or self.encoder is None:
+            for doc in _cap_validation_docs(fallback_docs, max_tokens=4096):
+                doc = np.asarray(doc, np.int64)
+                if len(doc) >= 2:
+                    segments.append((doc, False))
+        if not segments:
             return None
-        mask = getattr(self, 'cache_mask', None)
+        if self.encoder is None:
+            uninit_nll = float(math.log(max(self.vocabulary, 1)))
+            return lambda: uninit_nll
+
         cached = []
-        for doc in docs:
-            doc = np.asarray(doc, np.int64)
+        for doc, drop_first in segments:
             if len(doc) < 2:
                 continue
             x = self.encoder.encode_document(doc[:-1], normalize=True)
@@ -1890,21 +2127,21 @@ class UnifiedConceptLM:
             if T >= 2:
                 norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
                 xn = x / norms
-                v_src = mask[nxt] if mask is not None else (nxt != self.eos)
+                v_src = self._doc_cache_valid_src(doc)
                 earlier = np.tril(np.ones((T, T), dtype=bool), -1) & np.asarray(v_src, dtype=bool)[None, :]
                 dots = xn @ xn.T
                 same = nxt[None, :] == nxt[:, None]
             else:
                 dots = earlier = same = None
-            cached.append((doc, x, nxt, dots, earlier, same))
+            cached.append((doc, x, nxt, dots, earlier, same, drop_first))
         if not cached:
             return None
 
         def evaluate():
-            if not self.levels:
-                return None
+            if self.encoder is None or not self.levels:
+                return float(math.log(max(self.vocabulary, 1)))
             losses = []
-            for doc, x, nxt, dots, earlier, same in cached:
+            for doc, x, nxt, dots, earlier, same, drop_first in cached:
                 p = self._apply_lexical_targets(doc, self.target_probs_context(x, nxt))
                 if self.use_cache and dots is not None:
                     scores = np.where(earlier, dots * self.cache_temp, -np.inf)
@@ -1913,23 +2150,33 @@ class UnifiedConceptLM:
                     e0 = np.exp(self.cache_sentinel - top)
                     tot = e.sum(axis=1) + e0
                     p = (e0 / tot) * p + (e * same).sum(axis=1) / tot
-                losses.append(-np.log(np.maximum(p, 1e-300)))
-            return float(np.concatenate(losses).mean())
+                p_used = p[1:] if drop_first else p
+                if len(p_used):
+                    losses.append(-np.log(np.maximum(p_used, 1e-300)))
+            return float(np.concatenate(losses).mean()) if losses else None
 
         return evaluate
 
     def _run_morphogenesis(self, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
                            growth_rounds=16, split_batch=0, em_iters=3, em_step=1.0, check=None,
-                           first_piece=True, watch_fn=None, step_bounds=None, started=None, piece_len=0):
-        """Data-driven multi-level morphogenesis: grows concepts across all levels and adds residual depth
-        automatically until held-out NLL stops improving by > 1 SE, conserving historical corpus statistics."""
-        if not len(x_va) or not self.levels:
-            return
+                           first_piece=True, watch_fn=None, started=None, piece_len=0, progress_span=None,
+                           sub_step=None, sub_total=None):
+        """Data-driven multi-level morphogenesis: grows concepts across levels via selective local target-variance
+        splits and adds residual depth automatically whenever paired held-out NLL improves by > 1 SE."""
+        if not len(x_va) or not self.levels or growth_rounds <= 0:
+            return False, []
         allowed = self.kinds_allowed
         allow_split = allowed is None or 'concetti' in allowed
         allow_layer = allowed is None or 'strato' in allowed
         max_k = self.limits['max_concepts'] if self.limits.get('max_concepts') else self.max_concepts
         max_l = self.limits['max_layers'] if self.limits.get('max_layers') else self.max_levels
+        eff_max_l = max_l if max_l > 0 else 4
+
+        if getattr(self, '_layer_cooldown', 0) > 0:
+            self._layer_cooldown -= 1
+        for lvl in self.levels:
+            if getattr(lvl, 'split_cooldown', 0) > 0:
+                lvl.split_cooldown -= 1
 
         base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
         if not self.growth_history:
@@ -1937,32 +2184,37 @@ class UnifiedConceptLM:
                 event='init', levels=[l.k for l in self.levels], val_nll=float(-base_lp.mean()),
             ))
 
-        prev_watch_nll = watch_fn() if watch_fn is not None else float(-base_lp.mean())
-        best_watch_nll = prev_watch_nll
-        last_emit = [0.0]
+        live_watch = watch_fn() if watch_fn is not None else float(-base_lp.mean())
+        best_watch_nll = live_watch
+        last_emit = [time.monotonic()]
+        grew_any = False
+        notes = []
 
-        def emit_race(rnd_num, c_idx, c_labels, c_scores, ref_nll, base_shape, cand_shape=None,
-                      done_frac=0.5, evaluating=False, projection=None, grew_flag=False, force=False):
-            if self.report is None or started is None:
+        def emit_progress(sub_frac, note=None, grew_flag=False):
+            if self.report is None or started is None or progress_span is None:
                 return
             now = time.monotonic()
-            if not (force or grew_flag or last_emit[0] == 0.0 or now - last_emit[0] >= 2.0):
+            if not (grew_flag or now - last_emit[0] >= 2.0):
                 return
             last_emit[0] = now
             elapsed = max(now - started, 1e-6)
             p_len = max(int(piece_len), 1)
+            d0, d1 = progress_span
+            cur_done = int(round(d0 + min(0.95, max(0.05, sub_frac)) * max(0, d1 - d0)))
             self.report(
                 'network', 0, elapsed,
-                race=c_idx + 1, race_total=len(c_labels), race_round=rnd_num,
-                candidate=c_labels[c_idx],
-                learned=int(self.read + p_len), piece=p_len, done=int(min(1.0, max(0.0, done_frac)) * p_len),
-                speed=int(p_len / elapsed),
-                held_milli=int(1000 * best_watch_nll) if best_watch_nll is not None else int(1000 * ref_nll),
-                race_candidates=c_labels, race_scores=list(c_scores),
-                race_evaluating=evaluating, race_projection=projection,
-                race_reference_nll=ref_nll,
-                network=base_shape, candidate_network=cand_shape,
-                grew=grew_flag,
+                learned=int(self.read + cur_done),
+                piece=p_len,
+                done=cur_done,
+                again=0,
+                sub_step=sub_step,
+                sub_total=sub_total,
+                held_milli=int(1000 * best_watch_nll) if best_watch_nll is not None else 0,
+                live_nll=round(live_watch, 4) if live_watch is not None else None,
+                speed=int(max(cur_done, 1) / elapsed),
+                network=self.footprint(),
+                grew=bool(grew_flag),
+                morph_note=note,
             )
 
         for rnd in range(growth_rounds):
@@ -1972,40 +2224,42 @@ class UnifiedConceptLM:
                 break
             grew = False
             ref_nll = float(-base_lp.mean())
-            base_shape = self.footprint()
 
             level_candidates = []
             if allow_split:
                 va_inputs = [x_va]
                 for lvl in self.levels[:-1]:
-                    nxt_va, _ = lvl.residual(va_inputs[-1])
-                    va_inputs.append(nxt_va)
+                    va_inputs.append(lvl.residual_only(va_inputs[-1]))
+                ref_piece_mass = max(int(piece_len), len(x_tr), 1)
                 for idx_l, lvl in enumerate(self.levels):
                     if max_k != 0 and lvl.k >= max_k:
                         continue
+                    if not first_piece and getattr(lvl, 'split_cooldown', 0) > 0:
+                        continue
+                    # Once deeper residual levels hold multi-step corpus mass, preserve ancestor coordinate frames intact.
+                    if not first_piece and idx_l < len(self.levels) - 1:
+                        if float(self.levels[idx_l + 1].C.sum()) > 1.5 * ref_piece_mass:
+                            continue
                     t_va = lvl.route_context(va_inputs[idx_l])
                     lvl.loss_sum.fill(0.0)
                     lvl.loss_mass.fill(0.0)
                     lvl.record_losses(t_va, -base_lp)
                     mean_k = lvl.loss_sum / np.maximum(lvl.loss_mass, 1e-9)
-                    priority = np.where((lvl.loss_mass >= 3.0) & (mean_k > 0.15), lvl.loss_sum, 0.0)
-                    ranked = [int(i) for i in np.argsort(-priority) if priority[i] > 0]
+                    excess = np.where(
+                        (lvl.loss_mass >= 3.0) & (mean_k > 0.15),
+                        lvl.loss_mass * np.maximum(mean_k - 0.80 * ref_nll, 0.05),
+                        0.0,
+                    )
+                    ranked = [int(i) for i in np.argsort(-excess) if excess[i] > 0]
                     if ranked:
-                        level_candidates.append((float(priority.max()), idx_l, ranked))
+                        adaptive_n = max(2, min(16, max(lvl.k // 2, 4))) if split_batch <= 0 else int(split_batch)
+                        top_score = float(excess[ranked[:adaptive_n]].sum())
+                        level_candidates.append((top_score, idx_l, ranked))
                 level_candidates.sort(key=lambda item: -item[0])
 
-            can_add_layer = (max_l == 0) or (len(self.levels) < max_l)
-            plan_layer = allow_layer and can_add_layer and self._within_budget()
-            cand_labels = ["com'è"] + [f'concetti · strato {idx_l + 1}' for _, idx_l, _ in level_candidates[:2]]
-            if plan_layer:
-                cand_labels.append('strato')
-            cand_scores = [ref_nll]
-            round_trials = [dict(choice="com'è", layer=None, heads=1, concepts=[l.k for l in self.levels],
-                                 held_out=ref_nll, parameters=base_shape['parameters'])]
-            projection = dict(candidate="com'è", held_out=ref_nll, grows=False, retained=True)
-
+            max_cand_levels = 2 if first_piece else 1
             if allow_split and level_candidates:
-                for cand_pos, (_, cur_idx, ranked) in enumerate(level_candidates[:2], start=1):
+                for cand_pos, (_, cur_idx, ranked) in enumerate(level_candidates[:max_cand_levels]):
                     if check is not None:
                         check()
                     lvl = self.levels[cur_idx]
@@ -2015,170 +2269,147 @@ class UnifiedConceptLM:
                     batches_to_try = []
                     if len(ranked) > 1 and n_split > 1:
                         batches_to_try.append(ranked[:n_split])
-                        if n_split > 2:
+                        if first_piece and n_split > 2:
                             batches_to_try.append(ranked[:max(2, n_split // 2)])
-                    batches_to_try.extend([[s] for s in ranked[:min(len(ranked), 3)]])
+                    batches_to_try.append([ranked[0]])
 
-                    best_level_cand_nll = None
                     for b_i, batch_try in enumerate(batches_to_try):
                         if not batch_try:
                             continue
                         if check is not None:
                             check()
-                        emit_race(rnd + 1, cand_pos, cand_labels, cand_scores, ref_nll, base_shape,
-                                  done_frac=(b_i + 0.5) / max(len(batches_to_try), 1), projection=projection)
+                        emit_progress((rnd + (cand_pos + (b_i + 0.5) / max(len(batches_to_try), 1)) / 2.0) / max(growth_rounds, 1))
                         backups = [l.clone() for l in self.levels[cur_idx:]]
                         n_done = lvl.split_indices(batch_try, x_tr_lvl, y_tr_emb, y_tr_grp, y_tr, self.group_prior, unigram=self.unigram)
                         if n_done <= 0:
                             self.levels[cur_idx:] = backups
                             lvl = self.levels[cur_idx]
                             continue
-                        # On the first piece (all corpus mass is in x_tr), polish globally; on later pieces, preserve
-                        # unsplit concepts' cumulative multi-step statistics intact without double-counting the piece.
                         if first_piece:
                             lvl.em_update(x_tr_lvl, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=max(1, em_iters), unigram=self.unigram)
                         merged = lvl.merge_redundant()
                         if cur_idx < len(self.levels) - 1:
-                            cur_res, _ = lvl.residual(x_tr_lvl)
-                            for d_idx in range(cur_idx + 1, len(self.levels)):
-                                if first_piece:
+                            if first_piece:
+                                cur_res = lvl.residual_only(x_tr_lvl)
+                                for d_idx in range(cur_idx + 1, len(self.levels)):
                                     self.levels[d_idx].em_update(cur_res, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=min(em_step, 0.35), iters=1, unigram=self.unigram)
-                                cur_res, _ = self.levels[d_idx].residual(cur_res)
+                                    if d_idx < len(self.levels) - 1:
+                                        cur_res = self.levels[d_idx].residual_only(cur_res)
                             self._calibrate_kappas(x_va, y_va, fast=True)
                         else:
                             self._calibrate_kappas(x_va, y_va, level_idx=cur_idx, fast=True)
-                        cand_shape = self.footprint()
-                        emit_race(rnd + 1, cand_pos, cand_labels, cand_scores, ref_nll, base_shape,
-                                  cand_shape=cand_shape, done_frac=1.0, evaluating=True, projection=projection)
                         new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
-                        cand_nll = float(-new_lp.mean())
-                        if best_level_cand_nll is None or cand_nll < best_level_cand_nll:
-                            best_level_cand_nll = cand_nll
                         if _paired_better(new_lp, base_lp):
                             self._calibrate_kappas(x_va, y_va, level_idx=None if cur_idx < len(self.levels) - 1 else cur_idx, fast=False)
                             new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                             won_nll = float(-new_lp.mean())
                             base_lp = new_lp
                             grew = True
-                            cand_scores.append(won_nll)
-                            win_fp = self.footprint()
-                            round_trials.append(dict(choice='concetti', layer=cur_idx + 1, heads=1,
-                                                     concepts=[l.k for l in self.levels], held_out=won_nll,
-                                                     parameters=win_fp['parameters']))
-                            projection = dict(candidate=cand_labels[cand_pos], held_out=won_nll, grows=True, retained=False)
+                            grew_any = True
+                            lvl.split_cooldown = 0
+                            note = f'+{int(n_done)} concetti nello strato {cur_idx + 1}'
+                            notes.append(note)
                             self.growth_history.append(dict(
-                                event='selective_split', round=rnd + 1, level=cur_idx,
-                                split_count=int(n_done), merged=merged,
+                                event='selective_split', round=len(self.growth_history), level=cur_idx,
+                                split_count=int(n_done), merged=int(merged),
                                 levels=[l.k for l in self.levels], val_nll=won_nll,
                             ))
                             self.races.append(dict(
-                                tokens=int(self.tokens_trained), choice='concetti', round=rnd + 1, retained=False,
+                                tokens=int(self.tokens_trained), choice='concetti',
+                                split_count=int(n_done), merged=int(merged),
                                 reference_nll=ref_nll, layer=cur_idx + 1,
                                 dim=self.encoder.dim, layers=len(self.levels), heads=1,
                                 concepts=[l.k for l in self.levels], held_out=won_nll,
-                                candidates=list(round_trials),
                             ))
-                            if watch_fn is not None and step_bounds is not None:
+                            if watch_fn is not None:
                                 new_w = watch_fn()
                                 if new_w is not None:
-                                    s0, s1 = step_bounds
-                                    span = max(s1 - s0, 1e-3)
-                                    lbl = f'concetti · strato {cur_idx + 1}'
-                                    self.trace.append([round(s0 + 0.05 * span, 4), prev_watch_nll, lbl, rnd + 1])
-                                    self.trace.append([round(s1, 4), new_w, lbl, rnd + 1])
-                                    prev_watch_nll = new_w
+                                    live_watch = new_w
                                     best_watch_nll = min(best_watch_nll, new_w) if best_watch_nll is not None else new_w
-                            emit_race(rnd + 1, cand_pos, cand_labels, cand_scores, ref_nll, win_fp,
-                                      done_frac=1.0, projection=projection, grew_flag=True)
+                            emit_progress((rnd + 0.85) / max(growth_rounds, 1), note=note, grew_flag=True)
                             break
                         else:
                             self.levels[cur_idx:] = backups
                             lvl = self.levels[cur_idx]
                     if grew:
                         break
-                    cand_scores.append(best_level_cand_nll if best_level_cand_nll is not None else ref_nll)
-                    round_trials.append(dict(choice='concetti', layer=cur_idx + 1, heads=1,
-                                             concepts=[l.k for l in self.levels],
-                                             held_out=cand_scores[-1], parameters=base_shape['parameters']))
+                    if not first_piece:
+                        self.levels[cur_idx].split_cooldown = 2
 
-            try_layer = plan_layer and self._within_budget() and (not grew or (self.levels[-1].k >= 8 and (rnd + 1) % 2 == 0))
+            can_add_layer = (
+                allow_layer
+                and len(self.levels) < eff_max_l
+                and self._within_budget()
+                and (first_piece or getattr(self, '_layer_cooldown', 0) <= 0)
+                and (len(self.levels) == 1 or self.levels[-1].level_mix > 0.05)
+            )
+            try_layer = can_add_layer and (not grew or (self.levels[-1].k >= 8 and len(self.levels) < 3))
             if try_layer:
-                layer_pos = len(cand_labels) - 1
                 layer_ref_nll = float(-base_lp.mean())
                 x_tr_next = self._inputs_at_level(x_tr, len(self.levels))
+                if len(x_tr_next) > 65536 and not first_piece:
+                    st_l = max(1, len(x_tr_next) // 65536)
+                    x_tr_l, y_emb_l, y_grp_l, y_tr_l = x_tr_next[::st_l], y_tr_emb[::st_l], y_tr_grp[::st_l], y_tr[::st_l]
+                else:
+                    x_tr_l, y_emb_l, y_grp_l, y_tr_l = x_tr_next, y_tr_emb, y_tr_grp, y_tr
                 residual_tw = min(self.target_weight * 0.35, 0.75)
                 k_base = max(6, min(16, self.levels[-1].k))
                 k_candidates = []
-                for kc in (k_base, min(16, k_base + 2), max(6, k_base // 2)):
+                cand_pool = (k_base, max(6, k_base // 2)) if not first_piece else (k_base, min(16, k_base + 2), max(6, k_base // 2))
+                for kc in cand_pool:
                     kc_eff = kc if max_k == 0 else min(kc, max_k)
                     if kc_eff >= 2 and kc_eff not in k_candidates:
                         k_candidates.append(kc_eff)
-                best_layer_nll = None
+                added_layer = False
                 for k_i, k_next in enumerate(k_candidates):
                     if check is not None:
                         check()
-                    emit_race(rnd + 1, layer_pos, cand_labels, cand_scores, layer_ref_nll, self.footprint(),
-                              done_frac=(k_i + 0.5) / max(len(k_candidates), 1), projection=projection)
+                    emit_progress((rnd + 0.7 + 0.25 * (k_i + 0.5) / max(len(k_candidates), 1)) / max(growth_rounds, 1))
                     next_lvl = ConceptLevel(
                         self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                         target_weight=residual_tw, level_mix=0.35,
                     )
-                    next_lvl.initialize(x_tr_next, y_tr_emb, y_tr_grp, y_tr, k_next, rng)
-                    next_lvl.em_update(x_tr_next, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=max(2, em_iters), unigram=self.unigram)
+                    next_lvl.initialize(x_tr_l, y_emb_l, y_grp_l, y_tr_l, k_next, rng)
+                    next_lvl.em_update(x_tr_l, y_emb_l, y_grp_l, y_tr_l, self.group_prior, step=1.0, iters=max(2, em_iters), unigram=self.unigram)
                     next_lvl.merge_redundant(cos_threshold=0.98, js_threshold=0.01)
                     self.levels.append(next_lvl)
                     self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
-                    cand_shape = self.footprint()
-                    emit_race(rnd + 1, layer_pos, cand_labels, cand_scores, layer_ref_nll, base_shape,
-                              cand_shape=cand_shape, done_frac=1.0, evaluating=True, projection=projection)
                     new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                     cand_nll = float(-new_lp.mean())
-                    if best_layer_nll is None or cand_nll < best_layer_nll:
-                        best_layer_nll = cand_nll
                     if _paired_better(new_lp, base_lp):
                         base_lp = new_lp
                         grew = True
-                        while len(cand_scores) < layer_pos:
-                            cand_scores.append(layer_ref_nll)
-                        cand_scores.append(cand_nll)
-                        round_trials.append(dict(choice='strato', layer=len(self.levels), heads=1,
-                                                 concepts=[l.k for l in self.levels], held_out=cand_nll,
-                                                 parameters=cand_shape['parameters']))
-                        projection = dict(candidate='strato', held_out=cand_nll, grows=True, retained=False)
+                        grew_any = True
+                        added_layer = True
+                        self._layer_cooldown = 0
+                        note = f'nuovo strato {len(self.levels)} ({self.levels[-1].k} concetti)'
+                        notes.append(note)
                         self.growth_history.append(dict(
-                            event='add_level', round=rnd + 1,
+                            event='add_level', round=len(self.growth_history),
                             levels=[l.k for l in self.levels], val_nll=cand_nll,
                         ))
                         self.races.append(dict(
-                            tokens=int(self.tokens_trained), choice='strato', round=rnd + 1, retained=False,
+                            tokens=int(self.tokens_trained), choice='strato',
                             reference_nll=layer_ref_nll, layer=len(self.levels),
                             dim=self.encoder.dim, layers=len(self.levels), heads=1,
                             concepts=[l.k for l in self.levels], held_out=cand_nll,
-                            candidates=list(round_trials),
                         ))
-                        if watch_fn is not None and step_bounds is not None:
+                        if watch_fn is not None:
                             new_w = watch_fn()
                             if new_w is not None:
-                                s0, s1 = step_bounds
-                                span = max(s1 - s0, 1e-3)
-                                self.trace.append([round(s0 + 0.05 * span, 4), prev_watch_nll, 'strato', rnd + 1])
-                                self.trace.append([round(s1, 4), new_w, 'strato', rnd + 1])
-                                prev_watch_nll = new_w
+                                live_watch = new_w
                                 best_watch_nll = min(best_watch_nll, new_w) if best_watch_nll is not None else new_w
-                        emit_race(rnd + 1, layer_pos, cand_labels, cand_scores, layer_ref_nll, cand_shape,
-                                  done_frac=1.0, projection=projection, grew_flag=True)
+                        emit_progress((rnd + 0.95) / max(growth_rounds, 1), note=note, grew_flag=True)
                         break
                     else:
                         self.levels.pop()
-                if not grew and best_layer_nll is not None:
-                    while len(cand_scores) < layer_pos:
-                        cand_scores.append(layer_ref_nll)
-                    cand_scores.append(best_layer_nll)
+                if not added_layer and not first_piece:
+                    self._layer_cooldown = 4
 
             if not grew:
-                emit_race(rnd + 1, len(cand_labels) - 1, cand_labels, cand_scores, ref_nll, self.footprint(),
-                          done_frac=1.0, projection=dict(candidate="com'è", held_out=ref_nll, grows=False, retained=True))
                 break
+
+        return grew_any, notes
 
     def fit(self, train_ids, val_ids=None, em_iters=4, growth_rounds=16, split_batch=0):
         """Train the unified concept model end-to-end on a token stream."""
@@ -2224,11 +2455,37 @@ class UnifiedConceptLM:
         self._update_lexical_docs(fit_docs)
         self._calibrate_lex(val_docs)
         self._calibrate_cache(val_docs)
+        self._calibrated_tokens = self.tokens_trained
         return self
+
+    @staticmethod
+    def _partition_docs_by_tokens(docs, n_sub):
+        """Partition ``docs`` into ``n_sub`` sequential chunks with balanced token counts."""
+        if n_sub <= 1 or len(docs) <= 1:
+            return [list(docs)], [max(sum(max(len(d) - 1, 1) for d in docs), 1)]
+        n_sub = min(int(n_sub), len(docs))
+        weights = [max(len(d) - 1, 1) for d in docs]
+        cum = np.cumsum(weights)
+        total = int(cum[-1])
+        cuts = [0]
+        for k in range(1, n_sub):
+            lo = cuts[-1] + 1
+            hi = len(docs) - (n_sub - k)
+            if lo >= hi:
+                cuts.append(lo)
+            else:
+                target = total * k / n_sub
+                idx = int(np.searchsorted(cum[lo - 1:hi], target)) + lo
+                cuts.append(min(max(idx, lo), hi))
+        cuts.append(len(docs))
+        chunks = [list(docs[a:b]) for a, b in zip(cuts[:-1], cuts[1:])]
+        chunk_w = [int(sum(weights[a:b])) for a, b in zip(cuts[:-1], cuts[1:])]
+        return chunks, chunk_w
 
     # ---- queue incremental interface ----------------------------------------------------------------------
     def add(self, ids, train, tune, check, documents=None, starts_in_piece=None):
-        """Learn one queue piece incrementally via additive online Natural-EM, lexical refinement, and selective morphogenesis."""
+        """Learn one queue piece across balanced sequential sub-blocks, interleaving encoding, additive Natural-EM,
+        lexical refinement, automatic local morphogenesis, and calibrated validation smoothly from 0% to 100%."""
         started = time.monotonic()
         ids = np.asarray(ids, np.int64)
         if not len(ids):
@@ -2248,6 +2505,8 @@ class UnifiedConceptLM:
 
         first_piece = self.encoder is None
         if first_piece:
+            if not self.trace and (self.watch or val_docs):
+                self.trace.append([round(step_start, 4), float(math.log(max(self.vocabulary, 1)))])
             if self.report is not None:
                 self.report('tokens', 1, time.monotonic() - started, step=1, steps=2, inside_permille=150)
             sample_src = np.asarray(train[:min(len(train), 4_000_000)], np.int64) if len(train) else ids
@@ -2255,130 +2514,153 @@ class UnifiedConceptLM:
             if check is not None:
                 check()
             if self.report is not None:
-                self.report('tokens', 1, time.monotonic() - started, step=2, steps=2, inside_permille=600)
+                self.report('tokens', 1, time.monotonic() - started, step=2, steps=2, inside_permille=650)
             self.encoder.fit_normalization(piece_docs)
-            x_tr, y_tr = self._encode_pairs(piece_docs, check=check)
-            x_va, y_va = self._encode_pairs(val_docs, check=check)
-            watch_fn = self._build_watch_evaluator(val_docs)
-            morph_step = 1.0
-            if len(x_tr):
-                y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
-                y_tr_grp = self.groups[y_tr]
-                lvl0 = ConceptLevel(
-                    self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
-                    target_weight=self.target_weight, level_mix=1.0,
-                )
-                n_sub = 4 if len(x_tr) >= 2048 else 1
-                doc_chunks = [list(c) for c in np.array_split(np.array(piece_docs, dtype=object), n_sub)]
-                cuts = np.linspace(0, len(x_tr), n_sub + 1, dtype=int)
-                lvl0.initialize(x_tr[:cuts[1]], y_tr_emb[:cuts[1]], y_tr_grp[:cuts[1]], y_tr[:cuts[1]], self.start_concepts, rng)
-                self.levels = [lvl0]
-                self.model = SimpleNamespace(net=self, tables={})
-                if watch_fn is not None and not self.trace:
-                    w0 = watch_fn()
-                    if w0 is not None:
-                        self.trace.append([round(step_start, 4), w0])
-                best_w = None
-                for ci in range(n_sub):
-                    if check is not None:
-                        check()
-                    a, b = int(cuts[ci]), int(cuts[ci + 1])
-                    if ci == 0:
-                        lvl0.em_update(x_tr[a:b], y_tr_emb[a:b], y_tr_grp[a:b], y_tr[a:b], self.group_prior,
-                                       step=1.0, iters=2, unigram=self.unigram)
-                    else:
-                        lvl0.em_update(x_tr[a:b], y_tr_emb[a:b], y_tr_grp[a:b], y_tr[a:b], self.group_prior,
-                                       step=1.0, iters=1, unigram=self.unigram, accumulate=True)
-                    self._update_lexical_docs(doc_chunks[ci])
-                    self._calibrate_kappas(x_va, y_va, fast=(ci < n_sub - 1))
-                    if ci == n_sub - 1:
-                        lvl0.em_update(x_tr, y_tr_emb, y_tr_grp, y_tr, self.group_prior, step=1.0, iters=2, unigram=self.unigram)
-                        self._calibrate_kappas(x_va, y_va, fast=False)
-                        self._calibrate_lex(val_docs)
-                    elif len(self.lex_layers) and ci == 0:
-                        self._calibrate_lex(val_docs)
-                    frac = (ci + 1) / n_sub
-                    done_toks = int(round(frac * len(ids)))
-                    w_nll = watch_fn() if watch_fn is not None else None
-                    if w_nll is not None:
-                        best_w = w_nll if best_w is None else min(best_w, w_nll)
-                        if ci < n_sub - 1:
-                            self.trace.append([round(step_start + frac * 0.85 * (step_end - step_start), 4), w_nll])
-                    if self.report is not None:
-                        elapsed = max(time.monotonic() - started, 1e-6)
-                        self.report('network', 0, elapsed, learned=int(self.read + done_toks), piece=int(len(ids)),
-                                    done=done_toks, again=0,
-                                    held_milli=int(1000 * best_w) if best_w is not None else 0,
-                                    speed=int(max(done_toks, 1) / elapsed), network=self.footprint())
+            rho = 1.0
         else:
+            start_w = None
+            if not self.trace or abs(self.trace[-1][0] - step_start) > 1e-3:
+                pre_watch = self._build_watch_evaluator(val_docs)
+                start_w = pre_watch() if pre_watch is not None else None
+                if start_w is not None:
+                    self.trace.append([round(step_start, 4), start_w])
+            elif self.trace:
+                start_w = float(self.trace[-1][1])
             if self.report is not None:
                 self.report('network', 0, max(time.monotonic() - started, 1e-6),
                             learned=int(self.read), piece=int(len(ids)), done=0, again=0,
+                            held_milli=int(1000 * start_w) if start_w is not None else 0,
+                            live_nll=round(start_w, 4) if start_w is not None else None,
                             speed=0, network=self.footprint())
             self._accumulate_unigram(ids)
-            watch_fn = self._build_watch_evaluator(val_docs)
-            if watch_fn is not None and (not self.trace or abs(self.trace[-1][0] - step_start) > 1e-3):
-                w0 = watch_fn()
-                if w0 is not None:
-                    self.trace.append([round(step_start, 4), w0])
-            x_tr, y_tr = self._encode_pairs(piece_docs, check=check)
-            x_va, y_va = self._encode_pairs(val_docs, check=check)
-            rho = min(0.35, len(y_tr) / max(self.tokens_trained + len(y_tr), 1))
-            morph_step = rho
-            if len(x_tr):
-                y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
-                y_tr_grp = self.groups[y_tr]
-                n_sub = 4 if len(x_tr) >= 2048 else 1
-                doc_chunks = [list(c) for c in np.array_split(np.array(piece_docs, dtype=object), n_sub)]
-                cuts = np.linspace(0, len(x_tr), n_sub + 1, dtype=int)
-                best_w = None
-                for ci in range(n_sub):
-                    if check is not None:
-                        check()
-                    a, b = int(cuts[ci]), int(cuts[ci + 1])
-                    cur_x = x_tr[a:b]
-                    for lvl in self.levels:
+            est_pairs = max(sum(max(len(d) - 1, 0) for d in piece_docs), 1)
+            rho = min(0.35, est_pairs / max(self.tokens_trained + est_pairs, 1))
+
+        x_va, y_va = self._encode_pairs(val_docs, check=check)
+        lex_val_ctx = self._prepare_lex_val(val_docs)
+        cache_val_ctx = self._prepare_cache_val(val_docs)
+        watch_fn = self._build_watch_evaluator(val_docs)
+
+        if len(ids) >= 16384 and len(piece_docs) >= 8:
+            n_sub = 8
+        elif len(ids) >= 2048 and len(piece_docs) >= 4:
+            n_sub = 4
+        elif len(ids) >= 512 and len(piece_docs) >= 2:
+            n_sub = 2
+        else:
+            n_sub = 1
+        doc_chunks, chunk_weights = self._partition_docs_by_tokens(piece_docs, n_sub)
+        n_sub = len(doc_chunks)
+        total_w = max(sum(chunk_weights), 1)
+        total_morph_budget = 8 if first_piece else 2
+
+        x_seen_parts, y_seen_parts = [], []
+        cum_w = 0
+        prev_done_toks = 0
+        best_w = float(self.trace[-1][1]) if self.trace else None
+
+        for m in range(n_sub):
+            if check is not None:
+                check()
+            cum_w += chunk_weights[m]
+            frac = 1.0 if m == n_sub - 1 else (cum_w / total_w)
+            done_toks = int(len(ids)) if m == n_sub - 1 else int(round(frac * len(ids)))
+
+            x_m, y_m = self._encode_pairs(doc_chunks[m], check=check)
+            if len(x_m):
+                x_seen_parts.append(x_m)
+                y_seen_parts.append(y_m)
+                y_m_emb = self.encoder.embeddings[y_m].astype(np.float64)
+                y_m_grp = self.groups[y_m]
+                self.tokens_trained += len(y_m)
+
+                if not self.levels:
+                    lvl0 = ConceptLevel(
+                        self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
+                        target_weight=self.target_weight, level_mix=1.0,
+                    )
+                    lvl0.initialize(x_m, y_m_emb, y_m_grp, y_m, self.start_concepts, rng)
+                    lvl0.em_update(x_m, y_m_emb, y_m_grp, y_m, self.group_prior,
+                                   step=1.0, iters=3, unigram=self.unigram)
+                    self.levels = [lvl0]
+                    self.model = SimpleNamespace(net=self, tables={})
+                else:
+                    cur_x = x_m
+                    step_em = 1.0 if first_piece else rho
+                    for idx_lvl, lvl in enumerate(self.levels):
                         if check is not None:
                             check()
-                        lvl.em_update(cur_x, y_tr_emb[a:b], y_tr_grp[a:b], y_tr[a:b], self.group_prior,
-                                      step=rho, iters=1, unigram=self.unigram, accumulate=True)
-                        cur_x, _ = lvl.residual(cur_x)
-                    self._update_lexical_docs(doc_chunks[ci])
-                    if ci == n_sub - 1:
-                        for lvl in self.levels:
-                            lvl.merge_redundant()
-                        self._calibrate_kappas(x_va, y_va, fast=False)
-                        self._calibrate_lex(val_docs)
-                    else:
-                        self._calibrate_kappas(x_va, y_va, fast=True)
-                    frac = (ci + 1) / n_sub
-                    done_toks = int(round(frac * len(ids)))
-                    w_nll = watch_fn() if watch_fn is not None else None
-                    if w_nll is not None:
-                        best_w = w_nll if best_w is None else min(best_w, w_nll)
-                        if ci < n_sub - 1 or not self.growth:
-                            pos_x = step_end if (ci == n_sub - 1 and not self.growth) else (step_start + frac * 0.85 * (step_end - step_start))
-                            self.trace.append([round(pos_x, 4), w_nll])
-                    if self.report is not None:
-                        elapsed = max(time.monotonic() - started, 1e-6)
-                        self.report('network', 0, elapsed, learned=int(self.read + done_toks), piece=int(len(ids)),
-                                    done=done_toks, again=0,
-                                    held_milli=int(1000 * best_w) if best_w is not None else 0,
-                                    speed=int(max(done_toks, 1) / elapsed), network=self.footprint())
+                        lvl.em_update(cur_x, y_m_emb, y_m_grp, y_m, self.group_prior,
+                                      step=step_em, iters=1, unigram=self.unigram, accumulate=True)
+                        if idx_lvl < len(self.levels) - 1:
+                            cur_x = lvl.residual_only(cur_x)
 
-        if len(x_tr):
-            self.tokens_trained += len(y_tr)
-            if self.growth and len(x_va):
-                y_tr_emb = self.encoder.embeddings[y_tr].astype(np.float64)
-                y_tr_grp = self.groups[y_tr]
-                self._run_morphogenesis(
-                    x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
-                    growth_rounds=8 if first_piece else 3, split_batch=0, em_iters=2, em_step=morph_step, check=check,
-                    first_piece=first_piece, watch_fn=watch_fn, step_bounds=(step_start, step_end),
-                    started=started, piece_len=len(ids),
+            self._update_lexical_docs(doc_chunks[m])
+
+            if m == n_sub - 1 and self.levels:
+                if first_piece and len(self.levels) == 1 and x_seen_parts:
+                    x_all = np.concatenate(x_seen_parts, axis=0)
+                    y_all = np.concatenate(y_seen_parts, axis=0)
+                    self.levels[0].em_update(
+                        x_all, self.encoder.embeddings[y_all].astype(np.float64), self.groups[y_all], y_all,
+                        self.group_prior, step=1.0, iters=2, unigram=self.unigram,
+                    )
+                for lvl in self.levels:
+                    lvl.merge_redundant()
+
+            grew_m = False
+            morph_notes = []
+            rounds_m = round(total_morph_budget * (m + 1) / n_sub) - round(total_morph_budget * m / n_sub)
+            if self.growth and len(x_va) and self.levels and x_seen_parts and rounds_m > 0:
+                self._calibrate_kappas(x_va, y_va, fast=True)
+                x_seen = x_seen_parts[0] if len(x_seen_parts) == 1 else np.concatenate(x_seen_parts, axis=0)
+                y_seen = y_seen_parts[0] if len(y_seen_parts) == 1 else np.concatenate(y_seen_parts, axis=0)
+                if not first_piece and len(x_seen) > 49152:
+                    x_seen = x_seen[-49152:]
+                    y_seen = y_seen[-49152:]
+                y_seen_emb = self.encoder.embeddings[y_seen].astype(np.float64)
+                y_seen_grp = self.groups[y_seen]
+                grew_m, morph_notes = self._run_morphogenesis(
+                    x_seen, y_seen, y_seen_emb, y_seen_grp, x_va, y_va, rng,
+                    growth_rounds=rounds_m, split_batch=0, em_iters=2, em_step=rho, check=check,
+                    first_piece=first_piece, watch_fn=watch_fn, started=started, piece_len=len(ids),
+                    progress_span=(prev_done_toks, done_toks), sub_step=m + 1, sub_total=n_sub,
                 )
-            self._calibrate_lex(val_docs)
-            self._calibrate_cache(val_docs)
+
+            if self.levels:
+                self._calibrate_kappas(x_va, y_va, fast=(m < n_sub - 1 and not grew_m))
+                self._calibrate_lex(val_docs, prepared_ctx=lex_val_ctx)
+                if m == 0 or m == n_sub - 1 or grew_m or (m + 1) % max(1, n_sub // 4) == 0:
+                    self._calibrate_cache(val_docs, prepared_ctx=cache_val_ctx)
+
+                w_nll = watch_fn() if watch_fn is not None else (
+                    float(-np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300)).mean()) if len(x_va) else None
+                )
+                if w_nll is not None:
+                    best_w = w_nll if best_w is None else min(best_w, w_nll)
+                    pos_x = round(step_end if m == n_sub - 1 else (step_start + frac * (step_end - step_start)), 4)
+                    if self.trace and self.trace[-1][0] == pos_x and len(self.trace[-1]) == 2:
+                        self.trace[-1][1] = w_nll
+                    else:
+                        self.trace.append([pos_x, w_nll])
+                if self.report is not None:
+                    elapsed = max(time.monotonic() - started, 1e-6)
+                    self.report(
+                        'network', 0, elapsed,
+                        learned=int(self.read + done_toks),
+                        piece=int(len(ids)),
+                        done=done_toks,
+                        again=0,
+                        sub_step=m + 1,
+                        sub_total=n_sub,
+                        held_milli=int(1000 * best_w) if best_w is not None else 0,
+                        live_nll=round(w_nll, 4) if w_nll is not None else None,
+                        speed=int(max(done_toks, 1) / elapsed),
+                        network=self.footprint(),
+                        grew=bool(grew_m),
+                        morph_note=', '.join(morph_notes) if morph_notes else None,
+                    )
+            prev_done_toks = done_toks
 
         self.read += len(ids)
         self.tokens += len(ids)
@@ -2386,27 +2668,18 @@ class UnifiedConceptLM:
         if self.model is None and self.encoder is not None:
             self.model = SimpleNamespace(net=self, tables={})
         if self.levels:
-            final_nll = watch_fn() if watch_fn is not None else (
-                float(-np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300)).mean()) if len(x_va) else None
-            )
-            if final_nll is not None:
-                step_pos = round(self.read / max(self.piece, 1), 4)
-                if not self.trace or self.trace[-1][0] != step_pos or len(self.trace[-1]) > 2:
-                    self.trace.append([step_pos, final_nll])
-                else:
-                    self.trace[-1][1] = final_nll
-                if self.report is not None:
-                    elapsed = max(time.monotonic() - started, 1e-6)
-                    self.report('network', 0, elapsed, learned=int(self.read), piece=int(len(ids)),
-                                done=int(len(ids)), again=0,
-                                held_milli=int(1000 * final_nll), speed=int(len(ids) / elapsed),
-                                network=self.footprint())
+            self._calibrated_tokens = self.tokens_trained
 
     def judge(self, pieces, final=False):
-        """Recalibrate hierarchical smoothing on held-out pieces when available."""
-        if not self.levels or not pieces:
+        """Recalibrate hierarchical smoothing on held-out validation when needed."""
+        if not self.levels or (not pieces and self.decide_on is None):
             return
-        raw_docs = [doc for piece in pieces[:8] for doc in _split_documents(piece, self.eos, self.max_context)]
+        if not final and getattr(self, '_calibrated_tokens', -1) == self.tokens_trained:
+            return
+        if self.decide_on is not None:
+            raw_docs = _split_documents(np.asarray(self.decide_on, np.int64), self.eos, self.max_context)
+        else:
+            raw_docs = [doc for piece in pieces[:8] for doc in _split_documents(piece, self.eos, self.max_context)]
         val_docs = _cap_validation_docs(raw_docs, max_tokens=8192)
         x_va, y_va = self._encode_pairs(val_docs)
         if len(x_va):
@@ -2414,11 +2687,17 @@ class UnifiedConceptLM:
             self._calibrate_lex(val_docs)
             if final:
                 self._calibrate_cache(val_docs[:16])
+            self._calibrated_tokens = self.tokens_trained
+            if self.watch and self.trace and len(self.trace[-1]) == 2:
+                w_fn = self._build_watch_evaluator(val_docs)
+                w_end = w_fn() if w_fn is not None else None
+                if w_end is not None:
+                    self.trace[-1][1] = w_end
 
     def _inputs_at_level(self, x, target_level):
         cur = x
         for lvl in self.levels[:target_level]:
-            cur, _ = lvl.residual(cur)
+            cur = lvl.residual_only(cur)
         return cur
 
     def probabilities_from_context(self, x):
@@ -2428,13 +2707,19 @@ class UnifiedConceptLM:
         cur = x
         u_emb = self.encoder.unit_embeddings
         g_log_pu = getattr(self, 'group_log_pu', None)
-        for lvl in self.levels:
+        g_pu = getattr(self, 'group_pu', None)
+        g_ord = getattr(self, '_grp_order', None)
+        g_cuts = getattr(self, '_grp_cuts', None)
+        g_ne = getattr(self, '_grp_nonempty', None)
+        for idx_l, lvl in enumerate(self.levels):
             t = lvl.route_context(cur)
             p, p_grp = lvl.token_probs_full(
                 t, p, p_grp, u_emb, self.members_by_group, self.unigram,
-                groups=self.groups, group_log_pu=g_log_pu,
+                groups=self.groups, group_log_pu=g_log_pu, group_pu=g_pu,
+                grp_order=g_ord, grp_cuts=g_cuts, grp_nonempty=g_ne,
             )
-            cur, _ = lvl.residual(cur, t=t)
+            if idx_l < len(self.levels) - 1:
+                cur, _ = lvl.residual(cur, t=t)
         return p
 
     def target_probs_context(self, x, y_tok):
@@ -2444,12 +2729,13 @@ class UnifiedConceptLM:
         p_grp = self.group_prior[y_grp].copy()
         cur = x
         u_emb = self.encoder.unit_embeddings
-        for lvl in self.levels:
+        for idx_l, lvl in enumerate(self.levels):
             t = lvl.route_context(cur)
             p_tok, p_grp = lvl.target_probs(
                 t, y_tok, y_grp, p_tok, p_grp, u_emb, self.members_by_group, self.unigram,
             )
-            cur, _ = lvl.residual(cur, t=t)
+            if idx_l < len(self.levels) - 1:
+                cur, _ = lvl.residual(cur, t=t)
         return np.maximum(p_tok, 1e-300)
 
     def _apply_cache_single(self, base_p, state_x, keys, after):
@@ -2490,8 +2776,7 @@ class UnifiedConceptLM:
         if not self.use_cache or len(base_p) < 2:
             return base_p
         norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
-        mask = getattr(self, 'cache_mask', None)
-        v_src = mask[doc[1:]] if mask is not None else (doc[1:] != self.eos)
+        v_src = self._doc_cache_valid_src(doc)
         return self._apply_cache_targets(base_p, x / norms, doc[1:], self.cache_temp, self.cache_sentinel, v_src)
 
     def logp(self, ids, positions=None):
@@ -2525,16 +2810,24 @@ class UnifiedConceptLM:
     def generate(self, ids, count, stop=(), temperature=0.0, seed=0, cursor=None):
         rng = np.random.default_rng(seed)
         cur = cursor or self.prediction_cursor(ids)
+        stop_set = {int(s) for s in stop if s is not None and 0 <= int(s) < self.vocabulary}
         out = []
         for _ in range(int(count)):
             p = cur.distribution() if cur is not None else self.unigram
+            if not out and stop_set:
+                p_first = p.copy()
+                for s_tok in stop_set:
+                    p_first[s_tok] = 0.0
+                s_mass = float(p_first.sum())
+                if s_mass > 1e-30:
+                    p = p_first / s_mass
             if temperature and temperature > 0:
                 logits = np.log(np.maximum(p, 1e-300)) / float(temperature)
                 w = np.exp(logits - logits.max())
                 tok = int(rng.choice(self.vocabulary, p=w / w.sum()))
             else:
                 tok = int(np.argmax(p))
-            if tok in stop:
+            if tok in stop_set:
                 break
             out.append(tok)
             if cur is not None:
@@ -2806,6 +3099,10 @@ class UnifiedConceptLM:
                 p_lvl, pg_lvl = lvl.token_probs_full(
                     t[None, :], p_lvl, pg_lvl, u_emb, self.members_by_group, self.unigram,
                     groups=self.groups, group_log_pu=g_log_pu,
+                    group_pu=getattr(self, 'group_pu', None),
+                    grp_order=getattr(self, '_grp_order', None),
+                    grp_cuts=getattr(self, '_grp_cuts', None),
+                    grp_nonempty=getattr(self, '_grp_nonempty', None),
                 )
                 p_shown = self._apply_lexical_single(p_lvl[0], cur.prev2, cur.prev1) if i == len(self.levels) - 1 else p_lvl[0]
                 lp_after = math.log(max(float(p_shown[tok]), 1e-300))

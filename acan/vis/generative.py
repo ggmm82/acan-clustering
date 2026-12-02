@@ -61,36 +61,33 @@ def _trace_segments(points, max_gap=1.05):
 
 
 def inside_figure(trace, uirevision=None):
-    """The last step learned, opened up: its validation as the network reads the piece, token by token; in a race
-    of growth every candidate learns the trial window and the winner completes the piece."""
+    """The last step learned, opened up: its real-time validation NLL as the network reads the piece across
+    sequential sub-blocks from 0% to 100%."""
     if not trace:
         return None
-    step = math.floor(max(point[0] for point in trace) - 1e-9)
-    # the network's line starts where the step starts; a race's points belong to the step the race happened in
-    points = [point for point in trace if step < point[0] <= step + 1 or (point[0] == step and len(point) == 2)]
+    base_points = [point for point in trace if len(point) == 2]
+    source = base_points if len(base_points) >= 2 else trace
+    step = math.floor(max(point[0] for point in source) - 1e-9)
+    points = [point for point in source if step <= point[0] <= step + 1]
     if len(points) < 2:
         return None
-    names = {None: 'La rete che impara', "com'è": "Gara · la rete com'è", 'larghezza': 'Gara · il doppio della larghezza',
-             'strato': 'Morfogenesi · livello residuo', 'concetti': 'Morfogenesi · split selettivo concetti',
-             'teste': 'Gara · il doppio delle teste'}
-    racing = any(len(point) > 2 for point in points)
     figure = go.Figure()
-    lines = {}
-    for point in points:
-        kind = point[2] if len(point) > 2 else None
-        round_number = point[3] if len(point) > 3 else None
-        lines.setdefault((kind, round_number), []).append(point)
-    for (kind, round_number), line in lines.items():
-        label = names.get(kind, f'Gara · {kind}')
-        if round_number is not None:
-            label = f'Tornata {round_number} · {label.removeprefix("Gara · ")}'
-        figure.add_scatter(x=[100 * (point[0] - step) for point in line], y=[point[1] for point in line],
-                           mode='lines+markers', marker=dict(size=6), line=dict(width=2), name=label)
-    figure.update_layout(title=f'Dentro il passo {step + 1}: la validazione mentre la rete legge il pezzo'
-                         + (' · gara: ogni candidato legge il pezzo intero' if racing else ''),
-                         xaxis=dict(title='Pezzo letto (%)', range=[0, 100]), yaxis_title='NLL',
-                         uirevision=uirevision or f'inside:{step}',
-                         margin=dict(t=50, b=40), height=360)
+    figure.add_scatter(
+        x=[100 * (point[0] - step) for point in points],
+        y=[point[1] for point in points],
+        mode='lines+markers',
+        marker=dict(size=6),
+        line=dict(width=2.2),
+        name='Validazione lungo il pezzo',
+    )
+    figure.update_layout(
+        title=f'Dentro il passo {step + 1}: la validazione mentre la rete legge il pezzo (0% → 100%)',
+        xaxis=dict(title='Pezzo letto (%)', range=[0, 100]),
+        yaxis_title='NLL',
+        uirevision=uirevision or f'inside:{step}',
+        margin=dict(t=50, b=40),
+        height=360,
+    )
     return figure
 
 
@@ -818,9 +815,11 @@ def register(app):
         if metrics.get('validation_nll') is not None:
             numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
         if shape:
-            numbers.append(f"{shape['layers']} strati, {shape['dim']} numeri di stato, "
-                           + ', '.join(f'{g}×{k}' for g, k in shape['groups']) + ' concetti, '
-                           + f"{shape['parameters']:,} parametri")
+            lvls_txt = (' → '.join(f'{k:,}' for _, k in shape['groups'])
+                        if all(g == 1 for g, _ in shape['groups'])
+                        else ', '.join(f'{g}×{k}' for g, k in shape['groups']))
+            numbers.append(f"{shape['layers']} livelli, {shape['dim']} coordinate multi-scala, "
+                           f"{lvls_txt} concetti, {shape['parameters']:,} statistiche")
         head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
                 html.P(job['error'], className='text-danger') if job['error'] else None]
         fold = long_training.folded('Tutti i dettagli del progetto', [item for item in detail if item is not None],
