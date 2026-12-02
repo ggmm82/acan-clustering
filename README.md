@@ -12,10 +12,10 @@ statistiche sufficienti additive, appartenenza a posteriori, lettura gerarchica
 calibrata (`categorical_reading`) e una sola regola di apprendimento (`natural_em_step`):
 il gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$.
 Sul testo `UnifiedConceptLM` (`acan/lm/unified_concept_lm.py`) codifica ogni posizione
-come una riga tabulare continua multi-scala (lag esatti + medie esponenziali causali),
-aggiorna statistiche congiunte contesto+target in NumPy puro senza scorciatoie QKV
-classiche e fa crescere la gerarchia con split/merge selettivo guidato dall'errore
-predittivo. [Guida matematica e informatica](acan/MODEL.md).
+come una riga tabulare continua multi-scala (lag e scale temporali EMA scoperte dai dati,
+non fissate a mano), aggiorna statistiche congiunte contesto+target in NumPy puro senza
+scorciatoie QKV classiche e fa crescere la gerarchia con split/merge selettivo guidato
+dall'errore predittivo. [Guida matematica e informatica](acan/MODEL.md).
 
 I concetti sono disposti in **livelli**: sotto la radice i concetti generali,
 poi i comportamenti particolari. Ogni livello toglie alle osservazioni il
@@ -92,7 +92,7 @@ python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 
 ## Generativo
 
-La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala (lag posizionali + EMA causali), EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica con sentinella e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
+La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala con lag e scale EMA scoperti dai dati, EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica esatta per documento e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
 pubblici con licenze aperte (verificati e scaricati dal worker, con pausa e
 ripresa), impara una coda di testi uno dopo l'altro (anche file propri:
 Markdown, Python, ZIP, EPUB, DOCX, PDF), salva in modo permanente, riprende da

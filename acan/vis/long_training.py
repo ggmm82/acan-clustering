@@ -510,7 +510,7 @@ def concept_footprint_view(item):
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'codifica causale multi-scala (3 lag posizionali esatti + 3 medie esponenziali pesate per salienza), livelli residui gerarchici, memoria lessicale limitata per salienza e cache episodica sentinella del documento'),
+            ('Contesto letto', 'codifica causale multi-scala (lag locali e scale EMA scoperte dai dati, con persistenza e potatura automatiche delle ridondanze), livelli residui gerarchici, memoria lessicale limitata per salienza e memoria episodica esatta del documento (cue → seguaci)'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -875,8 +875,9 @@ layout = html.Div([
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Adattamento automatico del grafo di concetti e dei livelli residui'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti o di strati da fissare a mano: il modello parte compatto "
-                        "(contesto multi-scala a 3 lag + 3 medie esponenziali, 16 concetti iniziali) e adatta automaticamente la struttura "
-                        "lungo la lettura di ciascun pezzo — dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
+                        "(contesto immediato minimo, nessuna scala temporale predefinita, 16 concetti iniziali) e adatta automaticamente la struttura "
+                        "lungo la lettura di ciascun pezzo — scoprendo i lag locali e le persistenze EMA utili, potando i canali ridondanti, "
+                        "dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
                         "fondendo quelli ridondanti e aggiungendo livelli residui quando la validazione fuori campione migliora di oltre un errore standard.",
                         className='text-muted d-block mb-2'),
              # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
