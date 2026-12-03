@@ -39,7 +39,7 @@ def profile(cuda, size=None):
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
                 concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
-                concept_growth_kinds=['concetti', 'strato'])
+                concept_growth_kinds=['concetti', 'strato'], concept_receptive_growth=True)
 
 
 def reading(progress):
@@ -499,7 +499,10 @@ def concept_footprint_view(item):
         ('larghezza', 'concept_max_dim'), ('livelli', 'concept_max_layers'), ('concetti/livello', 'concept_max_concepts'))
         if int(config.get(key) or 0) > 0]
     cap_parts = ([f"adattamenti attivi: {', '.join(kinds) or 'nessuno'}"] if kinds is not None else []) + (
-        explicit_caps or ['automatico dai dati (regola 1-SE su validazione, nel solo limite della memoria disponibile)'])
+        ['contesto temporale: lag + scale EMA scoperti dai dati'
+         if config.get('concept_network_growth', True) and config.get('concept_receptive_growth', True)
+         else 'contesto temporale fisso (solo il token corrente)']
+        + (explicit_caps or ['automatico dai dati (regola 1-SE su validazione, nel solo limite della memoria disponibile)']))
     layer_p = (shape or {}).get('layer_parameters') or 0
     concept_p = (shape or {}).get('layer_concept_parameters') or 0
     concept_share = (f"{100 * concept_p / layer_p:.0f}% ({concept_p:,} su {layer_p:,} parametri degli strati)"
@@ -510,7 +513,7 @@ def concept_footprint_view(item):
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'codifica causale multi-scala (3 lag posizionali esatti + 3 medie esponenziali pesate per salienza), livelli residui gerarchici, memoria lessicale limitata per salienza e cache episodica sentinella del documento'),
+            ('Contesto letto', 'codifica causale multi-scala (lag locali e scale EMA scoperte dai dati, con persistenza e potatura automatiche delle ridondanze), livelli residui gerarchici, memoria lessicale limitata per salienza e memoria episodica esatta del documento (cue → seguaci)'),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -875,8 +878,9 @@ layout = html.Div([
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Adattamento automatico del grafo di concetti e dei livelli residui'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti o di strati da fissare a mano: il modello parte compatto "
-                        "(contesto multi-scala a 3 lag + 3 medie esponenziali, 16 concetti iniziali) e adatta automaticamente la struttura "
-                        "lungo la lettura di ciascun pezzo — dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
+                        "(contesto immediato minimo, nessuna scala temporale predefinita, 16 concetti iniziali) e adatta automaticamente la struttura "
+                        "lungo la lettura di ciascun pezzo — scoprendo i lag locali e le persistenze EMA utili, potando i canali ridondanti, "
+                        "dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
                         "fondendo quelli ridondanti e aggiungendo livelli residui quando la validazione fuori campione migliora di oltre un errore standard.",
                         className='text-muted d-block mb-2'),
              # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
@@ -913,6 +917,8 @@ layout = html.Div([
                         "successivi. Disattivando un operatore si sospendono nuovi split o nuovi livelli senza perdere la struttura già appresa.",
                         className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-growth-on', value=True, label='Adatta automaticamente concetti e livelli residui con i dati', className='mb-1'),
+             dbc.Checkbox(id='lm-growth-receptive', value=True,
+                          label='Scopri dal testo i lag locali e le scale temporali EMA (contesto passato)', className='mb-1'),
              dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['concetti', 'strato'],
                            options=[dict(label='split selettivo concetti', value='concetti'),
                                     dict(label='nuovo livello residuo', value='strato')]),
@@ -1204,7 +1210,7 @@ def register(app):
         except ValueError as exc:
             return dbc.Alert(str(exc), color='warning'), dash.no_update
 
-    @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
+    @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-receptive', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
                   Output('lm-growth-max-layers', 'value'), Output('lm-growth-max-heads', 'value'), Output('lm-growth-max-concepts', 'value'),
                   Output('lm-growth-split-usage', 'value'), Output('lm-growth-layer-usage', 'value'), Output('lm-growth-queue', 'data'),
                   Input('lm-long-queue', 'value'), Input('lm-growth-status', 'children'), State('lm-state', 'data'),
@@ -1213,28 +1219,31 @@ def register(app):
         # The options as the queue has them, when another queue is chosen or after applying: not at every refresh of
         # the page, which would undo what is being edited.
         if queue == filled and dash.ctx.triggered_id == 'lm-long-queue':
-            return (dash.no_update,) * 9
+            return (dash.no_update,) * 10
         items = queues((state or {}).get('jobs', [])).get(queue) or []
         if not items:
-            return (dash.no_update,) * 9
+            return (dash.no_update,) * 10
         config = current_item(items)['config']
         if dash.ctx.triggered_id == 'lm-growth-status':          # just applied: the state of the page may be a refresh behind
-            return (dash.no_update,) * 8 + (queue,)
+            return (dash.no_update,) * 9 + (queue,)
         return (bool(config.get('concept_network_growth', True)),
+                bool(config.get('concept_receptive_growth', True)),
                 list(config.get('concept_growth_kinds') or ['concetti', 'strato']),
                 *[int(config.get(key) or 0) for key in ('concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts')],
                 int(config.get('concept_split_usage') or 0), int(config.get('concept_layer_usage') or 0), queue)
 
     @app.callback(Output('lm-growth-status', 'children'), Input('lm-growth-apply', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-growth-on', 'value'),
+                  State('lm-growth-receptive', 'value'),
                   State('lm-growth-kinds', 'value'), State('lm-growth-max-dim', 'value'), State('lm-growth-max-layers', 'value'),
                   State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), State('lm-growth-split-usage', 'value'),
                   State('lm-growth-layer-usage', 'value'), prevent_initial_call=True)
-    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
+    def apply_growth(clicks, workspace, queue, grows, receptive, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
         try:
             if not queue:
                 raise ValueError('Scegli prima una coda.')
-            payload = dict(concept_network_growth=bool(grows), concept_growth_kinds=list(kinds or []),
+            payload = dict(concept_network_growth=bool(grows), concept_receptive_growth=bool(receptive),
+                           concept_growth_kinds=list(kinds or []),
                            concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
                            concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
                            concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None
