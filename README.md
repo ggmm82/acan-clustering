@@ -2,7 +2,8 @@
 
 ACAN (Algebraic Concept Attention Network) scopre concetti in una tabella, li
 usa per prevedere e completare valori mancanti, e con gli stessi concetti
-costruisce un modello linguistico: la rete a concetti. Backend NumPy, PyTorch
+costruisce il modello del testo: il tabellare puro per i nuovi progetti, il
+vecchio modello a concetti per i checkpoint esistenti. Backend NumPy, PyTorch
 opzionale. Richiede Python 3.12 o successivo, la versione delle immagini del sito.
 
 ## Il modello
