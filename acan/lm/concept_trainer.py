@@ -173,6 +173,9 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
 def apply_growth_options(model, config):
     """The growth options of the queue, as they are now: whether it grows, which growths may race, the ceilings."""
     model.growth = bool(config.get('concept_network_growth', True))
+    # Receptive morphology (local lags and temporal EMA scales) is a separate axis and is enabled by default,
+    # also for projects saved before this option existed: structural kinds never switch it off implicitly.
+    model.receptive_growth = bool(config.get('concept_receptive_growth', True)) and model.growth
     kinds = config.get('concept_growth_kinds')
     model.kinds_allowed = None if kinds is None else set(kinds)
     model.split_usage = max(0, min(100, int(config.get('concept_split_usage') or 0)))
