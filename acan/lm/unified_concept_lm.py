@@ -1,26 +1,25 @@
-"""Unified Concept Language Model: the tabular concept algebra over a multi-scale continuous text context.
+"""Unified Concept Language Model: tabular concept algebra with autonomous receptive & structural morphogenesis.
 
 Unifies the tabular core (acan/core/concepts.py, acan/core/conditional.py) and generative
-language pipeline in pure NumPy, replacing the parallel Transformer QKV shortcut, raw n-gram
-lookup bloat, and global K -> 2K doubling races:
+language pipeline in pure NumPy without manual context windows, fixed temporal decays, QKV attention,
+raw n-gram lookup bloat, or global K -> 2K tournament races:
 
-1. Multi-scale causal context encoder (``ContextEncoder``): maps each position t to a fixed-width
-   continuous tabular row x_t combining exact-lag token embeddings (local syntactic order active
-   from Layer 0) and surprise-weighted multi-scale causal EMAs (phrase, sentence, and document/turn
-   semantic scales that preserve question content across dialogue markers).
+1. Autonomous causal context encoder (``ContextEncoder``): starts with zero temporal EMA traces
+   (``decays=()``) and minimal immediate context (``lag_offsets=(0,)``), discovering from data how
+   many local lag positions and how many continuous temporal summary scales (EMAs) are needed, how
+   persistent each scale must be, and pruning redundant channels by exact exponential-family
+   marginalization.
 2. Target-weighted Natural-EM (``ConceptLevel``): maintains additive sufficient statistics over
    BOTH context x_t and next token y_t (C, Ux, Qx, Uy, Qy, Ng, plus Nv for V <= 4096 or compact
    top-B sparse followers Sv for V > 4096), updated exclusively via ``natural_em_step`` /
-   ``natural_em_parameters`` from ``concept_algebra``. Training routes jointly on (x_t, y_t);
-   inference marginalizes y_t analytically with view-balanced Gaussian log-likelihoods.
-3. Hierarchical calibrated readout + episodic sentinel cache: chains residualized levels via
-   ``categorical_reading`` and calibrated continuous log-bilinear target projections (preserving
-   prior token probabilities across all residual levels for any vocabulary size) and mixes with a
-   pure-NumPy episodic document cache (``remember=False`` during autoregressive generation).
-4. Selective local morphogenesis: splits high-loss concepts across any level along their principal
-   joint context-target axis while conserving historical corpus mass (never wiping out prior queue
-   pieces), merges redundant concepts by exact statistic summation, and grows residual depth
-   whenever held-out NLL improves by > 1 SE.
+   ``natural_em_parameters`` from ``concept_algebra``.
+3. Strict separation between temporal summary memory (EMAs) and associative episodic retrieval:
+   EMAs summarize discourse state for concept routing, whereas episodic memory indexes specific salient
+   events in an exact per-document cue table (cue span -> follower, EMA-free and invariant to temporal
+   distance) mixed against the concept readout (``remember=False`` during autoregressive generation).
+4. Selective local morphogenesis: co-evolves local context lags, temporal EMA scales, concept
+   splits (conserving 100% of multi-step corpus history), redundancy merges, and residual depth
+   whenever paired held-out NLL improves by > 1 SE.
 5. Full queue, introspection, and export interface (``add``, ``judge``, ``prepare_warm_start``,
    ``logp``, ``prediction_cursor``, ``generate``, ``describe``, ``graph``, ``explain``,
    ``race_measures``, ``footprint``, ``arrays``, ``from_arrays``).
@@ -42,8 +41,15 @@ from acan.concept_algebra import (
     natural_em_step,
 )
 
-VERSION = 3
+VERSION = 4
 EPS = 1e-12
+# A split or a new level must lower the paired held-out NLL by at least this much (in nat): the 1-SE
+# rule alone accepts ~1e-4 gains that do not generalize, and the model then grows hundreds of useless
+# concepts. Receptive channels keep their stricter 1e-3 gate below.
+MIN_STRUCTURAL_GAIN = 2e-4
+# Associative episodic memory: exact per-document cue recurrence over these span lengths. No EMA, no distance decay.
+EPISODIC_ORDERS = (1, 2, 3)
+EPISODIC_MIX_GRID = (0.1, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9)
 INV_SCALE_GRID = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0)
 GROUP_KAPPA_GRID = (0.125, 0.5, 1.0, 2.0, 8.0, 32.0)
 LEVEL_MIX_GRID = (0.0, 0.15, 0.35, 0.65, 1.0)
@@ -236,19 +242,82 @@ def build_token_space(sample, vocabulary, embed_dim=16, eos=None, max_groups=Non
 
 
 class ContextEncoder:
-    """Multi-scale causal context encoder mapping token sequences to fixed-width tabular rows."""
+    """Adaptive causal context encoder with variable local lag offsets and data-grown temporal EMA scales."""
 
-    def __init__(self, embeddings, lags=3, decays=(0.5, 0.85, 0.98), root_mean=None, root_std=None, token_gates=None):
+    def __init__(self, embeddings, lags=1, decays=(), root_mean=None, root_std=None, token_gates=None,
+                 lag_offsets=None, legacy_ema_gate=False):
         self.embeddings = np.asarray(embeddings, np.float32)
-        self.lags = max(1, int(lags))
+        if lag_offsets is not None:
+            offs = sorted({max(0, int(d)) for d in lag_offsets})
+            self.lag_offsets = tuple(offs) if offs else (0,)
+        else:
+            n_lags = max(1, int(lags))
+            self.lag_offsets = tuple(range(n_lags))
+        if 0 not in self.lag_offsets:
+            self.lag_offsets = (0,) + self.lag_offsets
         self.decays = tuple(float(d) for d in decays)
+        self.legacy_ema_gate = bool(legacy_ema_gate)
         self.embed_dim = int(self.embeddings.shape[1])
-        self.dim = (self.lags + len(self.decays)) * self.embed_dim
+        self.dim = (len(self.lag_offsets) + len(self.decays)) * self.embed_dim
         self.root_mean = np.zeros(self.dim, np.float32) if root_mean is None else np.asarray(root_mean, np.float32)
         self.root_std = np.ones(self.dim, np.float32) if root_std is None else np.asarray(root_std, np.float32)
         self.token_gates = None if token_gates is None else np.asarray(token_gates, np.float32)
         norms = np.maximum(np.linalg.norm(self.embeddings.astype(np.float64), axis=1, keepdims=True), 1e-6)
         self.unit_embeddings = (self.embeddings.astype(np.float64) / norms)
+
+    @property
+    def lags(self):
+        return len(self.lag_offsets)
+
+    @property
+    def max_lag(self):
+        return max(self.lag_offsets) if self.lag_offsets else 0
+
+    @property
+    def n_channels(self):
+        return len(self.lag_offsets) + len(self.decays)
+
+    def clone(self):
+        return ContextEncoder(
+            self.embeddings.copy(),
+            decays=self.decays,
+            root_mean=self.root_mean.copy(),
+            root_std=self.root_std.copy(),
+            token_gates=None if self.token_gates is None else self.token_gates.copy(),
+            lag_offsets=self.lag_offsets,
+            legacy_ema_gate=self.legacy_ema_gate,
+        )
+
+    def _ema_doc_trace(self, e, gates_seq, lam):
+        T = len(e)
+        ema = np.empty_like(e)
+        lam_f = float(lam)
+        alpha = 1.0 - lam_f
+        state = np.zeros(self.embed_dim, np.float32)
+        if gates_seq is not None:
+            if self.legacy_ema_gate:
+                if lam_f >= 0.7:
+                    g_arr = (np.float32(alpha) * gates_seq).astype(np.float32)
+                else:
+                    g_arr = None
+            else:
+                # Smooth persistence-weighted salience modulation across all scales (no arbitrary 0.7 cliff).
+                g_arr = (np.float32(alpha) * (np.float32(1.0 - lam_f) + np.float32(lam_f) * gates_seq)).astype(np.float32)
+        else:
+            g_arr = None
+        if g_arr is not None:
+            om_g = (np.float32(1.0) - g_arr)
+            scaled_e = g_arr[:, None] * e
+            for t in range(T):
+                state = om_g[t] * state + scaled_e[t]
+                ema[t] = state
+        else:
+            lam32 = np.float32(lam_f)
+            scaled_e = np.float32(alpha) * e
+            for t in range(T):
+                state = lam32 * state + scaled_e[t]
+                ema[t] = state
+        return ema
 
     def encode_document(self, ids, normalize=True):
         ids = np.asarray(ids, np.int64)
@@ -257,7 +326,7 @@ class ContextEncoder:
             return np.zeros((0, self.dim), np.float32)
         e = self.embeddings[ids]
         cols = []
-        for lag in range(self.lags):
+        for lag in self.lag_offsets:
             if lag == 0:
                 cols.append(e)
             else:
@@ -266,27 +335,91 @@ class ContextEncoder:
                     shifted[lag:] = e[:-lag]
                 cols.append(shifted)
         gates_seq = self.token_gates[ids] if self.token_gates is not None else None
-        one = np.float32(1.0)
         for lam in self.decays:
-            ema = np.empty_like(e)
-            alpha = np.float32(1.0 - lam)
-            state = np.zeros(self.embed_dim, np.float32)
-            if gates_seq is not None and lam >= 0.7:
-                g_arr = alpha * gates_seq
-                for t in range(T):
-                    gt = g_arr[t]
-                    state = (one - gt) * state + gt * e[t]
-                    ema[t] = state
-            else:
-                lam_f = np.float32(lam)
-                for t in range(T):
-                    state = lam_f * state + alpha * e[t]
-                    ema[t] = state
-            cols.append(ema)
-        raw = np.concatenate(cols, axis=1)
+            cols.append(self._ema_doc_trace(e, gates_seq, lam))
+        raw = cols[0].copy() if len(cols) == 1 else np.concatenate(cols, axis=1)
         if not normalize:
             return raw
         return (raw - self.root_mean) / self.root_std
+
+    def raw_lag_pairs(self, docs, delta):
+        delta = int(delta)
+        parts = []
+        for doc in docs:
+            if len(doc) < 2:
+                continue
+            ids = np.asarray(doc[:-1], np.int64)
+            T = len(ids)
+            if delta == 0:
+                parts.append(self.embeddings[ids])
+            else:
+                shifted = np.zeros((T, self.embed_dim), np.float32)
+                if delta < T:
+                    shifted[delta:] = self.embeddings[ids[:-delta]]
+                parts.append(shifted)
+        return np.concatenate(parts, axis=0) if parts else np.zeros((0, self.embed_dim), np.float32)
+
+    def raw_ema_pairs(self, docs, lam):
+        parts = []
+        for doc in docs:
+            if len(doc) < 2:
+                continue
+            ids = np.asarray(doc[:-1], np.int64)
+            e = self.embeddings[ids]
+            g_seq = self.token_gates[ids] if self.token_gates is not None else None
+            parts.append(self._ema_doc_trace(e, g_seq, lam))
+        return np.concatenate(parts, axis=0) if parts else np.zeros((0, self.embed_dim), np.float32)
+
+    def insert_lag_channel(self, delta, mean_c, std_c):
+        delta = int(delta)
+        new_lags = sorted(set(self.lag_offsets) | {delta})
+        pos = new_lags.index(delta)
+        off = pos * self.embed_dim
+        self.lag_offsets = tuple(new_lags)
+        self.root_mean = np.r_[self.root_mean[:off], np.asarray(mean_c, np.float32), self.root_mean[off:]]
+        self.root_std = np.r_[self.root_std[:off], np.maximum(np.asarray(std_c, np.float32), 1e-2), self.root_std[off:]]
+        self.dim = self.n_channels * self.embed_dim
+        return pos
+
+    def insert_ema_channel(self, lam, mean_c, std_c):
+        lam = float(lam)
+        new_decays = sorted(list(self.decays) + [lam])
+        ema_pos = new_decays.index(lam)
+        ch_pos = len(self.lag_offsets) + ema_pos
+        off = ch_pos * self.embed_dim
+        self.decays = tuple(new_decays)
+        self.root_mean = np.r_[self.root_mean[:off], np.asarray(mean_c, np.float32), self.root_mean[off:]]
+        self.root_std = np.r_[self.root_std[:off], np.maximum(np.asarray(std_c, np.float32), 1e-2), self.root_std[off:]]
+        self.dim = self.n_channels * self.embed_dim
+        return ch_pos
+
+    def replace_ema_channel(self, ema_idx, new_lam, mean_c, std_c):
+        decs = list(self.decays)
+        decs[int(ema_idx)] = float(new_lam)
+        self.decays = tuple(decs)
+        ch_pos = len(self.lag_offsets) + int(ema_idx)
+        a, b = ch_pos * self.embed_dim, (ch_pos + 1) * self.embed_dim
+        self.root_mean[a:b] = np.asarray(mean_c, np.float32)
+        self.root_std[a:b] = np.maximum(np.asarray(std_c, np.float32), 1e-2)
+        return ch_pos
+
+    def drop_channel(self, ch_pos):
+        ch_pos = int(ch_pos)
+        n_l = len(self.lag_offsets)
+        if ch_pos < n_l:
+            if self.lag_offsets[ch_pos] == 0 or n_l <= 1:
+                raise ValueError('Lag 0 anchor channel cannot be dropped.')
+            lags_l = list(self.lag_offsets)
+            lags_l.pop(ch_pos)
+            self.lag_offsets = tuple(lags_l)
+        else:
+            decs = list(self.decays)
+            decs.pop(ch_pos - n_l)
+            self.decays = tuple(decs)
+        a, b = ch_pos * self.embed_dim, (ch_pos + 1) * self.embed_dim
+        self.root_mean = np.r_[self.root_mean[:a], self.root_mean[b:]]
+        self.root_std = np.r_[self.root_std[:a], self.root_std[b:]]
+        self.dim = self.n_channels * self.embed_dim
 
     def fit_normalization(self, docs):
         chunks = [self.encode_document(doc[:-1], normalize=False) for doc in docs if len(doc) >= 2]
@@ -298,7 +431,7 @@ class ContextEncoder:
 
     def initial_state(self):
         return (
-            [np.zeros(self.embed_dim, np.float32) for _ in range(max(0, self.lags - 1))],
+            [np.zeros(self.embed_dim, np.float32) for _ in range(self.max_lag)],
             [np.zeros(self.embed_dim, np.float32) for _ in self.decays],
         )
 
@@ -306,19 +439,27 @@ class ContextEncoder:
         token = int(token)
         recent, emas = state
         e_t = self.embeddings[token]
-        lag_cols = [e_t] + list(reversed(recent)) if self.lags > 1 else [e_t]
+        # recent stores [e_{t-max_lag}, ..., e_{t-2}, e_{t-1}] (most recent at the end)
+        lag_cols = [e_t if d == 0 else recent[-d] for d in self.lag_offsets]
         one = np.float32(1.0)
         tg = self.token_gates[token] if self.token_gates is not None else one
         new_emas = []
         for lam, prev in zip(self.decays, emas):
-            if self.token_gates is not None and lam >= 0.7:
-                gt = np.float32(1.0 - lam) * tg
+            lam_f = float(lam)
+            alpha = np.float32(1.0 - lam_f)
+            if self.token_gates is not None:
+                if self.legacy_ema_gate:
+                    gt = alpha * tg if lam_f >= 0.7 else alpha
+                else:
+                    gt = alpha * (np.float32(1.0 - lam_f) + np.float32(lam_f) * tg)
                 new_emas.append((one - gt) * prev + gt * e_t)
             else:
-                new_emas.append(np.float32(lam) * prev + np.float32(1.0 - lam) * e_t)
-        raw = np.concatenate(lag_cols + new_emas, axis=0)
+                new_emas.append(np.float32(lam_f) * prev + alpha * e_t)
+        cols_all = lag_cols + new_emas
+        raw = cols_all[0].copy() if len(cols_all) == 1 else np.concatenate(cols_all, axis=0)
         x_t = (raw - self.root_mean) / self.root_std
-        new_recent = (recent + [e_t])[-(self.lags - 1):] if self.lags > 1 else []
+        max_l = self.max_lag
+        new_recent = (recent + [e_t])[-max_l:] if max_l > 0 else []
         return x_t, (new_recent, new_emas)
 
 
@@ -525,6 +666,382 @@ class LexicalConceptLayer:
         layer.f_idx = np.asarray(data[f'{prefix}f_idx'], np.int32).copy()
         layer.f_val = np.asarray(data[f'{prefix}f_val'], np.float32).copy()
         return layer
+
+
+_HASH_SEED = 0x9E3779B97F4A7C15
+_HASH_M1 = 0xBF58476D1CE4E5B9
+_HASH_M2 = 0x94D049BB133111EB
+_MASK64 = (1 << 64) - 1
+MAX_CONTEXT_ORDER = 12
+CONTEXT_BUDGET_SHARE = 0.35
+
+
+def _mix64(z):
+    """SplitMix64 finalizer on a uint64 array (wrapping arithmetic)."""
+    with np.errstate(over='ignore'):
+        z = z ^ (z >> np.uint64(30))
+        z = z * np.uint64(_HASH_M1)
+        z = z ^ (z >> np.uint64(27))
+        z = z * np.uint64(_HASH_M2)
+        z = z ^ (z >> np.uint64(31))
+    return z
+
+
+def _mix64_int(z):
+    z &= _MASK64
+    z ^= z >> 30
+    z = (z * _HASH_M1) & _MASK64
+    z ^= z >> 27
+    z = (z * _HASH_M2) & _MASK64
+    z ^= z >> 31
+    return z
+
+
+def _context_hashes(doc, max_order):
+    """Exact-span context keys for every prediction position of ``doc``.
+
+    Position i (predicting doc[i+1]) at order n reads the n most recent symbols doc[i-n+1..i]; the key of order
+    n extends the key of order n-1 by one SplitMix64 step, so a span of any length is one uint64. Returns
+    [(keys_n, valid_n)] for n = 1..max_order (valid when the whole span lies inside the document).
+    """
+    doc = np.asarray(doc, np.int64)
+    T = max(len(doc) - 1, 0)
+    out = []
+    h = np.full(T, np.uint64(_HASH_SEED), np.uint64)
+    pos = np.arange(T)
+    for n in range(1, max_order + 1):
+        valid = pos >= n - 1
+        tok = np.zeros(T, np.uint64)
+        if np.any(valid):
+            tok[valid] = (doc[pos[valid] - (n - 1)] + 1).astype(np.uint64)
+            h = np.where(valid, _mix64(h ^ tok), h)
+        out.append((h.copy(), valid))
+    return out
+
+
+def _context_hash_single(history, order):
+    """Key of the ``order`` most recent symbols of ``history`` (None when the history is shorter)."""
+    if len(history) < order:
+        return None
+    h = _HASH_SEED
+    for n in range(1, order + 1):
+        h = _mix64_int(h ^ (int(history[-n]) + 1))
+    return h
+
+
+def _context_hash_at(doc, end, order):
+    """Key of ``doc[end-order+1 .. end]`` (None when the span falls before the document start)."""
+    if end + 1 < order or end < 0:
+        return None
+    h = _HASH_SEED
+    for k in range(order):
+        h = _mix64_int(h ^ (int(doc[end - k]) + 1))
+    return h
+
+
+def _segment_search(toks, lo, hi, y):
+    """Vectorized binary search of y[i] inside the sorted segment toks[lo[i]:hi[i]]; index or -1."""
+    lo = lo.astype(np.int64).copy()
+    hi = hi.astype(np.int64).copy()
+    end = hi.copy()
+    active = lo < hi
+    while np.any(active):
+        mid = (lo + hi) >> 1
+        mid_c = np.where(active, mid, 0)
+        go = active & (toks[mid_c] < y)
+        stay = active & ~go
+        lo = np.where(go, mid + 1, lo)
+        hi = np.where(stay, mid, hi)
+        active = lo < hi
+    found = lo < end
+    lo_c = np.where(found, lo, 0)
+    found &= toks[lo_c] == y
+    return np.where(found, lo, -1)
+
+
+class _CountCSR:
+    """Immutable exact (context, follower) counts in compressed sparse rows with sorted followers."""
+
+    __slots__ = ('keys', 'offs', 'toks', 'cnts', 'tot', 'n1', 'n2', 'n3')
+
+    def __init__(self, keys, offs, toks, cnts):
+        self.keys = keys
+        self.offs = offs
+        self.toks = toks
+        self.cnts = cnts
+        n = len(keys)
+        if n:
+            rows = np.repeat(np.arange(n), np.diff(offs))
+            c = cnts.astype(np.int64)
+            self.tot = np.bincount(rows, weights=c, minlength=n).astype(np.float64)
+            self.n1 = np.bincount(rows, weights=(c == 1), minlength=n).astype(np.float32)
+            self.n2 = np.bincount(rows, weights=(c == 2), minlength=n).astype(np.float32)
+            self.n3 = np.bincount(rows, weights=(c >= 3), minlength=n).astype(np.float32)
+        else:
+            self.tot = np.zeros(0, np.float64)
+            self.n1 = self.n2 = self.n3 = np.zeros(0, np.float32)
+
+    @classmethod
+    def empty(cls, tok_dtype):
+        return cls(np.zeros(0, np.uint64), np.zeros(1, np.int64), np.zeros(0, tok_dtype), np.zeros(0, np.int32))
+
+    @classmethod
+    def from_pairs(cls, keys, y, tok_dtype):
+        if not len(keys):
+            return cls.empty(tok_dtype)
+        order = np.lexsort((y, keys))
+        ks, ys = keys[order], y[order]
+        chg = np.empty(len(ks), bool)
+        chg[0] = True
+        chg[1:] = (ks[1:] != ks[:-1]) | (ys[1:] != ys[:-1])
+        p_idx = np.flatnonzero(chg)
+        pk, pt = ks[p_idx], ys[p_idx]
+        pc = np.diff(np.r_[p_idx, len(ks)]).astype(np.int32)
+        kchg = np.empty(len(pk), bool)
+        kchg[0] = True
+        kchg[1:] = pk[1:] != pk[:-1]
+        starts = np.flatnonzero(kchg)
+        return cls(pk[starts].copy(), np.r_[starts, len(pk)].astype(np.int64), pt.astype(tok_dtype), pc)
+
+    def nbytes(self):
+        return int(self.keys.nbytes + self.offs.nbytes + self.toks.nbytes + self.cnts.nbytes
+                   + self.tot.nbytes + self.n1.nbytes + self.n2.nbytes + self.n3.nbytes)
+
+    def count_of_counts(self):
+        c = self.cnts
+        return [float((c == k).sum()) for k in (1, 2, 3, 4)]
+
+    def merged(self, other, vocabulary):
+        """Exact additive sum of two count tables (linear merge of sorted cells)."""
+        if not len(other.keys):
+            return self
+        if not len(self.keys):
+            return other
+        U = np.union1d(self.keys, other.keys)
+        Vb = np.int64(vocabulary + 1)
+        rm = np.searchsorted(U, self.keys).astype(np.int64)
+        ro = np.searchsorted(U, other.keys).astype(np.int64)
+        cells_m = np.repeat(rm, np.diff(self.offs)) * Vb + self.toks.astype(np.int64)
+        cells_o = np.repeat(ro, np.diff(other.offs)) * Vb + other.toks.astype(np.int64)
+        pos = np.searchsorted(cells_m, cells_o)
+        pos_c = np.minimum(pos, len(cells_m) - 1)
+        hit = cells_m[pos_c] == cells_o
+        cnts = self.cnts.copy()
+        np.add.at(cnts, pos_c[hit], other.cnts[hit])
+        new = ~hit
+        cells = np.insert(cells_m, pos[new], cells_o[new])
+        cnts = np.insert(cnts, pos[new], other.cnts[new])
+        del cells_m
+        rows = cells // Vb
+        toks = (cells - rows * Vb).astype(self.toks.dtype)
+        del cells
+        offs = np.r_[0, np.cumsum(np.bincount(rows, minlength=len(U)))].astype(np.int64)
+        return _CountCSR(U, offs, toks, cnts.astype(np.int32))
+
+    def keep_rows(self, mask):
+        if mask.all():
+            return self
+        lens = np.diff(self.offs)
+        keep_pairs = np.repeat(mask, lens)
+        new_offs = np.r_[0, np.cumsum(lens[mask])].astype(np.int64)
+        return _CountCSR(self.keys[mask].copy(), new_offs, self.toks[keep_pairs].copy(), self.cnts[keep_pairs].copy())
+
+    def lookup_rows(self, q):
+        if not len(self.keys):
+            return np.full(len(q), -1, np.int64)
+        pos = np.minimum(np.searchsorted(self.keys, q), len(self.keys) - 1)
+        return np.where(self.keys[pos] == q, pos, -1)
+
+    def target_counts(self, rows, y):
+        """Count of y[i] after context row rows[i] (0 when the follower was never seen there)."""
+        idx = _segment_search(self.toks, self.offs[rows], self.offs[rows + 1], np.asarray(y).astype(self.toks.dtype))
+        vals = np.zeros(len(rows), np.float64)
+        found = idx >= 0
+        vals[found] = self.cnts[idx[found]]
+        return vals
+
+
+class ContextOrderMemory:
+    """Exact counts of the symbols that follow every local context span of length ``order``.
+
+    Read by interpolated absolute discounting onto the prediction of the shorter spans (and, below order 1,
+    onto the concept hierarchy itself):
+
+        p_n(v | h) = ( max(c(h, v) - D(c), 0) + (D1 N1(h) + D2 N2(h) + D3 N3+(h)) p_{n-1}(v) ) / c(h)
+
+    with D1, D2, D3 estimated in closed form from the count-of-counts of the order (Chen & Goodman). Two tiers
+    keep within-step learning continuous: an exact merged table plus the table of the current step, merged
+    exactly at the end of every step. Tables are never modified in place, so model copies share their arrays.
+    How many orders exist is not fixed: the model starts with none and an order is born, tested on held-out
+    text and kept only when it improves the paired prediction by more than one standard error.
+    """
+
+    def __init__(self, order, vocabulary, active=False):
+        self.order = int(order)
+        self.vocabulary = int(vocabulary)
+        self.active = bool(active)
+        self.tok_dtype = np.uint16 if self.vocabulary <= 65535 else np.int32
+        self.main = _CountCSR.empty(self.tok_dtype)
+        self.delta = _CountCSR.empty(self.tok_dtype)
+        self.pending: list = []
+        self.discounts = (0.5, 1.0, 1.5)
+        self.born_tokens = 0
+        self.tests = 0
+
+    def clone(self):
+        other = ContextOrderMemory.__new__(ContextOrderMemory)
+        other.__dict__.update(self.__dict__)
+        other.pending = list(self.pending)
+        return other
+
+    def observe(self, keys, y):
+        if len(keys):
+            self.pending.append((np.asarray(keys, np.uint64), np.asarray(y, np.int64)))
+            k_all = np.concatenate([p[0] for p in self.pending])
+            y_all = np.concatenate([p[1] for p in self.pending])
+            self.delta = _CountCSR.from_pairs(k_all, y_all, self.tok_dtype)
+            if not len(self.main.keys):
+                self._estimate_discounts(self.delta)
+
+    def _estimate_discounts(self, table):
+        n1, n2, n3, n4 = table.count_of_counts()
+        if n1 <= 0 or n2 <= 0:
+            self.discounts = (0.5, 1.0, 1.5)
+            return
+        Y = n1 / (n1 + 2.0 * n2)
+        d1 = 1.0 - 2.0 * Y * n2 / n1
+        d2 = 2.0 - 3.0 * Y * n3 / n2
+        d3 = 3.0 - 4.0 * Y * n4 / n3 if n3 > 0 else 1.5
+        self.discounts = (float(np.clip(d1, 0.05, 0.98)), float(np.clip(d2, 0.05, 1.98)), float(np.clip(d3, 0.05, 2.98)))
+
+    def commit(self):
+        """Merge the step table into the exact table and refresh the closed-form discounts."""
+        if self.pending:
+            self.main = self.main.merged(self.delta, self.vocabulary)
+            self.delta = _CountCSR.empty(self.tok_dtype)
+            self.pending = []
+            self._estimate_discounts(self.main)
+
+    def prune_to(self, max_bytes):
+        """Drop the least supported contexts (smallest totals) until the order fits ``max_bytes``."""
+        self.commit()
+        if self.main.nbytes() <= max_bytes or not len(self.main.keys):
+            return False
+        tot = self.main.tot
+        lens = np.diff(self.main.offs)
+        per_row = 8 + 8 + 8 + 12 + lens * (self.main.toks.itemsize + 4)
+        order = np.argsort(-tot, kind='stable')
+        cum = np.cumsum(per_row[order])
+        n_keep = int(np.searchsorted(cum, max_bytes, side='right'))
+        mask = np.zeros(len(tot), bool)
+        mask[order[:n_keep]] = True
+        self.main = self.main.keep_rows(mask)
+        self._estimate_discounts(self.main)
+        return True
+
+    def n_contexts(self):
+        return int(len(self.main.keys) + len(self.delta.keys))
+
+    def nparams(self):
+        return int(len(self.main.keys) + len(self.main.toks) + len(self.delta.keys) + len(self.delta.toks))
+
+    def nbytes(self):
+        return int(self.main.nbytes() + self.delta.nbytes())
+
+    def _discount_of(self, c):
+        d1, d2, d3 = self.discounts
+        return np.where(c >= 3, d3, np.where(c >= 2, d2, np.where(c >= 1, d1, 0.0)))
+
+    def apply_targets(self, keys, valid, y, prior_p):
+        """p_n of the observed next symbols given p_{n-1} of the same symbols (bulk evaluation)."""
+        out = prior_p.copy()
+        idx = np.flatnonzero(valid)
+        if not len(idx):
+            return out
+        q = keys[idx]
+        yy = np.asarray(y, np.int64)[idx]
+        c = np.zeros(len(idx))
+        tot = np.zeros(len(idx))
+        gnum = np.zeros(len(idx))
+        d1, d2, d3 = self.discounts
+        for tab in (self.main, self.delta):
+            if not len(tab.keys):
+                continue
+            rows = tab.lookup_rows(q)
+            hit = rows >= 0
+            if not np.any(hit):
+                continue
+            rh = rows[hit]
+            c[hit] += tab.target_counts(rh, yy[hit])
+            tot[hit] += tab.tot[rh]
+            gnum[hit] += d1 * tab.n1[rh] + d2 * tab.n2[rh] + d3 * tab.n3[rh]
+        seen = tot > 0
+        if not np.any(seen):
+            return out
+        cs = c[seen]
+        disc = np.maximum(cs - self._discount_of(cs), 0.0)
+        gnum_s = np.minimum(gnum[seen], tot[seen])
+        out[idx[seen]] = np.maximum((disc + gnum_s * prior_p[idx[seen]]) / tot[seen], 1e-300)
+        return out
+
+    def apply_single(self, key, prior_1d):
+        """Full next-symbol distribution p_n given the full p_{n-1} (streaming cursor)."""
+        if key is None:
+            return prior_1d
+        q = np.array([key], np.uint64)
+        parts = []
+        tot = 0.0
+        gnum = 0.0
+        d1, d2, d3 = self.discounts
+        for tab in (self.main, self.delta):
+            if not len(tab.keys):
+                continue
+            r = int(tab.lookup_rows(q)[0])
+            if r < 0:
+                continue
+            lo, hi = int(tab.offs[r]), int(tab.offs[r + 1])
+            parts.append((tab.toks[lo:hi].astype(np.int64), tab.cnts[lo:hi].astype(np.float64)))
+            tot += float(tab.tot[r])
+            gnum += d1 * float(tab.n1[r]) + d2 * float(tab.n2[r]) + d3 * float(tab.n3[r])
+        if tot <= 0.0:
+            return prior_1d
+        if len(parts) == 1:
+            toks, cnts = parts[0]
+        else:
+            toks_all = np.concatenate([p[0] for p in parts])
+            cnts_all = np.concatenate([p[1] for p in parts])
+            toks, inv = np.unique(toks_all, return_inverse=True)
+            cnts = np.bincount(inv, weights=cnts_all, minlength=len(toks))
+        gnum = min(gnum, tot)
+        out = (gnum / tot) * prior_1d
+        out[toks] += np.maximum(cnts - self._discount_of(cnts), 0.0) / tot
+        return out
+
+    def to_arrays(self, prefix):
+        self.commit()
+        m = self.main
+        return {
+            f'{prefix}keys': m.keys.view(np.int64),
+            f'{prefix}offs': m.offs,
+            f'{prefix}toks': m.toks.astype(np.int32),
+            f'{prefix}cnts': m.cnts,
+            f'{prefix}meta': np.array([self.order, float(self.active), self.discounts[0], self.discounts[1],
+                                       self.discounts[2], float(self.born_tokens), float(self.tests)], np.float64),
+        }
+
+    @classmethod
+    def from_arrays(cls, data, prefix, vocabulary):
+        meta = np.asarray(data[f'{prefix}meta'], np.float64)
+        mem = cls(int(meta[0]), vocabulary, active=bool(meta[1] > 0.5))
+        keys = np.asarray(data[f'{prefix}keys'], np.int64).copy().view(np.uint64)
+        offs = np.asarray(data[f'{prefix}offs'], np.int64).copy()
+        toks = np.asarray(data[f'{prefix}toks']).astype(mem.tok_dtype)
+        cnts = np.asarray(data[f'{prefix}cnts'], np.int32).copy()
+        mem.main = _CountCSR(keys, offs, toks, cnts)
+        mem.discounts = (float(meta[2]), float(meta[3]), float(meta[4]))
+        mem.born_tokens = int(meta[5]) if len(meta) > 5 else 0
+        mem.tests = int(meta[6]) if len(meta) > 6 else 0
+        return mem
 
 
 class ConceptLevel:
@@ -1249,17 +1766,17 @@ class ConceptLevel:
                         pos_p = np.searchsorted(union_t, p_toks)
                         hist_u[pos_p] = p_vals
                     r0_u = (emp0_u + tau * f0) / (emp0_u + emp1_u + tau)
-                    hist_rem_scale = max(float(self.Sv_tot[idx]) - w_tot, 0.0) / max(float(self.Sv_tot[idx]), 1e-9)
-                    sv_u_pair = (hist_rem_scale * r0_u * hist_u + emp0_u,
-                                 hist_rem_scale * (1.0 - r0_u) * hist_u + emp1_u)
-                    sv_tot_base = max(parent_c, float(self.Sv_tot[idx]))
+                    sv_hist_sum = float(self.Sv_tot[idx])
+                    # Partition the parent follower counts with the child responsibilities (sum = parent).
+                    sv_u_pair = (r0_u * hist_u, (1.0 - r0_u) * hist_u)
+                    sv_tot_pair = (sv_hist_sum * f0, sv_hist_sum * f1)
                     sv_dist_base = max(float(len(union_t)), float(self.Sv_dist[idx]))
                 else:
                     union_t = ut_s.astype(np.int64)
                     scale_0 = (parent_c * f0) / max(w0_sum, 1e-9)
                     scale_1 = (parent_c * f1) / max(w1_sum, 1e-9)
                     sv_u_pair = (sv0_emp * scale_0, sv1_emp * scale_1)
-                    sv_tot_base = parent_c
+                    sv_tot_pair = (parent_c * f0, parent_c * f1)
                     sv_dist_base = float(len(union_t))
 
             for child_i, (wp, wp_sum, frac) in enumerate(((w0, w0_sum, f0), (w1, w1_sum, f1))):
@@ -1282,18 +1799,20 @@ class ConceptLevel:
                 new_Qy.append(c_child * (vy_c + my_c * my_c))
 
                 ng_emp = ng0 if child_i == 0 else ng1
-                if has_hist:
-                    hist_ng_scale = max(float(self.Ng[idx].sum()) - w_tot, 0.0) / max(float(self.Ng[idx].sum()), 1e-9)
-                    ng_child = hist_ng_scale * r_g_pair[child_i] * self.Ng[idx] + ng_emp
-                else:
-                    ng_child = ng_emp * (c_child / wp_sum)
+                hist_ng = self.Ng[idx]
+                # Partition the parent's historical group counts with the child responsibilities: the two
+                # children sum back to the parent row exactly, per group. The current sample only shapes the
+                # split; its mass is already part of the parent (adding it again shifts the group totals).
+                ng_child = (hist_ng * r_g_pair[child_i] if float(hist_ng.sum()) > 1e-12
+                            else ng_emp * (c_child / wp_sum))
                 new_Ng.append(ng_child)
 
                 if self.exact_token_table:
                     nv_emp = nv_emp_pair[child_i]
-                    if has_hist and self.Nv is not None:
-                        hist_nv_scale = max(float(self.Nv[idx].sum()) - w_tot, 0.0) / max(float(self.Nv[idx].sum()), 1e-9)
-                        nv_child = hist_nv_scale * r_v_pair[child_i] * self.Nv[idx] + nv_emp
+                    if self.Nv is not None:
+                        hist_nv = self.Nv[idx]
+                        nv_child = (hist_nv * r_v_pair[child_i] if float(hist_nv.sum()) > 1e-12
+                                    else nv_emp * (c_child / wp_sum))
                     else:
                         nv_child = nv_emp * (c_child / wp_sum)
                     new_Nv.append(nv_child)
@@ -1314,7 +1833,9 @@ class ConceptLevel:
                     s_val[:m_len] = uvals
                     new_Sv_idx.append(s_idx)
                     new_Sv_val.append(s_val)
-                    new_Sv_tot.append(max(sv_tot_base * frac, float(uvals.sum())))
+                    # The stored total is the parent's total split by the child fraction: the two children
+                    # sum back to the parent exactly, even when the follower list is truncated to the top-B.
+                    new_Sv_tot.append(max(float(sv_tot_pair[child_i]), 1e-12))
                     new_Sv_dist.append(max(sv_dist_base * frac, float(m_len)))
 
         if not new_C:
@@ -1426,6 +1947,67 @@ class ConceptLevel:
         self._invalidate()
         return len(pairs)
 
+    def _sync_dim_x(self):
+        self.dim_x = int(self.Ux.shape[1])
+        n_views = max(float(self.dim_x) / max(float(self.dim_y), 1.0), 1.0)
+        self.view_scale = 1.0 / math.sqrt(n_views)
+        self._invalidate()
+
+    def _fit_channel_moments(self, col_tr, t_tr, prior_tau=4.0):
+        col64 = np.asarray(col_tr, np.float64)
+        b_k = t_tr.sum(axis=0, keepdims=True).T
+        u_k = t_tr.T @ col64
+        q_k = t_tr.T @ (col64 * col64)
+        denom = b_k + float(prior_tau)
+        mu_hat = u_k / denom
+        m2_hat = (q_k + float(prior_tau) * 1.0) / denom
+        v_hat = np.maximum(m2_hat - mu_hat * mu_hat, 0.015)
+        c_col = self.C[:, None]
+        ux_new = c_col * mu_hat
+        qx_new = c_col * (v_hat + mu_hat * mu_hat)
+        res_next = ((col64 - t_tr @ mu_hat) / np.sqrt(t_tr @ v_hat + 1e-4)).astype(np.float32)
+        return ux_new, qx_new, res_next
+
+    def insert_channel(self, ch_pos, col_tr, t_tr, prior_tau=4.0):
+        d_e = int(col_tr.shape[1])
+        off = int(ch_pos) * d_e
+        ux_new, qx_new, res_next = self._fit_channel_moments(col_tr, t_tr, prior_tau=prior_tau)
+        self.Ux = np.hstack([self.Ux[:, :off], ux_new, self.Ux[:, off:]])
+        self.Qx = np.hstack([self.Qx[:, :off], qx_new, self.Qx[:, off:]])
+        self.root_vx = np.r_[self.root_vx[:off], np.ones(d_e, np.float64), self.root_vx[off:]]
+        self._sync_dim_x()
+        return res_next
+
+    def replace_channel(self, ch_pos, col_tr, t_tr, prior_tau=4.0):
+        d_e = int(col_tr.shape[1])
+        a, b = int(ch_pos) * d_e, (int(ch_pos) + 1) * d_e
+        ux_new, qx_new, res_next = self._fit_channel_moments(col_tr, t_tr, prior_tau=prior_tau)
+        self.Ux[:, a:b] = ux_new
+        self.Qx[:, a:b] = qx_new
+        self.root_vx[a:b] = 1.0
+        self._invalidate()
+        return res_next
+
+    def drop_channel(self, ch_pos, d_e):
+        d_e = int(d_e)
+        a, b = int(ch_pos) * d_e, (int(ch_pos) + 1) * d_e
+        self.Ux = np.hstack([self.Ux[:, :a], self.Ux[:, b:]])
+        self.Qx = np.hstack([self.Qx[:, :a], self.Qx[:, b:]])
+        self.root_vx = np.r_[self.root_vx[:a], self.root_vx[b:]]
+        self._sync_dim_x()
+
+    def channel_discriminative_scores(self, n_channels, d_e):
+        if self.k == 0 or n_channels <= 0:
+            return np.zeros(max(n_channels, 0), np.float64)
+        _, gx, vx, _, _ = self.parameters()
+        pi = np.maximum(self.C, 1e-30) / max(float(self.C.sum()), 1e-30)
+        snr = (gx * gx) / np.maximum(vx, 0.015)
+        scores = np.zeros(n_channels, np.float64)
+        for ch in range(n_channels):
+            a, b = ch * d_e, (ch + 1) * d_e
+            scores[ch] = float((pi * snr[:, a:b].mean(axis=1)).sum())
+        return scores
+
     def nparams(self):
         total = self.C.size + self.Ux.size + self.Qx.size + self.Uy.size + self.Qy.size + self.Ng.size
         if self.exact_token_table and self.Nv is not None:
@@ -1504,7 +2086,13 @@ class ConceptLevel:
 
 
 class UnifiedCursor:
-    """Streaming token-by-token cursor with exact parity against bulk evaluation."""
+    """Streaming token-by-token cursor with exact parity against bulk evaluation.
+
+    Maintains two strictly distinct memories:
+    1. Causal context state (``enc_state``): adaptive local lags + learned EMA summary traces for concept routing.
+    2. Associative episodic state (``ep_cues``): EMA-free, distance-invariant, exact per-document table from local
+       cue spans to the symbols that followed them, so a remote event is recalled verbatim when its cue recurs.
+    """
 
     def __init__(self, model, ids=()):
         self.model = model
@@ -1512,8 +2100,12 @@ class UnifiedCursor:
         self.state_x = None
         self.prev1 = -1
         self.prev2 = -1
-        self.keys = []
+        self.prev3 = -1
+        self.hist = []          # most recent symbols of the document: the variable-order local context spans
+        self.keys = []          # legacy_ctx mode only (VERSION <= 3 checkpoints)
         self.after = []
+        self.ep_tokens = []     # every symbol observed in the current document (cue positions refer to this list)
+        self.ep_cues = {}       # (order, hash) -> {follower: [positions of the last cue symbol]}
         self.observe(model.eos, remember=False)
         for tok in ids:
             self.observe(int(tok), remember=True)
@@ -1525,46 +2117,102 @@ class UnifiedCursor:
         other.state_x = None if self.state_x is None else self.state_x.copy()
         other.prev1 = self.prev1
         other.prev2 = self.prev2
+        other.prev3 = self.prev3
+        other.hist = list(self.hist)
         other.keys = [k.copy() for k in self.keys]
         other.after = list(self.after)
+        other.ep_tokens = list(self.ep_tokens)
+        other.ep_cues = {key: {tok: list(pos) for tok, pos in rec.items()} for key, rec in self.ep_cues.items()}
         return other
+
+    def _episodic_record(self, token):
+        """Index the event ``cue (last 1..3 symbols) -> token`` before ``token`` joins the history."""
+        if token == self.model.eos or not self.hist:
+            return
+        for order in EPISODIC_ORDERS:
+            if len(self.hist) < order:
+                break
+            key = (order, _context_hash_single(self.hist, order))
+            rec = self.ep_cues.get(key)
+            if rec is None:
+                rec = {}
+                self.ep_cues[key] = rec
+            rec.setdefault(token, []).append(len(self.ep_tokens) - 1)
 
     def observe(self, token, remember=True):
         token = int(token)
-        if remember and self.model.use_cache and self.state_x is not None and self.model._pair_cacheable(self.prev1, token):
-            norm = max(float(np.linalg.norm(self.state_x)), 1e-12)
-            self.keys.append((self.state_x / norm).astype(np.float32))
-            self.after.append(token)
+        legacy_ep = getattr(self.model, '_episodic_mode', 'associative') == 'legacy_ctx'
+        if legacy_ep:
+            if remember and self.model.use_cache and self.state_x is not None and self.model._pair_cacheable(self.prev1, token):
+                norm = max(float(np.linalg.norm(self.state_x)), 1e-12)
+                self.keys.append((self.state_x / norm).astype(np.float32))
+                self.after.append(token)
+        elif remember and self.model.use_cache:
+            self._episodic_record(token)
+
+        self.prev3 = self.prev2
         self.prev2 = self.prev1
         self.prev1 = token
+        self.hist.append(token)
+        if len(self.hist) > MAX_CONTEXT_ORDER + 1:
+            del self.hist[:-(MAX_CONTEXT_ORDER + 1)]
+        self.ep_tokens.append(token)
         self.state_x, self.enc_state = self.model.encoder.step(token, self.enc_state)
 
     def distribution(self):
         if self.state_x is None:
             return self.model.unigram.copy()
         p = self.model.probabilities_from_context(self.state_x[None, :])[0]
-        p = self.model._apply_lexical_single(p, self.prev2, self.prev1)
-        if self.model.use_cache and self.keys:
-            p = self.model._apply_cache_single(p, self.state_x, self.keys, self.after)
+        p = self.model._apply_lexical_single(p, self.prev3, self.prev2, self.prev1, history=self.hist)
+        if self.model.use_cache:
+            if getattr(self.model, '_episodic_mode', 'associative') == 'legacy_ctx':
+                if self.keys:
+                    p = self.model._apply_cache_single(p, self.state_x, self.keys, self.after)
+            elif self.model.cache_mix > 0.0:
+                p = self.model._apply_episodic_single(p, self.ep_cues, self.hist)
         return p
 
 
 class UnifiedConceptLM:
-    """Pure-NumPy unified concept language model with full queue, introspection, and export support."""
+    """Pure-NumPy unified concept language model with autonomous receptive & structural morphogenesis."""
 
     @staticmethod
     def _clean_limits(limits):
         raw = limits or {}
         return {k: max(0, int(raw.get(k) or 0)) for k in ('max_dim', 'max_layers', 'max_heads', 'max_concepts')}
 
-    def __init__(self, vocabulary, eos=0, embed_dim=16, lags=3, decays=(0.5, 0.85, 0.98),
+    def __init__(self, vocabulary, eos=0, embed_dim=16, lags=None, decays=None,
                  start_concepts=4, max_concepts=0, max_levels=0, target_weight=2.0,
-                 use_cache=True, seed=0, budget_bytes=0, max_context=512, growth=True, limits=None):
+                 use_cache=True, seed=0, budget_bytes=0, max_context=512, growth=True, limits=None,
+                 lag_offsets=None, receptive_growth=None):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.embed_dim = int(embed_dim)
-        self.lags = int(lags)
-        self.decays = tuple(float(d) for d in decays)
+        self.growth = bool(growth)
+        if lag_offsets is not None:
+            offs = sorted({max(0, int(d)) for d in lag_offsets})
+            self.lag_offsets = tuple(offs) if offs else (0,)
+        elif lags is not None:
+            self.lag_offsets = tuple(range(max(1, int(lags))))
+        else:
+            # Start strictly minimal when adaptive: 0 past lags (only current symbol w_t at offset 0).
+            self.lag_offsets = (0,) if self.growth else (0, 1)
+        if 0 not in self.lag_offsets:
+            self.lag_offsets = (0,) + self.lag_offsets
+
+        if decays is not None:
+            self.decays = tuple(sorted(float(d) for d in decays))
+        else:
+            # Start from 0 EMA temporal scales when adaptive: temporal scales emerge purely by morphogenesis.
+            self.decays = () if self.growth else (0.85,)
+
+        # Autonomous receptive discovery (lags + temporal EMA scales) runs only when the architecture did not pin
+        # its receptive fields: explicit lags/decays/lag_offsets stay exactly as requested, while data-driven
+        # queues (``for_queue``) start from the minimal encoder and let morphogenesis decide.
+        pinned_receptive = lags is not None or decays is not None or lag_offsets is not None
+        self.receptive_growth = ((bool(self.growth) and not pinned_receptive) if receptive_growth is None
+                                 else bool(receptive_growth))
+        self._episodic_mode = 'associative'
         self.start_concepts = max(2, int(start_concepts))
         self.max_concepts = max(0, int(max_concepts))   # 0 = data-driven (bounded only by budget_bytes & 1-SE)
         self.max_levels = max(0, int(max_levels))       # 0 = data-driven (bounded only by budget_bytes & 1-SE)
@@ -1575,7 +2223,6 @@ class UnifiedConceptLM:
         # Queue / app compatibility attributes
         self.budget_bytes = int(budget_bytes or 0)
         self.max_context = int(max_context)
-        self.growth = bool(growth)
         self.limits = self._clean_limits(limits)
         self.kinds_allowed = None
         self.split_usage = 0
@@ -1600,15 +2247,29 @@ class UnifiedConceptLM:
         self.group_prior = np.ones(1, np.float64)
         self.levels: list[ConceptLevel] = []
         self.lex_layers: list[LexicalConceptLayer] = []
+        self.ctx_orders: list[ContextOrderMemory] = []
         self.lex_mix = 0.0
-        self.cache_temp = 6.0
+        self.cache_temp = 8.0
         self.cache_sentinel = 1e6
+        self.cache_mix = 0.0
         self.inv_scale = 1.0
         self.tokens_trained = 0
         self._calibrated_tokens = -1
         self._layer_cooldown = 0
+        self._receptive_cooldown = 0
+        self._pruned_lags: set = set()
+        self._pruned_emas: set = set()
         self.growth_history: list[dict] = []
         self.model = None  # populated with SimpleNamespace(net=self, tables={}) once initialized
+
+    @property
+    def lags(self):
+        return len(self.encoder.lag_offsets) if self.encoder is not None else len(self.lag_offsets)
+
+    def _sync_receptive_attrs(self):
+        if self.encoder is not None:
+            self.lag_offsets = tuple(self.encoder.lag_offsets)
+            self.decays = tuple(self.encoder.decays)
 
     def __copy__(self):
         other = UnifiedConceptLM.__new__(UnifiedConceptLM)
@@ -1618,8 +2279,12 @@ class UnifiedConceptLM:
         other.trace = list(self.trace)
         other.races = list(self.races)
         other.growth_history = list(self.growth_history)
+        other._pruned_lags = set(self._pruned_lags)
+        other._pruned_emas = set(self._pruned_emas)
         other.unigram = self.unigram.copy()
         other.group_prior = self.group_prior.copy()
+        if self.encoder is not None:
+            other.encoder = self.encoder.clone()
         if hasattr(self, 'group_log_pu'):
             other.group_log_pu = self.group_log_pu.copy()
         for attr in ('group_pu', '_grp_order', '_grp_cuts', '_grp_nonempty', 'cache_mask'):
@@ -1627,13 +2292,14 @@ class UnifiedConceptLM:
                 setattr(other, attr, getattr(self, attr).copy())
         other.levels = [lvl.clone() for lvl in self.levels]
         other.lex_layers = [lx.clone() for lx in self.lex_layers]
+        other.ctx_orders = [m.clone() for m in self.ctx_orders]
         if self.model is not None:
             other.model = SimpleNamespace(net=other, tables=dict(getattr(self.model, 'tables', {})))
         return other
 
     @classmethod
     def for_queue(cls, vocabulary, eos, budget, max_context=512, growth=True, limits=None, start=None, seed=0):
-        """Factory matching ``concept_trainer.run_training``: fully data-driven (no forced min/max)."""
+        """Factory matching ``concept_trainer.run_training``: starts from 0 EMA scales & minimal local context."""
         clean = cls._clean_limits(limits)
         start = dict(start or {})
         embed_dim = int(start.get('dim') or 0) or (clean['max_dim'] if 0 < clean['max_dim'] <= 32 else 16)
@@ -1647,7 +2313,7 @@ class UnifiedConceptLM:
             max_k = start_k
             max_l = int(start.get('layers') or 0) or (max_l if max_l > 0 else 1)
         return cls(
-            vocabulary=vocabulary, eos=eos, embed_dim=embed_dim, lags=3, decays=(0.5, 0.85, 0.98),
+            vocabulary=vocabulary, eos=eos, embed_dim=embed_dim, lags=None, decays=None,
             start_concepts=start_k, max_concepts=max_k, max_levels=max_l, target_weight=2.0,
             use_cache=True, seed=seed, budget_bytes=budget, max_context=max_context, growth=growth, limits=clean,
         )
@@ -1666,6 +2332,7 @@ class UnifiedConceptLM:
             vocabulary=self.vocabulary,
             grouped=True,
             sentinel=self.use_cache,
+            context_orders=[m.order for m in self.ctx_orders if m.active],
         )
 
     @property
@@ -1730,18 +2397,30 @@ class UnifiedConceptLM:
         self.unigram_mass = prior_mass + float(len(ids))
         self._set_groups(self.groups)
 
+    def _active_lex_order(self):
+        offs = set(self.encoder.lag_offsets) if self.encoder is not None else set(self.lag_offsets)
+        if 1 in offs and 2 in offs:
+            return 3
+        if 1 in offs:
+            return 2
+        return 1
+
     def _ensure_lex_layers(self):
-        if self.vocabulary <= 4096 or self.lex_layers:
+        if self.vocabulary <= 4096:
             return
+        want = self._active_lex_order()
         if self.budget_bytes > 0:
-            cap1 = min(32768, max(2048, self.budget_bytes // 16384))
-            cap2 = min(98304, max(4096, self.budget_bytes // 8192))
+            # The lexical memory is bounded by the budget, not by fixed tiny caps: on a 1 GiB budget this
+            # allows ~130k/260k/130k local contexts instead of 32k/98k/49k, while staying far below the cap.
+            cap1 = min(131072, max(32768, self.budget_bytes // 8192))
+            cap2 = min(393216, max(98304, self.budget_bytes // 4096))
+            cap3 = min(196608, max(49152, self.budget_bytes // 8192))
         else:
-            cap1, cap2 = 32768, 98304
-        self.lex_layers = [
-            LexicalConceptLayer(max_contexts=cap1, top_m=24, kappa=2.0),
-            LexicalConceptLayer(max_contexts=cap2, top_m=12, kappa=2.0),
-        ]
+            cap1, cap2, cap3 = 32768, 98304, 49152
+        specs = [(cap1, 24, 2.0), (cap2, 12, 2.0), (cap3, 8, 4.0)]
+        while len(self.lex_layers) < want:
+            c_max, tm, kp = specs[len(self.lex_layers)]
+            self.lex_layers.append(LexicalConceptLayer(max_contexts=c_max, top_m=tm, kappa=kp))
 
     def _doc_lex_keys_and_saliences(self, doc):
         doc = np.asarray(doc, np.int64)
@@ -1757,64 +2436,101 @@ class UnifiedConceptLM:
             prev2[0] = -1
             if T > 1:
                 prev2[1:] = doc[:-2]
-        v2 = (np.arange(T) >= 1) & (prev1 != self.eos)
+        v2 = (np.arange(T) >= 1) & (prev1 != self.eos) & (prev2 != self.eos)
         p2_safe = np.maximum(prev2, 0)
         k2 = ((p2_safe.astype(np.uint64) + np.uint64(1)) << np.uint64(20)) | k1
         s2 = 0.5 * s1 + 0.5 * gates[p2_safe].astype(np.float64)
-        return (k1, v1, s1), (k2, v2, s2)
+
+        prev3 = np.empty(T, np.int64)
+        if T > 0:
+            prev3[:min(2, T)] = -1
+            if T > 2:
+                prev3[2:] = doc[:-3]
+        v3 = (np.arange(T) >= 2) & v2 & (prev3 != self.eos)
+        p3_safe = np.maximum(prev3, 0)
+        k3 = ((p3_safe.astype(np.uint64) + np.uint64(1)) << np.uint64(40)) | k2
+        s3 = (s1 + gates[p2_safe].astype(np.float64) + gates[p3_safe].astype(np.float64)) / 3.0
+        return (k1, v1, s1), (k2, v2, s2), (k3, v3, s3)
 
     def _update_lexical_docs(self, docs):
         if self.vocabulary <= 4096 or not docs or self.encoder is None:
             return
         self._ensure_lex_layers()
+        if not self.lex_layers:
+            return
+        active_ord = min(len(self.lex_layers), self._active_lex_order())
         gates = self.encoder.token_gates if self.encoder.token_gates is not None else np.ones(self.vocabulary, np.float32)
-        k1_all, y1_all, k2_all, y2_all = [], [], [], []
+        k1_all, y1_all, k2_all, y2_all, k3_all, y3_all = [], [], [], [], [], []
         for doc in docs:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
             y = doc[1:]
-            (k1, v1, _), (k2, v2, _) = self._doc_lex_keys_and_saliences(doc)
+            (k1, v1, _), (k2, v2, _), (k3, v3, _) = self._doc_lex_keys_and_saliences(doc)
             if np.any(v1):
                 k1_all.append(k1[v1])
                 y1_all.append(y[v1])
-            if np.any(v2):
+            if active_ord >= 2 and np.any(v2):
                 k2_all.append(k2[v2])
                 y2_all.append(y[v2])
+            if active_ord >= 3 and np.any(v3):
+                k3_all.append(k3[v3])
+                y3_all.append(y[v3])
         if k1_all:
             self.lex_layers[0].update(
                 np.concatenate(k1_all),
                 np.concatenate(y1_all),
                 salience_fn=lambda uk: np.clip(gates[np.minimum(uk.astype(np.int64), len(gates) - 1)], 0.08, 1.0),
             )
-        if k2_all:
+        if active_ord >= 2 and k2_all:
             def _sal2(uk):
                 p1 = np.minimum((uk & np.uint64(0xFFFFF)).astype(np.int64), len(gates) - 1)
-                p2 = np.clip((uk >> np.uint64(20)).astype(np.int64) - 1, 0, len(gates) - 1)
+                p2 = np.clip(((uk >> np.uint64(20)) & np.uint64(0xFFFFF)).astype(np.int64) - 1, 0, len(gates) - 1)
                 return np.clip(0.5 * gates[p1] + 0.5 * gates[p2], 0.08, 1.0)
             self.lex_layers[1].update(np.concatenate(k2_all), np.concatenate(y2_all), salience_fn=_sal2)
+        if active_ord >= 3 and k3_all:
+            def _sal3(uk):
+                p1 = np.minimum((uk & np.uint64(0xFFFFF)).astype(np.int64), len(gates) - 1)
+                p2 = np.clip(((uk >> np.uint64(20)) & np.uint64(0xFFFFF)).astype(np.int64) - 1, 0, len(gates) - 1)
+                p3 = np.clip((uk >> np.uint64(40)).astype(np.int64) - 1, 0, len(gates) - 1)
+                return np.clip((gates[p1] + gates[p2] + gates[p3]) / 3.0, 0.08, 1.0)
+            self.lex_layers[2].update(np.concatenate(k3_all), np.concatenate(y3_all), salience_fn=_sal3)
 
-    def _apply_lexical_single(self, base_p, prev2, prev1):
+    def _apply_lexical_single(self, base_p, prev3, prev2, prev1, history=None):
+        if not self.lex_layers:
+            return self._ctx_apply_single(base_p, history if history is not None else [t for t in (prev3, prev2, prev1) if t >= 0])
         if not self.lex_layers or self.lex_mix <= 0.0 or prev1 < 0 or prev1 == self.eos:
             return base_p
+        active_ord = min(len(self.lex_layers), self._active_lex_order())
         gates = self.encoder.token_gates if (self.encoder is not None and self.encoder.token_gates is not None) else None
         g1 = float(gates[prev1]) if gates is not None else 1.0
         p_cur = self.lex_layers[0].apply_single(np.uint64(prev1), g1, base_p)
-        if len(self.lex_layers) > 1 and prev2 >= 0:
-            g2 = 0.5 * g1 + 0.5 * (float(gates[prev2]) if gates is not None else 1.0)
+        if active_ord >= 2 and prev2 >= 0 and prev2 != self.eos:
+            g_p2 = float(gates[prev2]) if gates is not None else 1.0
+            g2 = 0.5 * g1 + 0.5 * g_p2
             k2 = ((np.uint64(prev2) + np.uint64(1)) << np.uint64(20)) | np.uint64(prev1)
             p_cur = self.lex_layers[1].apply_single(k2, g2, p_cur)
+            if active_ord >= 3 and prev3 >= 0 and prev3 != self.eos:
+                g_p3 = float(gates[prev3]) if gates is not None else 1.0
+                g3 = (g1 + g_p2 + g_p3) / 3.0
+                k3 = ((np.uint64(prev3) + np.uint64(1)) << np.uint64(40)) | k2
+                p_cur = self.lex_layers[2].apply_single(k3, g3, p_cur)
         return p_cur if self.lex_mix >= 1.0 else ((1.0 - self.lex_mix) * base_p + self.lex_mix * p_cur)
 
-    def _apply_lexical_targets(self, doc, base_p, eta_override=None, kp1=None, kp2=None):
+    def _apply_lexical_targets(self, doc, base_p, eta_override=None, kp1=None, kp2=None, kp3=None):
+        if not self.lex_layers:
+            return self._ctx_apply_targets(doc, base_p)
         eta = self.lex_mix if eta_override is None else float(eta_override)
         if not self.lex_layers or eta <= 0.0 or not len(base_p):
             return base_p
+        active_ord = min(len(self.lex_layers), self._active_lex_order())
         y = np.asarray(doc[1:], np.int64)
-        (k1, v1, s1), (k2, v2, s2) = self._doc_lex_keys_and_saliences(doc)
+        (k1, v1, s1), (k2, v2, s2), (k3, v3, s3) = self._doc_lex_keys_and_saliences(doc)
         p_cur = self.lex_layers[0].apply_targets(k1, v1, y, s1, base_p, kappa=kp1)
-        if len(self.lex_layers) > 1:
+        if active_ord >= 2:
             p_cur = self.lex_layers[1].apply_targets(k2, v2, y, s2, p_cur, kappa=kp2)
+        if active_ord >= 3:
+            p_cur = self.lex_layers[2].apply_targets(k3, v3, y, s3, p_cur, kappa=kp3)
         return p_cur if eta >= 1.0 else ((1.0 - eta) * base_p + eta * p_cur)
 
     def _prepare_lex_val(self, val_docs):
@@ -1826,21 +2542,22 @@ class UnifiedConceptLM:
             if len(doc) < 2:
                 continue
             x = self.encoder.encode_document(doc[:-1], normalize=True)
-            (k1, v1, s1), (k2, v2, s2) = self._doc_lex_keys_and_saliences(doc)
-            ctx.append((doc[1:], x, k1, v1, s1, k2, v2, s2))
+            (k1, v1, s1), (k2, v2, s2), (k3, v3, s3) = self._doc_lex_keys_and_saliences(doc)
+            ctx.append((doc[1:], x, k1, v1, s1, k2, v2, s2, k3, v3, s3))
         return ctx
 
     def _calibrate_lex(self, val_docs, prepared_ctx=None):
         if not self.lex_layers or (not val_docs and not prepared_ctx) or self.encoder is None or not self.levels:
             return
-        if not any(len(lx.keys) > 0 for lx in self.lex_layers):
+        active_ord = min(len(self.lex_layers), self._active_lex_order())
+        if not any(len(lx.keys) > 0 for lx in self.lex_layers[:active_ord]):
             self.lex_mix = 0.0
             return
         ctx = prepared_ctx if prepared_ctx is not None else self._prepare_lex_val(val_docs)
         if not ctx:
             return
-        prepared = [(y, self.target_probs_context(x, y), k1, v1, s1, k2, v2, s2)
-                    for y, x, k1, v1, s1, k2, v2, s2 in ctx]
+        prepared = [(y, self.target_probs_context(x, y), k1, v1, s1, k2, v2, s2, k3, v3, s3)
+                    for y, x, k1, v1, s1, k2, v2, s2, k3, v3, s3 in ctx]
 
         base_nll = float(-np.log(np.maximum(np.concatenate([it[1] for it in prepared]), 1e-300)).mean())
         kp_grid = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
@@ -1848,36 +2565,204 @@ class UnifiedConceptLM:
         best_kp1, best_nll1 = self.lex_layers[0].kappa, float('inf')
         for kp1 in kp_grid:
             ps = [self.lex_layers[0].apply_targets(k1, v1, y, s1, bp, kappa=kp1)
-                  for y, bp, k1, v1, s1, _, _, _ in prepared]
+                  for y, bp, k1, v1, s1, *_ in prepared]
             nll = float(-np.log(np.maximum(np.concatenate(ps), 1e-300)).mean())
             if nll < best_nll1:
                 best_nll1, best_kp1 = nll, float(kp1)
         self.lex_layers[0].kappa = best_kp1
 
-        p1_list = [self.lex_layers[0].apply_targets(k1, v1, y, s1, bp, kappa=best_kp1)
-                   for y, bp, k1, v1, s1, _, _, _ in prepared]
-        if len(self.lex_layers) > 1 and len(self.lex_layers[1].keys) > 0:
+        cur_list = [self.lex_layers[0].apply_targets(k1, v1, y, s1, bp, kappa=best_kp1)
+                    for y, bp, k1, v1, s1, *_ in prepared]
+        if active_ord >= 2 and len(self.lex_layers[1].keys) > 0:
             best_kp2, best_nll2 = self.lex_layers[1].kappa, float('inf')
             for kp2 in kp_grid:
                 ps = [self.lex_layers[1].apply_targets(k2, v2, y, s2, p1, kappa=kp2)
-                      for p1, (y, _, _, _, _, k2, v2, s2) in zip(p1_list, prepared)]
+                      for p1, (y, _, _, _, _, k2, v2, s2, *_) in zip(cur_list, prepared)]
                 nll = float(-np.log(np.maximum(np.concatenate(ps), 1e-300)).mean())
                 if nll < best_nll2:
                     best_nll2, best_kp2 = nll, float(kp2)
             self.lex_layers[1].kappa = best_kp2
-            p2_cat = np.concatenate([self.lex_layers[1].apply_targets(k2, v2, y, s2, p1, kappa=best_kp2)
-                                     for p1, (y, _, _, _, _, k2, v2, s2) in zip(p1_list, prepared)])
-        else:
-            p2_cat = np.concatenate(p1_list)
+            cur_list = [self.lex_layers[1].apply_targets(k2, v2, y, s2, p1, kappa=best_kp2)
+                        for p1, (y, _, _, _, _, k2, v2, s2, *_) in zip(cur_list, prepared)]
+        if active_ord >= 3 and len(self.lex_layers[2].keys) > 0:
+            best_kp3, best_nll3 = self.lex_layers[2].kappa, float('inf')
+            for kp3 in kp_grid:
+                ps = [self.lex_layers[2].apply_targets(k3, v3, y, s3, p2, kappa=kp3)
+                      for p2, (y, _, _, _, _, _, _, _, k3, v3, s3) in zip(cur_list, prepared)]
+                nll = float(-np.log(np.maximum(np.concatenate(ps), 1e-300)).mean())
+                if nll < best_nll3:
+                    best_nll3, best_kp3 = nll, float(kp3)
+            self.lex_layers[2].kappa = best_kp3
+            cur_list = [self.lex_layers[2].apply_targets(k3, v3, y, s3, p2, kappa=best_kp3)
+                        for p2, (y, _, _, _, _, _, _, _, k3, v3, s3) in zip(cur_list, prepared)]
 
+        p_lex_cat = np.concatenate(cur_list)
         bp_cat = np.concatenate([it[1] for it in prepared])
         best_eta, best_mix_nll = 0.0, base_nll
         for eta in (0.0, 0.2, 0.4, 0.6, 0.75, 0.85):
-            cand = bp_cat if eta <= 0.0 else (p2_cat if eta >= 1.0 else ((1.0 - eta) * bp_cat + eta * p2_cat))
+            cand = bp_cat if eta <= 0.0 else (p_lex_cat if eta >= 1.0 else ((1.0 - eta) * bp_cat + eta * p_lex_cat))
             nll = float(-np.log(np.maximum(cand, 1e-300)).mean())
             if nll < best_mix_nll - 1e-6:
                 best_mix_nll, best_eta = nll, float(eta)
         self.lex_mix = best_eta
+
+    # ---- variable-order local context memory (orders discovered from 0) ------------------------------------
+    def _ctx_enabled(self):
+        return not self.lex_layers and self.encoder is not None
+
+    def _ctx_active(self):
+        return [m for m in self.ctx_orders if m.active]
+
+    def _ctx_candidate(self):
+        return self.ctx_orders[-1] if self.ctx_orders and not self.ctx_orders[-1].active else None
+
+    def _ctx_budget(self):
+        return int(CONTEXT_BUDGET_SHARE * self.budget_bytes) if self.budget_bytes > 0 else 0
+
+    def _ctx_nbytes(self):
+        return int(sum(m.nbytes() for m in self.ctx_orders))
+
+    def _ctx_ensure_candidate(self, backfill_docs=None):
+        """Open the next longer context span as a candidate that learns in the shadow until it proves useful."""
+        if not self._ctx_enabled() or self._ctx_candidate() is not None:
+            return None
+        if len(self.ctx_orders) >= MAX_CONTEXT_ORDER:
+            return None
+        if not self.growth:
+            return None
+        cap = self._ctx_budget()
+        if cap and self._ctx_nbytes() >= 0.95 * cap and self.ctx_orders:
+            return None
+        cand = ContextOrderMemory(len(self.ctx_orders) + 1, self.vocabulary, active=False)
+        cand.born_tokens = int(self.tokens_trained)
+        self.ctx_orders.append(cand)
+        if backfill_docs:
+            self._ctx_observe_docs(backfill_docs, only=[cand])
+        return cand
+
+    def _ctx_observe_docs(self, docs, only=None):
+        if not self._ctx_enabled() or not docs or not self.ctx_orders:
+            return
+        targets = list(self.ctx_orders) if only is None else list(only)
+        n_max = max(m.order for m in targets)
+        keys_by = {m.order: [] for m in targets}
+        ys_by = {m.order: [] for m in targets}
+        for doc in docs:
+            doc = np.asarray(doc, np.int64)
+            if len(doc) < 2:
+                continue
+            y = doc[1:]
+            hashes = _context_hashes(doc, n_max)
+            for m in targets:
+                k, v = hashes[m.order - 1]
+                if np.any(v):
+                    keys_by[m.order].append(k[v])
+                    ys_by[m.order].append(y[v])
+        for m in targets:
+            if keys_by[m.order]:
+                m.observe(np.concatenate(keys_by[m.order]), np.concatenate(ys_by[m.order]))
+
+    def _ctx_apply_targets(self, doc, base_p, include_candidate=False, hashes=None):
+        orders = [m for m in self.ctx_orders if m.active or (include_candidate and m is self._ctx_candidate())]
+        if not orders or not len(base_p):
+            return base_p
+        y = np.asarray(doc[1:], np.int64)
+        if hashes is None:
+            hashes = _context_hashes(doc, max(m.order for m in orders))
+        p = base_p
+        for m in orders:
+            k, v = hashes[m.order - 1]
+            p = m.apply_targets(k, v, y, p)
+        return p
+
+    def _ctx_apply_single(self, base_p, history):
+        p = base_p
+        for m in self.ctx_orders:
+            if not m.active:
+                break
+            p = m.apply_single(_context_hash_single(history, m.order), p)
+        return p
+
+    def _ctx_test_candidate(self, val_docs, backfill_docs=None, prepared=None):
+        """Paired held-out test: the candidate span is kept when it beats the current spans by more than 1 SE."""
+        cand = self._ctx_candidate()
+        if cand is None or not val_docs or not cand.n_contexts():
+            return None
+        cand.tests += 1
+        lp_old, lp_new = [], []
+        items = prepared if prepared is not None else self._ctx_prepare_val(val_docs)
+        for doc, base_p, hashes in items:
+            if len(hashes) < cand.order:
+                hashes = _context_hashes(doc, cand.order)
+            p_old = self._ctx_apply_targets(doc, base_p, include_candidate=False, hashes=hashes)
+            k, v = hashes[cand.order - 1]
+            p_new = cand.apply_targets(k, v, np.asarray(doc[1:], np.int64), p_old)
+            lp_old.append(np.log(np.maximum(p_old, 1e-300)))
+            lp_new.append(np.log(np.maximum(p_new, 1e-300)))
+        if not lp_old:
+            return None
+        lo, ln = np.concatenate(lp_old), np.concatenate(lp_new)
+        if not _paired_better(ln, lo):
+            return None
+        gain = float((ln - lo).mean())
+        cand.active = True
+        self.growth_history.append(dict(
+            event='grow_contesto', order=int(cand.order), gain=round(gain, 5), tokens=int(self.tokens_trained),
+            lag_offsets=list(self.lag_offsets), decays=list(self.decays),
+            levels=[l.k for l in self.levels], val_nll=float(-ln.mean()),
+        ))
+        self._ctx_ensure_candidate(backfill_docs=backfill_docs)
+        return f'contesto locale {cand.order} simboli (+{gain:.3f} nat)'
+
+    def _ctx_prepare_val(self, val_docs):
+        items = []
+        n_max = max((m.order for m in self.ctx_orders), default=0)
+        for doc in val_docs[:24]:
+            doc = np.asarray(doc, np.int64)
+            if len(doc) < 2:
+                continue
+            x = self.encoder.encode_document(doc[:-1], normalize=True)
+            items.append((doc, self.target_probs_context(x, doc[1:]), _context_hashes(doc, max(n_max, 1))))
+        return items
+
+    def _ctx_commit(self):
+        """Exact end-of-step merge of every span and pruning of the least supported contexts within the budget."""
+        for m in self.ctx_orders:
+            m.commit()
+        cap = self._ctx_budget()
+        if not cap:
+            return
+        total = self._ctx_nbytes()
+        for m in reversed(self.ctx_orders):
+            if total <= cap:
+                break
+            before = m.nbytes()
+            m.prune_to(max(0, before - (total - cap)))
+            total += m.nbytes() - before
+        if self.ctx_orders and not self.ctx_orders[-1].active and not self.ctx_orders[-1].n_contexts():
+            self.ctx_orders.pop()
+
+    def _ctx_start(self, docs=None):
+        """Adaptive models start with no local span and a candidate of length 1; fixed models get spans 1..3."""
+        if not self._ctx_enabled() or self.ctx_orders:
+            return
+        if self.growth:
+            self._ctx_ensure_candidate(backfill_docs=docs)
+        else:
+            self.ctx_orders = [ContextOrderMemory(n, self.vocabulary, active=True) for n in (1, 2, 3)]
+            if docs:
+                self._ctx_observe_docs(docs)
+
+    def _ctx_grow_batch(self, fit_docs, val_docs):
+        if not self._ctx_enabled():
+            return
+        if not self.ctx_orders:
+            self._ctx_start(fit_docs)
+        else:
+            self._ctx_observe_docs(fit_docs)
+        while val_docs and self._ctx_test_candidate(val_docs, backfill_docs=fit_docs) is not None:
+            pass
+        self._ctx_commit()
 
     def _pair_cacheable(self, prev_token, next_token):
         nt = int(next_token)
@@ -1895,6 +2780,7 @@ class UnifiedConceptLM:
         return True
 
     def _doc_cache_valid_src(self, doc):
+        """Validity of the source positions of the legacy (VERSION <= 3) state-cosine episodic cache."""
         doc = np.asarray(doc, np.int64)
         nxt = doc[1:]
         mask = getattr(self, 'cache_mask', None)
@@ -1926,7 +2812,10 @@ class UnifiedConceptLM:
         self.unigram_mass = float(len(train_ids))
         self._set_groups(groups)
         gates = _token_salience_gates(unigram, eos=self.eos)
-        self.encoder = ContextEncoder(emb, lags=self.lags, decays=self.decays, token_gates=gates)
+        # Pinned receptive fields keep the historical hard salience cliff (checkpoint-compatible with VERSION <= 3);
+        # only the autonomous encoder uses the smooth persistence-weighted modulation of every discovered scale.
+        self.encoder = ContextEncoder(emb, decays=self.decays, token_gates=gates, lag_offsets=self.lag_offsets,
+                                      legacy_ema_gate=not self.receptive_growth)
 
     def _calibrate_kappas(self, x_val, y_val, level_idx=None, fast=False):
         """Jointly calibrate hierarchical smoothing strengths and within-group projection scale on held-out pairs."""
@@ -2026,9 +2915,122 @@ class UnifiedConceptLM:
             p_tok, p_grp = lvl.target_probs(t, y_val, y_grp, p_tok, p_grp, u_emb, self.members_by_group, self.unigram)
             cur_x, _ = lvl.residual(cur_x, t=t)
 
+    def _episodic_doc_affinities(self, doc, x_norm=None):
+        """Legacy (VERSION <= 3) normalized ``state_x`` cosine affinities on ``doc``.
+
+        Kept only so old checkpoints reproduce their original episodic cache; VERSION >= 4 uses the exact,
+        EMA-free cue table of ``_episodic_doc_cues`` instead.
+        """
+        doc = np.asarray(doc, np.int64)
+        prv = doc[:-1]
+        nxt = doc[1:]
+        T = len(nxt)
+        v_src = self._doc_cache_valid_src(doc)
+        earlier = np.tril(np.ones((T, T), dtype=bool), -1) & np.asarray(v_src, dtype=bool)[None, :]
+        same = nxt[None, :] == nxt[:, None]
+        if x_norm is None:
+            x = self.encoder.encode_document(prv, normalize=True)
+            x_norm = x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+        return x_norm @ x_norm.T, earlier, same
+
+    @staticmethod
+    def _episodic_mix_weight(mix, order):
+        """Weight of a cue of ``order`` symbols: longer (more specific) cues speak louder, capped at ``mix``."""
+        return float(mix) * min(1.0, max(1, int(order)) / 2.0)
+
+    @staticmethod
+    def _episodic_lookup(cues, history):
+        """Most specific cue stored in ``cues`` that matches the tail of ``history``: (order, follower positions)."""
+        for order in sorted(EPISODIC_ORDERS, reverse=True):
+            if len(history) >= order:
+                rec = cues.get((order, _context_hash_single(history, order)))
+                if rec:
+                    return order, rec
+        return 0, None
+
+    @staticmethod
+    def _episodic_lookup_at(cues, doc, end):
+        """Bulk twin of ``_episodic_lookup`` for the document prefix ``doc[:end+1]``."""
+        for order in sorted(EPISODIC_ORDERS, reverse=True):
+            key = _context_hash_at(doc, end, order)
+            if key is None:
+                continue
+            rec = cues.get((order, key))
+            if rec:
+                return order, rec
+        return 0, None
+
+    def _episodic_doc_cues(self, doc):
+        """Causal, exact per-document cue table: for every prediction position, the followers of the cue that
+        ended there in an earlier, non-overlapping occurrence of the same 1..3-symbol span.
+
+        Built left to right, so a position only ever sees strictly earlier events: the result is distance-invariant
+        (the same cue retrieves the same event 10 or 10,000 tokens later), EMA-free, and identical to what
+        ``UnifiedCursor`` accumulates token by token.
+        """
+        doc = np.asarray(doc, np.int64)
+        nxt = doc[1:]
+        cues = {}
+        found = []
+        for t in range(len(nxt)):
+            order, live = self._episodic_lookup_at(cues, doc, t)
+            # Snapshot the counts at query time: the live follower map keeps growing later in the document.
+            found.append((order, None if live is None else {tok: len(pos) for tok, pos in live.items()}))
+            token = int(nxt[t])
+            if token == self.eos:
+                continue
+            for order in EPISODIC_ORDERS:
+                key = _context_hash_at(doc, t, order)
+                if key is None:
+                    break
+                rec = cues.get((order, key))
+                if rec is None:
+                    rec = {}
+                    cues[(order, key)] = rec
+                rec.setdefault(token, []).append(t)
+        return found
+
+    def _apply_episodic_single(self, base_p, cues, history, mix=None):
+        """Streaming mix of the exact cue recall with the concept readout (EMA-free episodic retrieval)."""
+        mix = self.cache_mix if mix is None else float(mix)
+        order, rec = self._episodic_lookup(cues, history)
+        if not rec or mix <= 0.0:
+            return base_p
+        total = sum(len(pos) for pos in rec.values())
+        if total <= 0:
+            return base_p
+        w = self._episodic_mix_weight(mix, order)
+        out = (1.0 - w) * np.asarray(base_p, np.float64)
+        for tok, positions in rec.items():
+            if 0 <= int(tok) < len(out):
+                out[int(tok)] += w * len(positions) / total
+        return out
+
+    def _episodic_target_probs(self, doc, base_p, found=None, mix=None):
+        """Bulk twin of ``_apply_episodic_single``: mixes the cue recall into the probability of the *observed*
+        next symbols (the 1-D arrays returned by ``target_probs_context``)."""
+        mix = self.cache_mix if mix is None else float(mix)
+        if not self.use_cache or mix <= 0.0 or len(base_p) < 1:
+            return base_p
+        if found is None:
+            found = self._episodic_doc_cues(doc)
+        y = np.asarray(doc[1:], np.int64)
+        out = np.asarray(base_p, np.float64).copy()
+        for t, (order, rec) in enumerate(found):
+            if not rec or t >= len(out):
+                continue
+            total = int(sum(rec.values()))
+            if total <= 0:
+                continue
+            w = self._episodic_mix_weight(mix, order)
+            hits = int(rec.get(int(y[t]), 0))
+            out[t] = (1.0 - w) * out[t] + w * hits / total
+        return out
+
     def _prepare_cache_val(self, val_docs):
         if not self.use_cache or not val_docs or self.encoder is None:
             return []
+        is_legacy = getattr(self, '_episodic_mode', 'associative') == 'legacy_ctx'
         ctx = []
         for doc in val_docs[:16]:
             doc = np.asarray(doc, np.int64)
@@ -2036,34 +3038,49 @@ class UnifiedConceptLM:
                 continue
             x = self.encoder.encode_document(doc[:-1], normalize=True)
             nxt = doc[1:]
-            T = len(nxt)
-            norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
-            xn = x / norms
-            v_src = self._doc_cache_valid_src(doc)
-            earlier = np.tril(np.ones((T, T), dtype=bool), -1) & np.asarray(v_src, dtype=bool)[None, :]
-            dots = xn @ xn.T
-            same = nxt[None, :] == nxt[:, None]
-            ctx.append((doc, x, nxt, dots, earlier, same))
+            if is_legacy:
+                norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+                aff, earlier, same = self._episodic_doc_affinities(doc, x_norm=x / norms)
+                ctx.append((doc, x, nxt, aff, earlier, same))
+            else:
+                ctx.append((doc, x, nxt, self._episodic_doc_cues(doc), None, None))
         return ctx
 
     def _calibrate_cache(self, val_docs, prepared_ctx=None):
         if not self.use_cache or (not val_docs and not prepared_ctx) or self.encoder is None or not self.levels:
             return
+        if prepared_ctx is not None and prepared_ctx:
+            first_x = prepared_ctx[0][1]
+            if first_x.shape[1] != self.encoder.dim:
+                prepared_ctx = None
         ctx = prepared_ctx if prepared_ctx is not None else self._prepare_cache_val(val_docs)
         if not ctx:
             return
+        is_legacy = getattr(self, '_episodic_mode', 'associative') == 'legacy_ctx'
         eval_docs = []
-        for doc, x, nxt, dots, earlier, same in ctx:
+        for doc, x, nxt, aux, earlier, same in ctx:
             bp = self._apply_lexical_targets(doc, self.target_probs_context(x, nxt))
-            eval_docs.append((bp, dots, earlier, same))
-        best_nll = float(-np.log(np.maximum(np.concatenate([bp for bp, _, _, _ in eval_docs]), 1e-300)).mean())
+            eval_docs.append((doc, bp, aux, earlier, same))
+        best_nll = float(-np.log(np.maximum(np.concatenate([bp for _, bp, _, _, _ in eval_docs]), 1e-300)).mean())
+        if not is_legacy:
+            # One scalar responsibility for the exact cue memory, chosen only when it lowers held-out NLL.
+            best_mix = 0.0
+            for mix in EPISODIC_MIX_GRID:
+                losses = [np.log(np.maximum(self._episodic_target_probs(doc, bp, found=found, mix=mix), 1e-300))
+                          for doc, bp, found, _, _ in eval_docs]
+                nll = float(-np.concatenate(losses).mean())
+                if nll < best_nll - 1e-5:
+                    best_nll, best_mix = nll, float(mix)
+            self.cache_mix = best_mix
+            return
+
         best_pair = (self.cache_temp, 1e6)
-        for temp in (4.0, 8.0, 12.0):
-            scaled_list = [np.where(earlier, dots * temp, -np.inf) for _, dots, earlier, _ in eval_docs]
+        for temp in (4.0, 8.0, 12.0, 16.0):
+            scaled_list = [np.where(earlier, aff * temp, -np.inf) for _, _, aff, earlier, _ in eval_docs]
             max_list = [sc.max(axis=1) for sc in scaled_list]
-            for sent in (4.0, 6.0, 8.0, 10.0, 14.0):
+            for sent in (3.0, 5.0, 7.0, 10.0, 14.0):
                 losses = []
-                for (bp, _, earlier, same), sc, mx in zip(eval_docs, scaled_list, max_list):
+                for (_, bp, _, earlier, same), sc, mx in zip(eval_docs, scaled_list, max_list):
                     top = np.maximum(mx, sent)
                     e = np.where(earlier, np.exp(sc - top[:, None]), 0.0)
                     e0 = np.exp(sent - top)
@@ -2079,7 +3096,8 @@ class UnifiedConceptLM:
         return self.budget_bytes <= 0 or self.nbytes() < self.budget_bytes
 
     def _build_watch_evaluator(self, fallback_docs):
-        """Precompute validation context encodings matching ``logp(piece, np.arange(1, len(piece)))`` on ``self.watch``."""
+        """Precompute validation segments matching ``logp(piece, np.arange(1, len(piece)))`` on ``self.watch``,
+        auto-re-encoding context ``x`` whenever receptive morphogenesis updates lags or temporal EMA scales."""
         segments = []
         if self.watch:
             cap_win = max(int(self.max_context or 512), 512)
@@ -2117,45 +3135,488 @@ class UnifiedConceptLM:
             uninit_nll = float(math.log(max(self.vocabulary, 1)))
             return lambda: uninit_nll
 
-        cached = []
+        is_legacy = getattr(self, '_episodic_mode', 'associative') == 'legacy_ctx'
+        ep_static = []
         for doc, drop_first in segments:
             if len(doc) < 2:
                 continue
-            x = self.encoder.encode_document(doc[:-1], normalize=True)
             nxt = doc[1:]
-            T = len(nxt)
-            if T >= 2:
-                norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
-                xn = x / norms
-                v_src = self._doc_cache_valid_src(doc)
-                earlier = np.tril(np.ones((T, T), dtype=bool), -1) & np.asarray(v_src, dtype=bool)[None, :]
-                dots = xn @ xn.T
-                same = nxt[None, :] == nxt[:, None]
+            if is_legacy:
+                aux = earlier = same = None
             else:
-                dots = earlier = same = None
-            cached.append((doc, x, nxt, dots, earlier, same, drop_first))
-        if not cached:
+                aux, earlier, same = self._episodic_doc_cues(doc), None, None
+            ep_static.append((doc, nxt, aux, earlier, same, drop_first))
+        if not ep_static:
             return None
+
+        enc_state_cache = [None, []]
+
+        def _ensure_encoded():
+            sig = (self.encoder.lag_offsets, self.encoder.decays, self.encoder.dim)
+            if enc_state_cache[0] == sig:
+                return enc_state_cache[1]
+            rows = []
+            for doc, nxt, aux, earlier, same, drop_first in ep_static:
+                x = self.encoder.encode_document(doc[:-1], normalize=True)
+                if is_legacy and len(nxt) >= 2:
+                    norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+                    aff_l, earlier_l, same_l = self._episodic_doc_affinities(doc, x_norm=x / norms)
+                    rows.append((doc, x, nxt, aff_l, earlier_l, same_l, drop_first))
+                else:
+                    rows.append((doc, x, nxt, aux, earlier, same, drop_first))
+            enc_state_cache[0] = sig
+            enc_state_cache[1] = rows
+            return rows
 
         def evaluate():
             if self.encoder is None or not self.levels:
                 return float(math.log(max(self.vocabulary, 1)))
+            rows = _ensure_encoded()
             losses = []
-            for doc, x, nxt, dots, earlier, same, drop_first in cached:
+            for doc, x, nxt, aux, earlier, same, drop_first in rows:
                 p = self._apply_lexical_targets(doc, self.target_probs_context(x, nxt))
-                if self.use_cache and dots is not None:
-                    scores = np.where(earlier, dots * self.cache_temp, -np.inf)
-                    top = np.maximum(scores.max(axis=1), self.cache_sentinel)
-                    e = np.where(earlier, np.exp(scores - top[:, None]), 0.0)
-                    e0 = np.exp(self.cache_sentinel - top)
-                    tot = e.sum(axis=1) + e0
-                    p = (e0 / tot) * p + (e * same).sum(axis=1) / tot
+                if self.use_cache and aux is not None:
+                    if is_legacy:
+                        scores = np.where(earlier, aux * self.cache_temp, -np.inf)
+                        top = np.maximum(scores.max(axis=1), self.cache_sentinel)
+                        e = np.where(earlier, np.exp(scores - top[:, None]), 0.0)
+                        e0 = np.exp(self.cache_sentinel - top)
+                        tot = e.sum(axis=1) + e0
+                        p = (e0 / tot) * p + (e * same).sum(axis=1) / tot
+                    else:
+                        p = self._episodic_target_probs(doc, p, found=aux)
                 p_used = p[1:] if drop_first else p
                 if len(p_used):
                     losses.append(-np.log(np.maximum(p_used, 1e-300)))
             return float(np.concatenate(losses).mean()) if losses else None
 
         return evaluate
+
+    def _propose_ema_candidates(self, tr_docs):
+        """Propose data-driven persistence candidates lambda in (0, 1) without hardcoded decay presets."""
+        lengths = [max(len(d) - 1, 1) for d in tr_docs if len(d) >= 3]
+        if not lengths:
+            return []
+        p75_len = float(np.percentile(lengths, 75))
+        if p75_len < 3.0:
+            return []
+        h_min = 1.8
+        h_max = min(200.0, max(6.0, 1.25 * p75_len))
+        if h_max <= h_min + 0.5:
+            return [round(1.0 - 1.0 / h_max, 5)]
+
+        if not self.encoder.decays:
+            # Estimate empirical correlation e-folding horizon directly from training documents.
+            u_emb = self.encoder.unit_embeddings
+            deltas = [d for d in (1, 2, 4, 8, 16, 32, 64) if d < p75_len]
+            corrs = []
+            sample_docs = [np.asarray(d[:-1], np.int64) for d in tr_docs[:32] if len(d) >= 6]
+            if sample_docs and deltas:
+                all_u = np.concatenate([u_emb[d[d != self.eos]] for d in sample_docs if np.any(d != self.eos)], axis=0)
+                mu_u = all_u.mean(axis=0) if len(all_u) else np.zeros(self.embed_dim, np.float64)
+                var_u = max(float(((all_u - mu_u) ** 2).sum(axis=1).mean()), 1e-6) if len(all_u) else 1.0
+                for dlt in deltas:
+                    num, cnt = 0.0, 0
+                    for d in sample_docs:
+                        if len(d) <= dlt + 1:
+                            continue
+                        a = u_emb[d[dlt:]] - mu_u
+                        b = u_emb[d[:-dlt]] - mu_u
+                        num += float((a * b).sum())
+                        cnt += len(a)
+                    r_d = max(0.0, (num / max(cnt, 1)) / var_u)
+                    corrs.append((dlt, r_d))
+            h_est = 6.0
+            if corrs:
+                weighted = sum(dlt * max(r_d, 0.0) for dlt, r_d in corrs)
+                norm_r = sum(max(r_d, 0.0) for _, r_d in corrs)
+                if norm_r > 1e-4:
+                    h_est = float(np.clip(1.5 * (weighted / norm_r), h_min + 0.4, h_max * 0.85))
+                else:
+                    h_est = float(np.clip(math.sqrt(h_min * h_max), h_min + 0.4, h_max * 0.85))
+            h_short = max(h_min, math.sqrt(h_min * h_est))
+            h_long = min(h_max, math.sqrt(h_est * h_max))
+            cands_h = [h_short, h_est, h_long]
+        else:
+            log_min, log_max = math.log(h_min), math.log(h_max)
+            existing_h = sorted(math.log(1.0 / max(1.0 - float(d), 1e-4)) for d in self.encoder.decays)
+            gaps = []
+            if existing_h[0] - log_min >= 0.65:
+                gaps.append((existing_h[0] - log_min, 0.5 * (log_min + existing_h[0])))
+            for a_h, b_h in zip(existing_h[:-1], existing_h[1:]):
+                if b_h - a_h >= 0.75:
+                    gaps.append((b_h - a_h, 0.5 * (a_h + b_h)))
+            if log_max - existing_h[-1] >= 0.65:
+                gaps.append((log_max - existing_h[-1], 0.5 * (existing_h[-1] + log_max)))
+            gaps.sort(key=lambda item: -item[0])
+            cands_h = [math.exp(mid) for _, mid in gaps[:3]]
+
+        out = []
+        for h in cands_h:
+            lam = round(float(np.clip(1.0 - 1.0 / max(h, 1.25), 0.15, 0.995)), 5)
+            if all(abs(lam - float(d)) > 0.03 for d in self.encoder.decays) and all(abs(lam - o) > 0.03 for o in out):
+                out.append(lam)
+        return out
+
+    def _joint_responsibilities_all_levels(self, x_tr, y_tr_emb, y_tr_grp, y_tr):
+        t_list = []
+        cur = x_tr
+        for idx_l, lvl in enumerate(self.levels):
+            t_l = lvl.route_joint(cur, y_tr_emb, y_tr_grp, self.group_prior, y_tok=y_tr, unigram=self.unigram)
+            t_list.append(t_l)
+            if idx_l < len(self.levels) - 1:
+                cur, _ = lvl.residual(cur, t=t_l)
+        return t_list
+
+    def _run_receptive_morphogenesis(self, tr_docs, val_docs, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va,
+                                     first_piece=True, max_ops=3, check=None):
+        """Autonomously grow local lag offsets, spawn/adapt temporal EMA persistence scales, and prune redundant
+        context channels whenever held-out validation NLL improves (or stays invariant under pruning)."""
+        if not self.receptive_growth or not self.levels or not tr_docs or not val_docs or not len(x_va):
+            return False, [], x_tr, x_va
+        if not self._within_budget():
+            return False, [], x_tr, x_va
+        if not first_piece and getattr(self, '_receptive_cooldown', 0) > 0:
+            self._receptive_cooldown -= 1
+            return False, [], x_tr, x_va
+
+        # Receptive fields (local lags + temporal EMA scales) are the encoder's own axis, independent of the
+        # structural races chosen in the queue: the dedicated option controls them. This keeps the temporal
+        # morphogenesis alive for legacy queues whose ``concept_growth_kinds`` only lists «concetti»/«strato».
+        allow_lag = allow_ema = bool(self.receptive_growth)
+        max_dim_cfg = self.limits.get('max_dim', 0)
+        max_channels = (max(1, max_dim_cfg // self.embed_dim) if max_dim_cfg > self.embed_dim else 8)
+
+        changed_any = False
+        notes = []
+        base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+
+        # 1. Orthogonal growth passes: discover local lag width and temporal EMA persistence scales independently
+        # so short-range syntax lags never starve long-horizon temporal summary discovery.
+        lengths = [max(len(d) - 1, 1) for d in tr_docs if len(d) >= 2]
+        med_len = int(np.median(lengths)) if lengths else 1
+        max_lag_cap = min(5, max(1, med_len - 1))
+        lag_budget = max(1, int(max_ops)) if allow_lag else 0
+        ema_budget = max(1, int(max_ops)) if allow_ema else 0
+
+        # Once the model already reads several past symbols, temporal scales are the most valuable next
+        # axis: try them before re-proposing lags that were pruned as redundant.
+        families = [('lag', lag_budget), ('ema', ema_budget)]
+        if len(self.encoder.decays) >= 1 or len(self.encoder.lag_offsets) >= 3:
+            families = [('ema', ema_budget), ('lag', lag_budget)]
+        for family, fam_budget in families:
+            for _ in range(fam_budget):
+                if check is not None:
+                    check()
+                if not self._within_budget() or self.encoder.n_channels >= max_channels:
+                    break
+                candidates = []
+                if family == 'lag':
+                    existing_offs = set(self.encoder.lag_offsets)
+                    missing = [d for d in range(1, max_lag_cap + 1)
+                               if d not in existing_offs and d not in self._pruned_lags]
+                    if missing:
+                        candidates.append(('lag', int(missing[0])))
+                else:
+                    if len(self.encoder.decays) < max(1, max_channels - len(self.encoder.lag_offsets)):
+                        for lam in self._propose_ema_candidates(tr_docs):
+                            if all(abs(float(lam) - p) > 0.03 for p in self._pruned_emas):
+                                candidates.append(('ema', float(lam)))
+                if not candidates:
+                    break
+
+                t_joints = self._joint_responsibilities_all_levels(x_tr, y_tr_emb, y_tr_grp, y_tr)
+                ref_nll = float(-base_lp.mean())
+                best_trial = None
+                coevolve_left = 3 if family == 'ema' else 2
+
+                for kind, param in candidates:
+                    if check is not None:
+                        check()
+                    if kind == 'lag':
+                        raw_tr = self.encoder.raw_lag_pairs(tr_docs, param)
+                        raw_va = self.encoder.raw_lag_pairs(val_docs, param)
+                    else:
+                        raw_tr = self.encoder.raw_ema_pairs(tr_docs, param)
+                        raw_va = self.encoder.raw_ema_pairs(val_docs, param)
+                    if len(raw_tr) != len(x_tr) or len(raw_va) != len(x_va):
+                        continue
+                    mean_c = raw_tr.mean(axis=0).astype(np.float32)
+                    std_c = np.maximum(raw_tr.std(axis=0), 1e-2).astype(np.float32)
+                    col_tr = (raw_tr - mean_c) / std_c
+                    col_va = (raw_va - mean_c) / std_c
+
+                    enc_bak = self.encoder.clone()
+                    lvl_bak = [l.clone() for l in self.levels]
+                    if kind == 'lag':
+                        ch_pos = self.encoder.insert_lag_channel(param, mean_c, std_c)
+                    else:
+                        ch_pos = self.encoder.insert_ema_channel(param, mean_c, std_c)
+                    off = ch_pos * self.embed_dim
+                    x_tr_cand = np.hstack([x_tr[:, :off], col_tr, x_tr[:, off:]])
+                    x_va_cand = np.hstack([x_va[:, :off], col_va, x_va[:, off:]])
+
+                    cur_col = col_tr
+                    for idx_l, lvl in enumerate(self.levels):
+                        cur_col = lvl.insert_channel(ch_pos, cur_col, t_joints[idx_l])
+                    if first_piece:
+                        cur_x_em = x_tr_cand
+                        for idx_l, lvl in enumerate(self.levels):
+                            lvl.em_update(
+                                cur_x_em, y_tr_emb, y_tr_grp, y_tr, self.group_prior,
+                                step=1.0, iters=4 if idx_l == len(self.levels) - 1 else 2, unigram=self.unigram,
+                            )
+                            if idx_l < len(self.levels) - 1:
+                                cur_x_em = lvl.residual_only(cur_x_em)
+                    else:
+                        # A later piece of a mature model: refit the new channel on every level with a small
+                        # natural-EM step (not only for single-level models), so the trial can judge it fairly.
+                        cur_x_em = x_tr_cand
+                        for idx_l, lvl in enumerate(self.levels):
+                            lvl.em_update(
+                                cur_x_em, y_tr_emb, y_tr_grp, y_tr, self.group_prior,
+                                step=0.35, iters=1, unigram=self.unigram,
+                            )
+                            if idx_l < len(self.levels) - 1:
+                                cur_x_em = lvl.residual_only(cur_x_em)
+                    self._calibrate_kappas(x_va_cand, y_va, fast=True)
+                    cand_lp = np.log(np.maximum(self.target_probs_context(x_va_cand, y_va), 1e-300))
+                    if not (_paired_better(cand_lp, base_lp) and float((cand_lp - base_lp).mean()) > 1e-3) and coevolve_left > 0:
+                        # A new channel can be informative even when the current concepts cannot exploit it yet:
+                        # let a few structural rounds co-evolve splits/depth with it before judging the trial
+                        # (bounded, so receptive discovery stays cheap on large queues).
+                        coevolve_left -= 1
+                        hist_len, race_len = len(self.growth_history), len(self.races)
+                        self._run_morphogenesis(
+                            x_tr_cand, y_tr, y_tr_emb, y_tr_grp, x_va_cand, y_va, np.random.default_rng(0),
+                            growth_rounds=4 if kind == 'ema' else 2, split_batch=0, em_iters=1, em_step=1.0,
+                            first_piece=first_piece,
+                        )
+                        self._calibrate_kappas(x_va_cand, y_va, fast=True)
+                        cand_lp = np.log(np.maximum(self.target_probs_context(x_va_cand, y_va), 1e-300))
+                        self.growth_history = self.growth_history[:hist_len]
+                        self.races = self.races[:race_len]
+                    accepted = False
+                    if _paired_better(cand_lp, base_lp) and float((cand_lp - base_lp).mean()) > 1e-3:
+                        shift = max(1, len(col_va) // 2)
+                        x_va_perm = np.hstack([x_va[:, :off], np.roll(col_va, shift, axis=0), x_va[:, off:]])
+                        perm_lp = np.log(np.maximum(self.target_probs_context(x_va_perm, y_va), 1e-300))
+                        diff_p = cand_lp - perm_lp
+                        se_p = float(diff_p.std(ddof=1) / math.sqrt(max(len(diff_p), 2))) if len(diff_p) >= 8 else 0.0
+                        if float(diff_p.mean()) > max(1.5 * se_p, 1e-3):
+                            cand_nll = float(-cand_lp.mean())
+                            if best_trial is None or cand_nll < best_trial[0]:
+                                best_trial = (
+                                    cand_nll, kind, param, self.encoder.clone(),
+                                    [l.clone() for l in self.levels], x_tr_cand, x_va_cand, cand_lp, ref_nll,
+                                )
+                                accepted = True
+                    if not accepted:
+                        # Keep the reason in the growth diary: the model is not silently stuck, the candidate
+                        # simply does not pay for itself on held-out text (1 SE / permutation control).
+                        gain = float((cand_lp - base_lp).mean())
+                        reason = ('guadagno non significativo (1 SE)' if not _paired_better(cand_lp, base_lp)
+                                  else 'guadagno < 0.001 nat' if gain <= 1e-3 else 'controllo di permutazione')
+                        self.growth_history.append(dict(
+                            event='reject_channel', kind=kind, param=float(param), reason=reason,
+                            lag_offsets=list(self.encoder.lag_offsets), decays=list(self.encoder.decays),
+                            levels=[l.k for l in self.levels], val_nll=float(-cand_lp.mean()),
+                        ))
+                        self.races.append(dict(
+                            tokens=int(self.tokens_trained),
+                            choice='tempo' if kind == 'ema' else 'contesto',
+                            detail=f'{kind} {param}: rifiutato ({reason})', retained=False,
+                            reference_nll=ref_nll, held_out=float(-cand_lp.mean()),
+                            layer=1, dim=self.encoder.dim, layers=len(self.levels), heads=1,
+                            concepts=[l.k for l in self.levels],
+                            lag_offsets=list(self.encoder.lag_offsets), decays=list(self.encoder.decays),
+                        ))
+                    self.encoder = enc_bak
+                    self.levels = lvl_bak
+
+                if best_trial is None:
+                    break
+                won_nll, kind, param, won_enc, won_lvls, x_tr, x_va, base_lp, ref_nll = best_trial
+                self.encoder = won_enc
+                self.levels = won_lvls
+                self._sync_receptive_attrs()
+                self._calibrate_kappas(x_va, y_va, fast=False)
+                base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+                won_nll = float(-base_lp.mean())
+                changed_any = True
+                if kind == 'lag':
+                    note = f'+contesto locale t-{int(param)}'
+                    ev_choice = 'contesto'
+                else:
+                    half_life = 1.0 / max(1.0 - float(param), 1e-4)
+                    note = f'+scala EMA λ={float(param):.3f} (~{half_life:.1f} tok)'
+                    ev_choice = 'tempo'
+                notes.append(note)
+                self.growth_history.append(dict(
+                    event=f'grow_{kind}', round=len(self.growth_history), param=param,
+                    lag_offsets=list(self.lag_offsets), decays=list(self.decays),
+                    levels=[l.k for l in self.levels], val_nll=won_nll,
+                ))
+                self.races.append(dict(
+                    tokens=int(self.tokens_trained), choice=ev_choice, detail=note,
+                    reference_nll=ref_nll, layer=1, dim=self.encoder.dim,
+                    layers=len(self.levels), heads=1, concepts=[l.k for l in self.levels],
+                    lag_offsets=list(self.lag_offsets), decays=list(self.decays), held_out=won_nll,
+                ))
+
+        # 2. Persistence refinement: adapt existing EMA decays toward longer or shorter persistence if > 1 SE better.
+        if allow_ema and len(self.encoder.decays) > 0:
+            t_joints = self._joint_responsibilities_all_levels(x_tr, y_tr_emb, y_tr_grp, y_tr)
+            decs = list(self.encoder.decays)
+            for m_idx, cur_lam in enumerate(list(decs)):
+                if check is not None:
+                    check()
+                cur_h = math.log(1.0 / max(1.0 - float(cur_lam), 1e-4))
+                lo_h = math.log(1.5) if m_idx == 0 else (math.log(1.0 / max(1.0 - float(self.encoder.decays[m_idx - 1]), 1e-4)) + 0.30)
+                hi_h = math.log(240.0) if m_idx == len(self.encoder.decays) - 1 else (math.log(1.0 / max(1.0 - float(self.encoder.decays[m_idx + 1]), 1e-4)) - 0.30)
+                best_shift = None
+                ref_nll = float(-base_lp.mean())
+                for delta_h in (-0.40, 0.40):
+                    cand_h = cur_h + delta_h
+                    if not (lo_h <= cand_h <= hi_h):
+                        continue
+                    cand_lam = round(float(np.clip(1.0 - math.exp(-cand_h), 0.15, 0.995)), 5)
+                    if abs(cand_lam - cur_lam) < 0.015:
+                        continue
+                    raw_tr = self.encoder.raw_ema_pairs(tr_docs, cand_lam)
+                    raw_va = self.encoder.raw_ema_pairs(val_docs, cand_lam)
+                    if len(raw_tr) != len(x_tr) or len(raw_va) != len(x_va):
+                        continue
+                    mean_c = raw_tr.mean(axis=0).astype(np.float32)
+                    std_c = np.maximum(raw_tr.std(axis=0), 1e-2).astype(np.float32)
+                    col_tr = (raw_tr - mean_c) / std_c
+                    col_va = (raw_va - mean_c) / std_c
+
+                    enc_bak = self.encoder.clone()
+                    lvl_bak = [l.clone() for l in self.levels]
+                    ch_pos = self.encoder.replace_ema_channel(m_idx, cand_lam, mean_c, std_c)
+                    a, b = ch_pos * self.embed_dim, (ch_pos + 1) * self.embed_dim
+                    x_tr_cand = x_tr.copy()
+                    x_tr_cand[:, a:b] = col_tr
+                    x_va_cand = x_va.copy()
+                    x_va_cand[:, a:b] = col_va
+                    cur_col = col_tr
+                    for idx_l, lvl in enumerate(self.levels):
+                        cur_col = lvl.replace_channel(ch_pos, cur_col, t_joints[idx_l])
+                    self._calibrate_kappas(x_va_cand, y_va, fast=True)
+                    cand_lp = np.log(np.maximum(self.target_probs_context(x_va_cand, y_va), 1e-300))
+                    if _paired_better(cand_lp, base_lp):
+                        cand_nll = float(-cand_lp.mean())
+                        if best_shift is None or cand_nll < best_shift[0]:
+                            best_shift = (
+                                cand_nll, cand_lam, self.encoder.clone(),
+                                [l.clone() for l in self.levels], x_tr_cand, x_va_cand, cand_lp, ref_nll,
+                            )
+                    self.encoder = enc_bak
+                    self.levels = lvl_bak
+
+                if best_shift is not None:
+                    won_nll, new_lam, won_enc, won_lvls, x_tr, x_va, base_lp, ref_nll = best_shift
+                    self.encoder = won_enc
+                    self.levels = won_lvls
+                    self._sync_receptive_attrs()
+                    self._calibrate_kappas(x_va, y_va, fast=False)
+                    base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+                    won_nll = float(-base_lp.mean())
+                    changed_any = True
+                    note = f'persistenza EMA λ={cur_lam:.3f}→{new_lam:.3f}'
+                    notes.append(note)
+                    self.growth_history.append(dict(
+                        event='adapt_ema', round=len(self.growth_history), old_lam=cur_lam, new_lam=new_lam,
+                        lag_offsets=list(self.lag_offsets), decays=list(self.decays),
+                        levels=[l.k for l in self.levels], val_nll=won_nll,
+                    ))
+                    self.races.append(dict(
+                        tokens=int(self.tokens_trained), choice='tempo', detail=note,
+                        reference_nll=ref_nll, layer=1, dim=self.encoder.dim,
+                        layers=len(self.levels), heads=1, concepts=[l.k for l in self.levels],
+                        lag_offsets=list(self.lag_offsets), decays=list(self.decays), held_out=won_nll,
+                    ))
+
+        # 3. Redundancy pruning: exact marginalization of highly correlated or uninformative channels.
+        n_ch = self.encoder.n_channels
+        if n_ch > 1 and len(x_va) >= 32:
+            d_e = self.embed_dim
+            snr_total = np.zeros(n_ch, np.float64)
+            for lvl in self.levels:
+                snr_total += lvl.channel_discriminative_scores(n_ch, d_e)
+            # Pairwise mean absolute channel correlation across embedding dimensions
+            ch_views = x_va.reshape(len(x_va), n_ch, d_e).astype(np.float64)
+            ch_cent = ch_views - ch_views.mean(axis=0, keepdims=True)
+            ch_norm = np.maximum(np.linalg.norm(ch_cent, axis=0), 1e-9)
+            ch_unit = ch_cent / ch_norm[None, :, :]
+            corr_mat = np.abs(np.einsum('ncd,nkd->ck', ch_unit, ch_unit)) / max(d_e, 1)
+            np.fill_diagonal(corr_mat, 0.0)
+
+            prune_candidates = []
+            max_snr = max(float(snr_total.max()), 1e-9)
+            for ch in range(1, n_ch):   # ch == 0 is anchor lag 0 (never dropped)
+                is_lag = ch < len(self.encoder.lag_offsets)
+                if is_lag and not allow_lag:
+                    continue
+                if (not is_lag) and not allow_ema:
+                    continue
+                max_c = float(corr_mat[ch].max())
+                partner = int(np.argmax(corr_mat[ch]))
+                if (max_c >= 0.92 and snr_total[ch] <= snr_total[partner]) or (snr_total[ch] < 0.08 * max_snr):
+                    prune_candidates.append((float(snr_total[ch]) - 2.0 * max_c, ch))
+            prune_candidates.sort(key=lambda item: item[0])
+
+            for _, ch_drop in prune_candidates[:1]:
+                is_lag = ch_drop < len(self.encoder.lag_offsets)
+                dropped_param = (('lag', int(self.encoder.lag_offsets[ch_drop])) if is_lag else
+                                 ('ema', round(float(self.encoder.decays[ch_drop - len(self.encoder.lag_offsets)]), 5)))
+                dropped_desc = (f"contesto t-{self.encoder.lag_offsets[ch_drop]}"
+                                if is_lag else f"scala EMA λ={self.encoder.decays[ch_drop - len(self.encoder.lag_offsets)]:.3f}")
+                ref_nll = float(-base_lp.mean())
+                enc_bak = self.encoder.clone()
+                lvl_bak = [l.clone() for l in self.levels]
+                self.encoder.drop_channel(ch_drop)
+                for lvl in self.levels:
+                    lvl.drop_channel(ch_drop, d_e)
+                a, b = ch_drop * d_e, (ch_drop + 1) * d_e
+                x_tr_pruned = np.hstack([x_tr[:, :a], x_tr[:, b:]])
+                x_va_pruned = np.hstack([x_va[:, :a], x_va[:, b:]])
+                self._calibrate_kappas(x_va_pruned, y_va, fast=True)
+                pruned_lp = np.log(np.maximum(self.target_probs_context(x_va_pruned, y_va), 1e-300))
+                diff = pruned_lp - base_lp
+                se = float(diff.std(ddof=1) / math.sqrt(max(len(diff), 2))) if len(diff) >= 8 else 0.0
+                if float(diff.mean()) >= -0.15 * se:
+                    x_tr, x_va = x_tr_pruned, x_va_pruned
+                    self._sync_receptive_attrs()
+                    if dropped_param[0] == 'lag':
+                        self._pruned_lags.add(dropped_param[1])
+                    else:
+                        self._pruned_emas.add(dropped_param[1])
+                    self._calibrate_kappas(x_va, y_va, fast=False)
+                    base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
+                    won_nll = float(-base_lp.mean())
+                    changed_any = True
+                    note = f'potata ridondanza ({dropped_desc})'
+                    notes.append(note)
+                    self.growth_history.append(dict(
+                        event='prune_channel', round=len(self.growth_history), dropped=dropped_desc,
+                        lag_offsets=list(self.lag_offsets), decays=list(self.decays),
+                        levels=[l.k for l in self.levels], val_nll=won_nll,
+                    ))
+                    self.races.append(dict(
+                        tokens=int(self.tokens_trained), choice='contesto' if is_lag else 'tempo', detail=note,
+                        reference_nll=ref_nll, layer=1, dim=self.encoder.dim,
+                        layers=len(self.levels), heads=1, concepts=[l.k for l in self.levels],
+                        lag_offsets=list(self.lag_offsets), decays=list(self.decays), held_out=won_nll,
+                    ))
+                else:
+                    self.encoder = enc_bak
+                    self.levels = lvl_bak
+
+        if not changed_any and not first_piece:
+            self._receptive_cooldown = 1
+        return changed_any, notes, x_tr, x_va
 
     def _run_morphogenesis(self, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
                            growth_rounds=16, split_batch=0, em_iters=3, em_step=1.0, check=None,
@@ -2299,7 +3760,8 @@ class UnifiedConceptLM:
                         else:
                             self._calibrate_kappas(x_va, y_va, level_idx=cur_idx, fast=True)
                         new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
-                        if _paired_better(new_lp, base_lp):
+                        if (_paired_better(new_lp, base_lp)
+                                and float((new_lp - base_lp).mean()) >= MIN_STRUCTURAL_GAIN):
                             self._calibrate_kappas(x_va, y_va, level_idx=None if cur_idx < len(self.levels) - 1 else cur_idx, fast=False)
                             new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                             won_nll = float(-new_lp.mean())
@@ -2376,7 +3838,8 @@ class UnifiedConceptLM:
                     self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
                     new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                     cand_nll = float(-new_lp.mean())
-                    if _paired_better(new_lp, base_lp):
+                    if (_paired_better(new_lp, base_lp)
+                            and float((new_lp - base_lp).mean()) >= MIN_STRUCTURAL_GAIN):
                         base_lp = new_lp
                         grew = True
                         grew_any = True
@@ -2449,11 +3912,24 @@ class UnifiedConceptLM:
         self.model = SimpleNamespace(net=self, tables={})
         self._calibrate_kappas(x_va, y_va)
         if self.growth and growth_rounds > 0:
-            self._run_morphogenesis(x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
-                                    growth_rounds=growth_rounds, split_batch=split_batch, em_iters=em_iters, em_step=1.0,
-                                    first_piece=True)
+            if self.receptive_growth:
+                _, _, x_tr, x_va = self._run_receptive_morphogenesis(
+                    fit_docs, val_docs, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va,
+                    first_piece=True, max_ops=4,
+                )
+            self._run_morphogenesis(
+                x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
+                growth_rounds=growth_rounds, split_batch=split_batch, em_iters=em_iters, em_step=1.0,
+                first_piece=True,
+            )
+            if self.receptive_growth:
+                _, _, x_tr, x_va = self._run_receptive_morphogenesis(
+                    fit_docs, val_docs, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va,
+                    first_piece=True, max_ops=2,
+                )
         self._update_lexical_docs(fit_docs)
         self._calibrate_lex(val_docs)
+        self._ctx_grow_batch(fit_docs, val_docs)
         self._calibrate_cache(val_docs)
         self._calibrated_tokens = self.tokens_trained
         return self
@@ -2485,7 +3961,7 @@ class UnifiedConceptLM:
     # ---- queue incremental interface ----------------------------------------------------------------------
     def add(self, ids, train, tune, check, documents=None, starts_in_piece=None):
         """Learn one queue piece across balanced sequential sub-blocks, interleaving encoding, additive Natural-EM,
-        lexical refinement, automatic local morphogenesis, and calibrated validation smoothly from 0% to 100%."""
+        receptive + structural morphogenesis, lexical refinement, and calibrated validation smoothly from 0% to 100%."""
         started = time.monotonic()
         ids = np.asarray(ids, np.int64)
         if not len(ids):
@@ -2554,6 +4030,7 @@ class UnifiedConceptLM:
         total_w = max(sum(chunk_weights), 1)
         total_morph_budget = 8 if first_piece else 2
 
+        docs_seen = []
         x_seen_parts, y_seen_parts = [], []
         cum_w = 0
         prev_done_toks = 0
@@ -2566,6 +4043,7 @@ class UnifiedConceptLM:
             frac = 1.0 if m == n_sub - 1 else (cum_w / total_w)
             done_toks = int(len(ids)) if m == n_sub - 1 else int(round(frac * len(ids)))
 
+            docs_seen.extend(doc_chunks[m])
             x_m, y_m = self._encode_pairs(doc_chunks[m], check=check)
             if len(x_m):
                 x_seen_parts.append(x_m)
@@ -2595,12 +4073,49 @@ class UnifiedConceptLM:
                         if idx_lvl < len(self.levels) - 1:
                             cur_x = lvl.residual_only(cur_x)
 
+            prev_lex_ord = self._active_lex_order()
             self._update_lexical_docs(doc_chunks[m])
+            if self._ctx_enabled():
+                if not self.ctx_orders:
+                    self._ctx_start(doc_chunks[m])
+                else:
+                    self._ctx_observe_docs(doc_chunks[m])
+
+            grew_m = False
+            morph_notes = []
+
+            # Receptive morphogenesis (local lags + temporal EMA scales + redundancy pruning)
+            want_receptive = (
+                self.growth and self.receptive_growth and len(x_va) and self.levels and docs_seen
+                and ((first_piece and (m == 0 or m == n_sub - 1)) or (not first_piece and m == n_sub - 1))
+            )
+            if want_receptive:
+                self._calibrate_kappas(x_va, y_va, fast=True)
+                rec_docs = _cap_validation_docs(docs_seen[-min(len(docs_seen), 64):], max_tokens=49152)
+                x_rec, y_rec = self._encode_pairs(rec_docs, check=check)
+                if len(x_rec):
+                    grew_rec, rec_notes, _, x_va = self._run_receptive_morphogenesis(
+                        rec_docs, val_docs, x_rec, y_rec,
+                        self.encoder.embeddings[y_rec].astype(np.float64), self.groups[y_rec],
+                        x_va, y_va, first_piece=first_piece,
+                        max_ops=(3 if (first_piece and m == 0) else 2),
+                        check=check,
+                    )
+                    if grew_rec:
+                        grew_m = True
+                        morph_notes.extend(rec_notes)
+                        x_all_new, y_all_new = self._encode_pairs(docs_seen, check=check)
+                        x_seen_parts = [x_all_new] if len(x_all_new) else []
+                        y_seen_parts = [y_all_new] if len(y_all_new) else []
+                        lex_val_ctx = self._prepare_lex_val(val_docs)
+                        cache_val_ctx = None
+                        if self._active_lex_order() > prev_lex_ord:
+                            self._update_lexical_docs(docs_seen)
 
             if m == n_sub - 1 and self.levels:
                 if first_piece and len(self.levels) == 1 and x_seen_parts:
-                    x_all = np.concatenate(x_seen_parts, axis=0)
-                    y_all = np.concatenate(y_seen_parts, axis=0)
+                    x_all = x_seen_parts[0] if len(x_seen_parts) == 1 else np.concatenate(x_seen_parts, axis=0)
+                    y_all = y_seen_parts[0] if len(y_seen_parts) == 1 else np.concatenate(y_seen_parts, axis=0)
                     self.levels[0].em_update(
                         x_all, self.encoder.embeddings[y_all].astype(np.float64), self.groups[y_all], y_all,
                         self.group_prior, step=1.0, iters=2, unigram=self.unigram,
@@ -2608,8 +4123,6 @@ class UnifiedConceptLM:
                 for lvl in self.levels:
                     lvl.merge_redundant()
 
-            grew_m = False
-            morph_notes = []
             rounds_m = round(total_morph_budget * (m + 1) / n_sub) - round(total_morph_budget * m / n_sub)
             if self.growth and len(x_va) and self.levels and x_seen_parts and rounds_m > 0:
                 self._calibrate_kappas(x_va, y_va, fast=True)
@@ -2620,12 +4133,22 @@ class UnifiedConceptLM:
                     y_seen = y_seen[-49152:]
                 y_seen_emb = self.encoder.embeddings[y_seen].astype(np.float64)
                 y_seen_grp = self.groups[y_seen]
-                grew_m, morph_notes = self._run_morphogenesis(
+                grew_c, c_notes = self._run_morphogenesis(
                     x_seen, y_seen, y_seen_emb, y_seen_grp, x_va, y_va, rng,
                     growth_rounds=rounds_m, split_batch=0, em_iters=2, em_step=rho, check=check,
                     first_piece=first_piece, watch_fn=watch_fn, started=started, piece_len=len(ids),
                     progress_span=(prev_done_toks, done_toks), sub_step=m + 1, sub_total=n_sub,
                 )
+                if grew_c:
+                    grew_m = True
+                    morph_notes.extend(c_notes)
+
+            if self.levels and self._ctx_candidate() is not None and val_docs:
+                ctx_note = self._ctx_test_candidate(val_docs, backfill_docs=docs_seen)
+                if ctx_note:
+                    grew_m = True
+                    morph_notes.append(ctx_note)
+                    cache_val_ctx = None
 
             if self.levels:
                 self._calibrate_kappas(x_va, y_va, fast=(m < n_sub - 1 and not grew_m))
@@ -2662,6 +4185,7 @@ class UnifiedConceptLM:
                     )
             prev_done_toks = done_toks
 
+        self._ctx_commit()
         self.read += len(ids)
         self.tokens += len(ids)
         self.tail = ids[-max(self.max_context, 1):]
@@ -2775,9 +4299,17 @@ class UnifiedConceptLM:
         base_p = self._apply_lexical_targets(doc, self.target_probs_context(x, doc[1:]))
         if not self.use_cache or len(base_p) < 2:
             return base_p
+        is_legacy = getattr(self, '_episodic_mode', 'associative') == 'legacy_ctx'
+        if not is_legacy:
+            return self._episodic_target_probs(doc, base_p)
         norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
-        v_src = self._doc_cache_valid_src(doc)
-        return self._apply_cache_targets(base_p, x / norms, doc[1:], self.cache_temp, self.cache_sentinel, v_src)
+        aff, earlier, same = self._episodic_doc_affinities(doc, x_norm=x / norms)
+        scores = np.where(earlier, aff * self.cache_temp, -np.inf)
+        top = np.maximum(scores.max(axis=1), self.cache_sentinel)
+        e = np.where(earlier, np.exp(scores - top[:, None]), 0.0)
+        e0 = np.exp(self.cache_sentinel - top)
+        total = e.sum(axis=1) + e0
+        return (e0 / total) * base_p + (e * same).sum(axis=1) / total
 
     def logp(self, ids, positions=None):
         ids = np.asarray(ids, np.int64)
@@ -2867,9 +4399,12 @@ class UnifiedConceptLM:
         return used, ratios
 
     def footprint(self):
-        dim = self.encoder.dim if self.encoder is not None else (self.lags + len(self.decays)) * self.embed_dim
+        lag_offs = list(self.encoder.lag_offsets) if self.encoder is not None else list(self.lag_offsets)
+        decs = list(self.encoder.decays) if self.encoder is not None else list(self.decays)
+        dim = self.encoder.dim if self.encoder is not None else (len(lag_offs) + len(decs)) * self.embed_dim
         emb_params = self.encoder.embeddings.size if self.encoder is not None else self.vocabulary * self.embed_dim
         layer_concept_params = sum(lvl.nparams() for lvl in self.levels) + sum(lx.nparams() for lx in self.lex_layers)
+        layer_concept_params += sum(m.nparams() for m in self.ctx_orders)
         total_params = int(emb_params + self.unigram.size + layer_concept_params)
         return dict(
             dim=int(dim),
@@ -2879,6 +4414,11 @@ class UnifiedConceptLM:
             bytes=self.nbytes(),
             layer_parameters=layer_concept_params,
             layer_concept_parameters=layer_concept_params,
+            lag_offsets=lag_offs,
+            decays=[round(float(d), 4) for d in decs],
+            context_orders=[m.order for m in self.ctx_orders if m.active],
+            context_candidate=(self._ctx_candidate().order if self._ctx_candidate() is not None else None),
+            context_bytes=self._ctx_nbytes(),
         )
 
     def describe(self, documents, decode=None, concepts=3, examples=4):
@@ -3012,14 +4552,25 @@ class UnifiedConceptLM:
         gates = self.encoder.token_gates if (self.encoder is not None and self.encoder.token_gates is not None) else None
         g_seq = gates[seq].astype(np.float64) if gates is not None else np.ones(upto_len, np.float64)
         w = np.zeros(upto_len, np.float64)
-        for lag in range(min(self.lags, upto_len)):
-            j = upto_len - 1 - lag
-            w[j] += (0.55 if lag == 0 else 0.30 / lag) * max(g_seq[j], 0.25)
-        for lam in self.decays:
-            alpha = 1.0 - float(lam)
+        lag_offs = self.encoder.lag_offsets if self.encoder is not None else self.lag_offsets
+        decs = self.encoder.decays if self.encoder is not None else self.decays
+        legacy_gate = bool(self.encoder.legacy_ema_gate) if self.encoder is not None else False
+        for lag in lag_offs:
+            if lag < upto_len:
+                j = upto_len - 1 - lag
+                w[j] += (0.55 if lag == 0 else 0.30 / lag) * max(g_seq[j], 0.25)
+        for lam in decs:
+            lam_f = float(lam)
+            alpha = 1.0 - lam_f
             rem = 1.0
             for j in range(upto_len - 1, -1, -1):
-                gt = alpha * g_seq[j] if (gates is not None and lam >= 0.7) else alpha
+                if gates is not None:
+                    if legacy_gate:
+                        gt = alpha * g_seq[j] if lam_f >= 0.7 else alpha
+                    else:
+                        gt = alpha * ((1.0 - lam_f) + lam_f * g_seq[j])
+                else:
+                    gt = alpha
                 w[j] += rem * gt
                 rem *= (1.0 - gt)
                 if rem < 1e-3:
@@ -3030,7 +4581,7 @@ class UnifiedConceptLM:
         return [(j, float(w[j])) for j in picks]
 
     def explain(self, prompt, produced, decode=None, top=3):
-        """Token-by-token explanation of concept routing, per-level predictions, word links, and episodic cache."""
+        """Token-by-token explanation of concept routing, per-level predictions, word links, and episodic memory."""
         if self.encoder is None or not self.levels or not len(produced):
             return []
         prompt = [int(t) for t in prompt]
@@ -3047,16 +4598,9 @@ class UnifiedConceptLM:
 
         ends = [idx for idx, tok_id in enumerate(prompt) if tok_id == self.eos]
         doc_start = ends[-1] + 1 if ends else 0
+        is_legacy = getattr(self, '_episodic_mode', 'associative') == 'legacy_ctx'
         cache_positions = []
-        cur = UnifiedCursor.__new__(UnifiedCursor)
-        cur.model = self
-        cur.enc_state = self.encoder.initial_state()
-        cur.state_x = None
-        cur.prev1 = -1
-        cur.prev2 = -1
-        cur.keys = []
-        cur.after = []
-        cur.observe(self.eos, remember=False)
+        cur = UnifiedCursor(self)
         for pos_j in range(doc_start, len(prompt)):
             t_id = prompt[pos_j]
             before_len = len(cur.keys)
@@ -3072,20 +4616,35 @@ class UnifiedConceptLM:
             p_full = cur.distribution()
             lp = float(np.log(max(float(p_full[tok]), 1e-300)))
             mem = dict(weight=0.0, sources=[])
-            if self.use_cache and cur.keys:
-                norm = max(float(np.linalg.norm(cur.state_x)), 1e-12)
-                q = (cur.state_x / norm).astype(np.float64)
-                scores = (np.asarray(cur.keys, np.float64) @ q) * self.cache_temp
-                top_s = max(float(scores.max()), self.cache_sentinel)
-                e = np.exp(scores - top_s)
-                e0 = math.exp(self.cache_sentinel - top_s)
-                tot = float(e.sum()) + e0
-                a = e / tot
-                mem = dict(
-                    weight=float(1.0 - e0 / tot),
-                    sources=[(int(cache_positions[j]), float(a[j]))
-                             for j in np.argsort(-a)[:top] if j < len(cache_positions) and a[j] > 0.01],
-                )
+            if self.use_cache:
+                if is_legacy and cur.keys:
+                    norm = max(float(np.linalg.norm(cur.state_x)), 1e-12)
+                    q = (cur.state_x / norm).astype(np.float64)
+                    scores = (np.asarray(cur.keys, np.float64) @ q) * self.cache_temp
+                    top_s = max(float(scores.max()), self.cache_sentinel)
+                    e = np.exp(scores - top_s)
+                    e0 = math.exp(self.cache_sentinel - top_s)
+                    tot = float(e.sum()) + e0
+                    a = e / tot
+                    mem = dict(
+                        weight=float(1.0 - e0 / tot),
+                        sources=[(int(cache_positions[j]), float(a[j]))
+                                 for j in np.argsort(-a)[:top] if j < len(cache_positions) and a[j] > 0.01],
+                    )
+                elif (not is_legacy) and self.cache_mix > 0.0:
+                    order, rec = self._episodic_lookup(cur.ep_cues, cur.hist)
+                    if rec:
+                        total = sum(len(v) for v in rec.values())
+                        w = self._episodic_mix_weight(self.cache_mix, order) if total else 0.0
+                        if w > 0.0:
+                            sources = []
+                            for tok_id, positions in rec.items():
+                                for ep_pos in positions:
+                                    prompt_pos = doc_start + int(ep_pos) - 1
+                                    if 0 <= prompt_pos < len(all_ids):
+                                        sources.append((prompt_pos, w / total))
+                            sources.sort(key=lambda item: -item[1])
+                            mem = dict(weight=w, sources=sources[:top])
 
             looked = self._causal_word_weights(all_ids[doc_start:pos], pos - doc_start, top_n=6)
             looked = [(doc_start + j_rel, w_j) for j_rel, w_j in looked]
@@ -3104,7 +4663,7 @@ class UnifiedConceptLM:
                     grp_cuts=getattr(self, '_grp_cuts', None),
                     grp_nonempty=getattr(self, '_grp_nonempty', None),
                 )
-                p_shown = self._apply_lexical_single(p_lvl[0], cur.prev2, cur.prev1) if i == len(self.levels) - 1 else p_lvl[0]
+                p_shown = self._apply_lexical_single(p_lvl[0], cur.prev3, cur.prev2, cur.prev1, history=cur.hist) if i == len(self.levels) - 1 else p_lvl[0]
                 lp_after = math.log(max(float(p_shown[tok]), 1e-300))
                 top_preds = np.argsort(-p_shown)[:top]
                 says = [(words_tok := (decode([int(ti)]) if decode else str(int(ti))), float(p_shown[int(ti)]))
@@ -3126,13 +4685,7 @@ class UnifiedConceptLM:
             if tok == self.eos:
                 doc_start = pos + 1
                 cache_positions = []
-                cur.enc_state = self.encoder.initial_state()
-                cur.state_x = None
-                cur.prev1 = -1
-                cur.prev2 = -1
-                cur.keys = []
-                cur.after = []
-                cur.observe(self.eos, remember=False)
+                cur = UnifiedCursor(self)
             else:
                 cur.observe(tok, remember=False)
         return dict(words=words, prompt_length=len(prompt), steps=steps)
@@ -3158,16 +4711,21 @@ class UnifiedConceptLM:
                 total += lvl.Sv_idx.nbytes + lvl.Sv_val.nbytes + lvl.Sv_tot.nbytes + lvl.Sv_dist.nbytes
         for lx in self.lex_layers:
             total += lx.keys.nbytes + lx.tot.nbytes + lx.dist.nbytes + lx.f_idx.nbytes + lx.f_val.nbytes + 24
+        total += self._ctx_nbytes()
         return int(total)
 
     def arrays(self):
+        self._sync_receptive_attrs()
         cfg = dict(
             version=VERSION,
             vocabulary=self.vocabulary,
             eos=self.eos,
             embed_dim=self.embed_dim,
             lags=self.lags,
+            lag_offsets=list(self.lag_offsets),
             decays=list(self.decays),
+            receptive_growth=self.receptive_growth,
+            episodic_mode=getattr(self, '_episodic_mode', 'associative'),
             start_concepts=self.start_concepts,
             max_concepts=self.max_concepts,
             max_levels=self.max_levels,
@@ -3175,9 +4733,11 @@ class UnifiedConceptLM:
             use_cache=self.use_cache,
             cache_temp=self.cache_temp,
             cache_sentinel=self.cache_sentinel,
+            cache_mix=self.cache_mix,
             inv_scale=self.inv_scale,
             lex_mix=self.lex_mix,
             n_lex=len(self.lex_layers),
+            n_ctx=len(self.ctx_orders),
             unigram_mass=self.unigram_mass,
             tokens_trained=self.tokens_trained,
             tokens=self.tokens,
@@ -3203,18 +4763,24 @@ class UnifiedConceptLM:
             data.update(lvl.to_arrays(f'unified_lm.level.{idx}.'))
         for idx, lx in enumerate(self.lex_layers):
             data.update(lx.to_arrays(f'unified_lm.lex.{idx}.'))
+        for idx, mem in enumerate(self.ctx_orders):
+            data.update(mem.to_arrays(f'unified_lm.ctx.{idx}.'))
         return data
 
     @classmethod
     def from_arrays(cls, data, budget_bytes=None):
         cfg = json.loads(bytes(np.asarray(data['unified_lm.config'], np.uint8)).decode('utf-8'))
-        if int(cfg['version']) not in (1, 2, VERSION):
+        ver = int(cfg['version'])
+        if ver not in (1, 2, 3, VERSION):
             raise ValueError('Versione del checkpoint UnifiedConceptLM sconosciuta.')
+        legacy_ver = ver <= 3
+        saved_lag_offs = cfg.get('lag_offsets')
+        receptive_growth = bool(cfg.get('receptive_growth', False if legacy_ver else cfg.get('growth', True)))
         model = cls(
             vocabulary=cfg['vocabulary'],
             eos=cfg['eos'],
             embed_dim=cfg['embed_dim'],
-            lags=cfg['lags'],
+            lags=cfg['lags'] if saved_lag_offs is None else None,
             decays=cfg['decays'],
             start_concepts=cfg['start_concepts'],
             max_concepts=cfg['max_concepts'],
@@ -3225,9 +4791,13 @@ class UnifiedConceptLM:
             max_context=cfg.get('max_context', 512),
             growth=cfg.get('growth', True),
             limits=cfg.get('limits'),
+            lag_offsets=saved_lag_offs,
+            receptive_growth=receptive_growth,
         )
+        model._episodic_mode = cfg.get('episodic_mode', 'legacy_ctx' if legacy_ver else 'associative')
         model.cache_temp = float(cfg['cache_temp'])
         model.cache_sentinel = float(cfg['cache_sentinel'])
+        model.cache_mix = float(cfg.get('cache_mix', 0.0))
         model.inv_scale = float(cfg.get('inv_scale', 0.0))
         model.lex_mix = float(cfg.get('lex_mix', 0.0))
         model.tokens_trained = int(cfg['tokens_trained'])
@@ -3241,12 +4811,15 @@ class UnifiedConceptLM:
             gates = np.asarray(data['unified_lm.token_gates'], np.float32).copy() if 'unified_lm.token_gates' in data else None
             model.encoder = ContextEncoder(
                 np.asarray(data['unified_lm.embeddings'], np.float32).copy(),
-                lags=cfg['lags'],
+                lags=cfg['lags'] if saved_lag_offs is None else 1,
                 decays=cfg['decays'],
                 root_mean=np.asarray(data['unified_lm.root_mean'], np.float32).copy(),
                 root_std=np.asarray(data['unified_lm.root_std'], np.float32).copy(),
                 token_gates=gates,
+                lag_offsets=saved_lag_offs,
+                legacy_ema_gate=legacy_ver or not receptive_growth,
             )
+            model._sync_receptive_attrs()
             n_groups = len(model.members_by_group)
             model.levels = [
                 ConceptLevel.from_arrays(
@@ -3262,6 +4835,12 @@ class UnifiedConceptLM:
                     for idx in range(n_lex)
                     if f'unified_lm.lex.{idx}.meta' in data
                 ]
+            n_ctx = int(cfg.get('n_ctx', 0))
+            model.ctx_orders = [
+                ContextOrderMemory.from_arrays(data, f'unified_lm.ctx.{idx}.', model.vocabulary)
+                for idx in range(n_ctx)
+                if f'unified_lm.ctx.{idx}.meta' in data
+            ]
             if model.levels:
                 model.model = SimpleNamespace(net=model, tables={})
         return model

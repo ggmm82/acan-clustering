@@ -93,7 +93,7 @@ def inside_figure(trace, uirevision=None):
 
 layout = dbc.Container([
     html.H4('Il modello a concetti che scrive', className='mt-3'),
-    html.P("Gli stessi concetti della scheda Modello, applicati al testo in NumPy puro: ogni posizione è codificata come riga contestuale multi-scala (lag posizionali + EMA causali) e il token successivo è il "
+    html.P("Gli stessi concetti della scheda Modello, applicati al testo in NumPy puro: ogni posizione è codificata come riga contestuale multi-scala (lag locali e scale EMA scoperte dai dati, attive per impostazione predefinita) e il token successivo è il "
            "target dell'EM naturale supervisionato, con split/merge selettivo e memoria episodica. Si usa in cinque passi, dall'alto in "
            "basso: prepari i testi, crei la coda, la segui, provi e scarichi il modello, e se vuoi lo usi da altri programmi. "
            "Come funziona: schede Matematica e Informatica.", className='small'),

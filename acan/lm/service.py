@@ -291,8 +291,9 @@ def create_app(root=None, token=None):
         members = [job for job in store.jobs(request.workspace) if (job['config'].get('series') or {}).get('id') == queue]
         if not members:
             raise KeyError(queue)
-        keys = ('concept_network_growth', 'concept_growth_kinds', 'concept_max_dim', 'concept_max_layers',
-                'concept_max_heads', 'concept_max_concepts', 'concept_split_usage', 'concept_layer_usage')
+        keys = ('concept_network_growth', 'concept_receptive_growth', 'concept_growth_kinds', 'concept_max_dim',
+                'concept_max_layers', 'concept_max_heads', 'concept_max_concepts', 'concept_split_usage',
+                'concept_layer_usage')
         changed = []
         for job in members:
             if job['status'] == 'completed':
