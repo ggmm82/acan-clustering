@@ -15,7 +15,7 @@ def piece_tokens(config, budget=None):
 
 
 BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
-EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
+EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='tabular-next',
            validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
            concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,

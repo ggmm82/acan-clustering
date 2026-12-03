@@ -28,7 +28,7 @@ def backend(*args, **kwargs):
 STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara i token', 'running': 'sta imparando',
           'pausing': 'si sta fermando', 'paused': 'in pausa', 'completed': 'appreso', 'failed': 'errore',
           'interrupted': 'interrotto (riprende da solo se previsto)'}
-QUEUE_NAME = 'Modello a concetti'
+QUEUE_NAME = 'Modello tabellare'
 WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value=0),
               dict(label='128 colonne', value=128),
               dict(label='160 colonne (10 canali con base 16)', value=160),
@@ -37,9 +37,9 @@ WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value
 
 
 def profile(cuda, size=None):
-    """The settings of the concept language model: a hierarchical graph of concepts, abstractions and sub-concepts.
+    """The settings of the tabular language model: text windows as rows, next-token prediction.
     ``size`` is accepted for earlier callers and ignored."""
-    return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
+    return dict(protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
@@ -985,11 +985,10 @@ layout = html.Div([
          dbc.Textarea(id='lm-long-questions', rows=3, placeholder='Ciao! Chi sei?\nQual è la capitale della Francia?'),
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
-             dcc.Dropdown(id='lm-long-architecture', clearable=False, value='concepts',
-                          options=[dict(label='Rete a concetti (attuale)', value='concepts'),
-                                   dict(label='Tabellare puro (sperimentale)', value='tabular-next')]),
-             html.Small("Il tabellare puro impara una riga per posizione e predice il vettore del prossimo token; "
-                        "il vecchio modello resta disponibile per i progetti già salvati.", className='text-muted d-block mb-2'),
+             dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
+                          options=[dict(label='Tabellare puro (unico modello per i nuovi progetti)', value='tabular-next')]),
+             html.Small("Le righe del testo diventano una tabella per posizione; il modello predice il vettore semantico del "
+                        "prossimo token. I progetti già salvati con il vecchio modello restano leggibili.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
@@ -1284,13 +1283,13 @@ def register(app):
                   State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
               max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
-              split_usage=80, layer_usage=50, architecture='concepts'):
+              split_usage=80, layer_usage=50, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
-                        architecture=architecture or 'concepts',
+                        architecture=architecture or 'tabular-next',
                         milestone_steps=int(milestone or 0), concept_network_growth=bool(growth),
                         concept_max_dim=max(0, int(max_dim or 0)),
                         concept_max_layers=max(0, int(max_layers or 0)),

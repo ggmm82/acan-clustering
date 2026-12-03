@@ -1,4 +1,6 @@
-# ACAN 12 · Modello Algebrico Unificato a Concetti per Dati Tabulari e Linguaggio
+# ACAN 12 · Modello tabellare del testo
+
+> Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): una riga per posizione, predizione del vettore semantico del prossimo token e decodifica con gli embedding. Il modello a concetti descritto sotto resta per i progetti e i checkpoint esistenti.
 
 ## Matematica
 
@@ -146,7 +148,8 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 È un modello separato: non è ancora il default della coda finché un A/B reale non mostra una NLL migliore; il test sintetico mostra che la finestra intera (non solo gli ultimi token) predice il prossimo token. La GUI e la coda restano sul modello attuale finché l'A/B non decide.
 
-**Runtime.** La coda accetta ora `architecture='tabular-next'`: il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. L’architettura `concepts` resta per i progetti e i checkpoint esistenti; la selezione è nella pagina di training. La migrazione di export/API/archive e la rimozione del vecchio modello sono i passi successivi.
+**Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti; export/API/archive e la rimozione completa del vecchio modello sono i passi successivi.
+
 
 
 
