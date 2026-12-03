@@ -680,7 +680,7 @@ class UnifiedConceptLMTests(unittest.TestCase):
         model = UnifiedConceptLM.for_queue(vocabulary=32000, eos=0, budget=1 << 30, growth=True, seed=0)
         model._ensure_lex_layers()
         self.assertTrue(model.lex_layers)
-        self.assertGreaterEqual(model.lex_layers[0].max_contexts, 131072)
+        self.assertGreaterEqual(model.lex_layers[0].max_contexts, 524288)
 
 
 if __name__ == '__main__':

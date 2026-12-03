@@ -44,9 +44,11 @@ from acan.concept_algebra import (
 VERSION = 4
 EPS = 1e-12
 # A split or a new level must lower the paired held-out NLL by at least this much (in nat): the 1-SE
-# rule alone accepts ~1e-4 gains that do not generalize, and the model then grows hundreds of useless
-# concepts. Receptive channels keep their stricter 1e-3 gate below.
-MIN_STRUCTURAL_GAIN = 2e-4
+# rule alone accepts ~1e-4 gains that do not generalize. The live dialogue queue also accepted splits
+# at ~1.8e-3/2.5e-3, reached 611 concepts by step 22 and diverged (train 4.48 vs val 5.63), so
+# structural growth needs a material margin on top of the paired test. Receptive channels keep their
+# own 1e-3/SE gate below.
+MIN_STRUCTURAL_GAIN = 3e-3
 # Associative episodic memory: exact per-document cue recurrence over these span lengths. No EMA, no distance decay.
 EPISODIC_ORDERS = (1, 2, 3)
 EPISODIC_MIX_GRID = (0.1, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9)
@@ -2410,11 +2412,12 @@ class UnifiedConceptLM:
             return
         want = self._active_lex_order()
         if self.budget_bytes > 0:
-            # The lexical memory is bounded by the budget, not by fixed tiny caps: on a 1 GiB budget this
-            # allows ~130k/260k/130k local contexts instead of 32k/98k/49k, while staying far below the cap.
-            cap1 = min(131072, max(32768, self.budget_bytes // 8192))
-            cap2 = min(393216, max(98304, self.budget_bytes // 4096))
-            cap3 = min(196608, max(49152, self.budget_bytes // 8192))
+            # The local lexical memory is bounded by the queue budget, not by fixed tiny caps: on a 1 GiB
+            # budget this allows ~520k/1M/520k local contexts (about 400 MB with the sparse followers),
+            # still far below the budget and without any global n-gram table.
+            cap1 = min(524288, max(32768, self.budget_bytes // 2048))
+            cap2 = min(1048576, max(98304, self.budget_bytes // 1024))
+            cap3 = min(524288, max(49152, self.budget_bytes // 2048))
         else:
             cap1, cap2, cap3 = 32768, 98304, 49152
         specs = [(cap1, 24, 2.0), (cap2, 12, 2.0), (cap3, 8, 4.0)]
