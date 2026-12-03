@@ -116,8 +116,8 @@ class Models:
             job = self.store.job(identifier, owner)
         except KeyError:
             raise APIError(404, f'Modello «{name}» non trovato.', code='model_not_found', param='model') from None
-        if job['config'].get('architecture') != 'concepts':
-            raise APIError(400, 'Solo i modelli a concetti rispondono dall\'API.', param='model')
+        if job['config'].get('architecture') not in ('concepts', 'tabular-next'):
+            raise APIError(400, "Solo i modelli a concetti o tabellari rispondono dall'API.", param='model')
         if job['config'].get('routing_profile') != 'concept-pairs-v1':
             raise APIError(400, 'Questo progetto usa un modello generativo che non fa più parte del prodotto: riaddestralo.', param='model')
         checkpoint = checkpoint or job['checkpoint']
@@ -136,8 +136,12 @@ class Models:
                 self.cache.move_to_end(key)
                 return job, self.cache[key]
         from transformers import AutoTokenizer
-        from .concept_lm import load
-        model, _ = load(path)
+        if job['config'].get('architecture') == 'tabular-next':
+            from .tabular_trainer import load_tabular_checkpoint
+            model, _ = load_tabular_checkpoint(path)
+        else:
+            from .concept_lm import load
+            model, _ = load(path)
         tokenizer = AutoTokenizer.from_pretrained(str(self.store.directory('jobs', job['id'])/'tokenizer'),
                                                   local_files_only=True, trust_remote_code=False)
         with self.lock:

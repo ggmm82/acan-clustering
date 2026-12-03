@@ -271,13 +271,44 @@ def model_card(job, state, net_config, texts, licence, test):
     return '\n'.join(header) + '\n\n' + '\n'.join(lines)
 
 
+def _tabular_huggingface(store, job, name, snapshot, directory, exports, destination):
+    """The tabular checkpoint as a Hub folder: the pickle, the tokenizer, the configuration and the model card."""
+    from .tabular_trainer import load_tabular_checkpoint
+    model, state = load_tabular_checkpoint(snapshot)
+    texts = queue_provenance(store, job)
+    licence = weights_license(texts)
+    test = test_error(store, job, model, directory/'tokenizer')
+    net_config = dict(dim=int(model.embeddings.shape[1]) if model.embeddings is not None else 0,
+                      layers=1, heads=1, concepts=int(model.max_concepts), vocabulary=int(model.encoder.vocabulary))
+    card = model_card(job, state, net_config, texts, licence, test)
+    payloads = {'model.pkl': (snapshot/'model.pkl').read_bytes(),
+                'config.json': json.dumps(dict(format='tabular-next', **net_config, semantic=bool(model.semantic),
+                                               factorized=bool(model.factorized)), indent=2).encode(),
+                'README.md': card.encode()}
+    for item in sorted((directory/'tokenizer').iterdir()):
+        payloads[item.name] = item.read_bytes()
+    manifest = dict(format=1, checkpoint=name, files_sha256={key: hashlib.sha256(value).hexdigest()
+                                                             for key, value in payloads.items()})
+    temporary = exports/(uuid.uuid4().hex+'.tmp')
+    try:
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            for key, value in payloads.items():
+                archive.writestr(key, value)
+            archive.writestr('export-manifest.json', json.dumps(manifest, indent=2))
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return destination
+
+
 def export_huggingface(store, job, name):
     """A folder for the Hugging Face Hub, zipped: weights, tokenizer, a clean configuration, the code to run the model
     with numpy alone and the model card with sources, licences, measures and limits."""
     from .concept_lm import load
     from .manager import snapshots
-    if job['config'].get('architecture') != 'concepts':
-        raise ValueError('La pubblicazione per Hugging Face è pronta solo per il modello a concetti.')
+    architecture = job['config'].get('architecture')
+    if architecture not in ('concepts', 'tabular-next'):
+        raise ValueError('La pubblicazione per Hugging Face è pronta per il modello a concetti o tabellare.')
     if name not in {item['name'] for item in snapshots(store, job)}:
         raise ValueError('Checkpoint non disponibile: aggiorna la lista.')
     directory = store.directory('jobs', job['id'])
@@ -287,6 +318,8 @@ def export_huggingface(store, job, name):
     destination = exports/(name+'-huggingface.zip')
     if destination.exists():
         return destination
+    if architecture == 'tabular-next':
+        return _tabular_huggingface(store, job, name, snapshot, directory, exports, destination)
     model, state = load(snapshot)
     net_config = dict((model.model.net.config if getattr(model, 'model', None) is not None else model.config), vocabulary=model.vocabulary)
     texts = queue_provenance(store, job)

@@ -28,7 +28,7 @@ def backend(*args, **kwargs):
 STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara i token', 'running': 'sta imparando',
           'pausing': 'si sta fermando', 'paused': 'in pausa', 'completed': 'appreso', 'failed': 'errore',
           'interrupted': 'interrotto (riprende da solo se previsto)'}
-QUEUE_NAME = 'Modello a concetti'
+QUEUE_NAME = 'Modello tabellare'
 WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value=0),
               dict(label='128 colonne', value=128),
               dict(label='160 colonne (10 canali con base 16)', value=160),
@@ -37,9 +37,9 @@ WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value
 
 
 def profile(cuda, size=None):
-    """The settings of the concept language model: a hierarchical graph of concepts, abstractions and sub-concepts.
+    """The settings of the tabular language model: text windows as rows, next-token prediction.
     ``size`` is accepted for earlier callers and ignored."""
-    return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
+    return dict(protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
@@ -472,7 +472,30 @@ def context_panel(shape, config):
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
 
+def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
+    """The main real-time numbers of the pure tabular model."""
+    step = progress.get('step', 0)
+    nll = progress.get('validation_nll')
+    before = progress.get('baseline_nll')
+    perplexity = math.exp(nll) if nll is not None and nll < 700 else None
+    size = (progress.get('network') or {}).get('bytes') or progress.get('statistics_bytes')
+    return html.Div([dbc.Row([
+        _tile('Avanzamento', 'finito' if status == 'completed' else f'passo {step:,}',
+              f"{progress.get('tokens_trained', 0):,} token letti · il modello è pronto dopo il primo passo"),
+        _tile('Errore su testo mai visto', '—' if nll is None else f'{nll:.3f}',
+              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),
+        _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
+              'fra quanti token il modello esita in media, sul testo mai visto'),
+        _tile('Dimensione del modello', _bytes(size) if size else '—',
+              'il file del modello' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
+        _tile('Modello', 'tabellare puro',
+              'una riga per posizione: predice il vettore del prossimo token e lo decodifica con gli embedding'),
+    ])])
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
+    if progress.get('tabular_next'):
+        return _tabular_summary(progress, config, checkpoint_bytes, status)
 
 
     """The main real-time numbers of the unified concept model, as tiles: progress, ETA, speed, live validation NLL, perplexity, concepts, layers, size."""
@@ -582,6 +605,10 @@ def _adaptation_summary(event):
 def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
+    if progress.get('tabular_next'):
+        return html.Div([html.P('Il modello tabellare non ha un grafo di concetti: ogni posizione è una riga che predice '
+                                'il vettore del prossimo token, e la decodifica sceglie il token più vicino fra gli embedding.',
+                                className='text-muted')])
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
@@ -984,6 +1011,11 @@ layout = html.Div([
          dbc.Label('Domande di prova (una per riga, al massimo 6; vuoto = domande predefinite in italiano e inglese)'),
          dbc.Textarea(id='lm-long-questions', rows=3, placeholder='Ciao! Chi sei?\nQual è la capitale della Francia?'),
          dbc.Accordion([dbc.AccordionItem([
+             dbc.Label('Modello generativo'),
+             dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
+                          options=[dict(label='Tabellare puro (unico modello per i nuovi progetti)', value='tabular-next')]),
+             html.Small("Le righe del testo diventano una tabella per posizione; il modello predice il vettore semantico del "
+                        "prossimo token. I progetti già salvati con il vecchio modello restano leggibili.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
@@ -1274,15 +1306,17 @@ def register(app):
                   State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
                   State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
                   State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'), prevent_initial_call=True)
+                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'),
+                  State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
               max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
-              split_usage=80, layer_usage=50):
+              split_usage=80, layer_usage=50, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
+                        architecture=architecture or 'tabular-next',
                         milestone_steps=int(milestone or 0), concept_network_growth=bool(growth),
                         concept_max_dim=max(0, int(max_dim or 0)),
                         concept_max_layers=max(0, int(max_layers or 0)),

@@ -15,7 +15,7 @@ def piece_tokens(config, budget=None):
 
 
 BASE=dict(total_steps=1000, sequence_length=128, save_steps=100, save_seconds=300, seed=42, device='auto')
-EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='concepts',
+EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architecture='tabular-next',
            validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
            concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,
@@ -34,9 +34,9 @@ def validate_options(options):
     for key in RETIRED:
         options.pop(key, None)
     extra={key:options.get(key,value) for key,value in EXTRA.items()}
-    if extra['architecture']!='concepts' or extra['routing_profile']!='concept-pairs-v1':
-        raise ValueError('Il modello generativo è la rete a concetti (architettura «concepts», profilo concept-pairs-v1): '
-                         'i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
+    if extra['architecture'] not in ('concepts', 'tabular-next') or extra['routing_profile']!='concept-pairs-v1':
+        raise ValueError('Il modello generativo è la rete a concetti («concepts») o il tabellare puro («tabular-next»), '
+                         'profilo concept-pairs-v1: i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
     if extra['protocol']!='controlled-v1':
         raise ValueError('Protocollo di training non supportato.')
     for key,lo,hi in [('validation_batches',1,64)]:
