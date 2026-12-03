@@ -4409,6 +4409,10 @@ class UnifiedConceptLM:
         layer_concept_params = sum(lvl.nparams() for lvl in self.levels) + sum(lx.nparams() for lx in self.lex_layers)
         layer_concept_params += sum(m.nparams() for m in self.ctx_orders)
         total_params = int(emb_params + self.unigram.size + layer_concept_params)
+        max_dim = int(self.limits.get('max_dim', 0) or 0)
+        max_channels = max(1, max_dim // self.embed_dim) if max_dim > self.embed_dim else 8
+        lex_bytes = sum(int(lx.keys.nbytes + lx.tot.nbytes + lx.dist.nbytes + lx.f_idx.nbytes + lx.f_val.nbytes)
+                        for lx in self.lex_layers)
         return dict(
             dim=int(dim),
             layers=len(self.levels),
@@ -4422,6 +4426,16 @@ class UnifiedConceptLM:
             context_orders=[m.order for m in self.ctx_orders if m.active],
             context_candidate=(self._ctx_candidate().order if self._ctx_candidate() is not None else None),
             context_bytes=self._ctx_nbytes(),
+            embed_dim=int(self.embed_dim),
+            max_channels=int(max_channels),
+            max_lag=5,
+            lex_orders=len(self.lex_layers),
+            lex_bytes=int(lex_bytes),
+            lex_caps=[int(lx.max_contexts) for lx in self.lex_layers],
+            lex_top_m=[int(lx.top_m) for lx in self.lex_layers],
+            episodic_orders=list(EPISODIC_ORDERS),
+            sparse_cap=int(self.levels[0].sparse_cap) if self.levels else 1024,
+            min_structural_gain=float(MIN_STRUCTURAL_GAIN),
         )
 
     def describe(self, documents, decode=None, concepts=3, examples=4):
