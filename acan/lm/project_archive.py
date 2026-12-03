@@ -187,7 +187,7 @@ def _register(store, owner, folder, data):
     source_config = data['config']
     if source_config.get('routing_profile') != PROFILE or source_config.get('architecture') != 'concepts':
         raise ValueError('Il progetto deve usare la rete a concetti.')
-    config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')})
+    config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')}, legacy=True)
     root = folder/'job'
     base = json.loads((root/'base.json').read_text())
     tokens = json.loads((root/'document-tokens.json').read_text())

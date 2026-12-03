@@ -299,7 +299,7 @@ def create_app(root=None, token=None):
             if job['status'] == 'completed':
                 continue
             config = dict(job['config'], **{key: payload[key] for key in keys if key in payload})
-            checked = validate_options({key: value for key, value in config.items() if key != 'series'})
+            checked = validate_options({key: value for key, value in config.items() if key != 'series'}, legacy=True)
             changed.append((job['id'], dict(checked, series=config['series'])))   # nothing changes if an option is invalid
         for identifier, config in changed:
             store.set_config(identifier, config)

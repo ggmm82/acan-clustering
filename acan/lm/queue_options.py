@@ -37,7 +37,7 @@ RETIRED = ('context_refinement', 'concept_depth', 'concept_document', 'concept_p
            'concept_network_only', 'early_stop_patience', 'early_stop_min_delta')
 
 
-def validate_options(options):
+def validate_options(options, legacy=False):
     options = dict(options)
     for key in RETIRED:
         options.pop(key, None)
@@ -46,6 +46,8 @@ def validate_options(options):
     if architecture not in ('concepts', 'tabular-next') or extra['routing_profile'] != 'concept-pairs-v1':
         raise ValueError('Il modello generativo è il tabellare puro («tabular-next») o la rete a concetti («concepts») '
                          'per i progetti salvati, profilo concept-pairs-v1: i modelli linguistici innestati non fanno più parte del prodotto.')
+    if architecture == 'concepts' and not legacy:
+        raise ValueError('I nuovi progetti usano il modello tabellare puro («tabular-next»): «concepts» resta solo per leggere e generare dai checkpoint esistenti.')
     if extra['protocol'] != 'controlled-v1':
         raise ValueError('Protocollo di training non supportato.')
     if isinstance(extra['validation_batches'], bool) or not isinstance(extra['validation_batches'], int) or not 1 <= extra['validation_batches'] <= 64:

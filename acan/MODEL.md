@@ -150,7 +150,7 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 È il modello dei nuovi progetti. Il vecchio `concepts` resta leggibile e generabile dai checkpoint esistenti, ma non è più selezionabile nella GUI.
 
-**Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti; export/API/archive e la rimozione completa del vecchio modello sono i passi successivi.
+**Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti: `validate_options` rifiuta una nuova coda `concepts` senza `legacy=True`, che serve solo all’import/archivio e alle code già salvate.
 
 #### 3.7 · Parametri del modello tabellare
 
