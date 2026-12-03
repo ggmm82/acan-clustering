@@ -21,18 +21,25 @@ class TabularNextTokenModel:
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
                  segments=16, window=1_000_000, eos=0, factorized=False,
-                 max_concepts=256, seed=0, **concept_options):
+                 max_concepts=256, seed=0, semantic=False, embeddings=None,
+                 decode_temperature=1.0, **concept_options):
         self.encoder = WindowFeatureEncoder(
             vocabulary, groups=groups, token_vocab=token_vocab, ngram_vocab=ngram_vocab,
             segments=segments, window=window, eos=eos,
         )
         self.factorized = bool(factorized)
+        self.semantic = bool(semantic)
+        self.embeddings = None if embeddings is None else np.asarray(embeddings, np.float64)
+        self.decode_temperature = max(float(decode_temperature), 1e-6)
+        if self.semantic and self.embeddings is None:
+            raise ValueError('Per il target semantico servono gli embedding dei token.')
         self.max_concepts = int(max_concepts)
         self.seed = int(seed)
         self.concept_options = dict(concept_options)
         self.model = None
         self.group_model = None
         self.token_models = {}
+        self.embed_labels = []
 
     def _options(self):
         base = dict(max_concepts=self.max_concepts, seed=self.seed, covariance=True)
@@ -50,6 +57,14 @@ class TabularNextTokenModel:
     def fit(self, sequences):
         X, y = self._rows(sequences)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
+        if self.semantic:
+            vectors = self.embeddings[y]
+            self.embed_labels = [f'e{j}' for j in range(vectors.shape[1])]
+            for j, label in enumerate(self.embed_labels):
+                frame[label] = vectors[:, j]
+            self.model = ConceptModel(**self._options())
+            self.model.fit(frame, self.embed_labels)
+            return self
         if not self.factorized or self.encoder.groups is None:
             frame['y'] = [f't{int(t)}' for t in y]
             self.model = ConceptModel(**self._options())
@@ -72,6 +87,14 @@ class TabularNextTokenModel:
     def predict_proba(self, sequence):
         row = self.encoder.encode(sequence)
         frame = pd.DataFrame([row], columns=self.encoder.feature_names)
+        if self.semantic:
+            vector = np.asarray([float(self.model.predict(frame, label)[0]) for label in self.embed_labels])
+            distance = ((self.embeddings - vector[None, :]) ** 2).sum(axis=1)
+            logits = -distance / (2.0 * self.decode_temperature ** 2)
+            logits -= logits.max()
+            probability = np.exp(logits)
+            probability /= probability.sum()
+            return probability, np.arange(self.encoder.vocabulary)
         if self.model is not None:
             probability, classes = self.model.predict_proba(frame, 'y')
             return probability, np.asarray([int(str(c)[1:]) for c in classes])

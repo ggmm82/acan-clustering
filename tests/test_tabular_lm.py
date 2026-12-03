@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from acan.lm.tabular_lm import TabularNextTokenModel
+from acan.lm.unified_concept_lm import build_token_space
 
 
 class TabularNextTokenTest(unittest.TestCase):
@@ -31,5 +32,30 @@ class TabularNextTokenTest(unittest.TestCase):
         test = [self.sequence(rng, self.A) for _ in range(60)]
         test += [self.sequence(rng, self.B) for _ in range(60)]
         expected = [self.C] * 60 + [self.D] * 60
+        predicted = [model.next_token(seq) for seq in test]
+        self.assertGreaterEqual(float(np.mean(np.asarray(predicted) == expected)), .9)
+
+    def test_semantic_target_with_ppmi_embeddings_at_32k(self):
+        vocabulary = 32000
+        fill = np.arange(5, vocabulary)
+        rng = np.random.default_rng(5)
+
+        def sequence(cue, target=None, length=32):
+            ids = rng.choice(fill, size=length).astype(np.int64)
+            ids[-2] = cue
+            if target is not None:
+                ids[-1] = target
+            return ids
+
+        train = [sequence(self.A, self.C) for _ in range(10)]
+        train += [sequence(self.B, self.D) for _ in range(10)]
+        emb = build_token_space(np.concatenate(train), vocabulary, 16, eos=0)[0]
+        model = TabularNextTokenModel(
+            vocabulary, token_vocab=[self.A, self.B, self.C, self.D],
+            ngram_vocab=[(self.A,), (self.B,)], segments=4, window=64,
+            eos=0, semantic=True, embeddings=emb, max_concepts=16, seed=0,
+        ).fit(train)
+        test = [sequence(self.A) for _ in range(5)] + [sequence(self.B) for _ in range(5)]
+        expected = [self.C] * 5 + [self.D] * 5
         predicted = [model.next_token(seq) for seq in test]
         self.assertGreaterEqual(float(np.mean(np.asarray(predicted) == expected)), .9)
