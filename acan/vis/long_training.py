@@ -984,6 +984,12 @@ layout = html.Div([
          dbc.Label('Domande di prova (una per riga, al massimo 6; vuoto = domande predefinite in italiano e inglese)'),
          dbc.Textarea(id='lm-long-questions', rows=3, placeholder='Ciao! Chi sei?\nQual è la capitale della Francia?'),
          dbc.Accordion([dbc.AccordionItem([
+             dbc.Label('Modello generativo'),
+             dcc.Dropdown(id='lm-long-architecture', clearable=False, value='concepts',
+                          options=[dict(label='Rete a concetti (attuale)', value='concepts'),
+                                   dict(label='Tabellare puro (sperimentale)', value='tabular-next')]),
+             html.Small("Il tabellare puro impara una riga per posizione e predice il vettore del prossimo token; "
+                        "il vecchio modello resta disponibile per i progetti già salvati.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
@@ -1274,15 +1280,17 @@ def register(app):
                   State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
                   State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
                   State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'), prevent_initial_call=True)
+                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'),
+                  State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
               max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
-              split_usage=80, layer_usage=50):
+              split_usage=80, layer_usage=50, architecture='concepts'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
+                        architecture=architecture or 'concepts',
                         milestone_steps=int(milestone or 0), concept_network_growth=bool(growth),
                         concept_max_dim=max(0, int(max_dim or 0)),
                         concept_max_layers=max(0, int(max_layers or 0)),

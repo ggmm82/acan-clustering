@@ -146,7 +146,8 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 È un modello separato: non è ancora il default della coda finché un A/B reale non mostra una NLL migliore; il test sintetico mostra che la finestra intera (non solo gli ultimi token) predice il prossimo token. La GUI e la coda restano sul modello attuale finché l'A/B non decide.
 
-**Target semantico.** Con `semantic=True` il target non è più il token fra 32.000 classi ma il suo **vettore semantico** (16–32 dimensioni); il `ConceptModel` impara il vettore e il token viene decodificato con `softmax(-||ŷ - e_v||² / 2T²)`. Prova locale 32k: accuratezza **0,95**, fit **28 s**, picco **91 MB**, contro **0,95 / 120 s / 700 MB** del categorico; con 10+10 sequenze e lunghezza 32: **1,0**, fit **5,8 s**, predict **0,6 s**. Il vettore non è una verosimiglianza calibrata sui 32k token: la qualità dipende dagli embedding (PPMI o appresi) e va misurata sulla NLL/perplexità, non solo sull'accuratezza.
+**Runtime.** La coda accetta ora `architecture='tabular-next'`: il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. L’architettura `concepts` resta per i progetti e i checkpoint esistenti; la selezione è nella pagina di training. La migrazione di export/API/archive e la rimozione del vecchio modello sono i passi successivi.
+
 
 
 ---

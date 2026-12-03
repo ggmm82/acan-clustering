@@ -264,6 +264,10 @@ def run_training(root, identifier, stop_event=None):
         root_checkpoints.mkdir(exist_ok=True)
         previous = checkpoints.for_resume(root_checkpoints, identity, job['checkpoint'], job['progress'].get('step', 0))
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
+        if config.get('architecture') == 'tabular-next':
+            from .tabular_trainer import run_tabular_training
+            return run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks,
+                                        train, tune, judge, piece, budget, identity, previous)
         growth = bool(config.get('concept_network_growth', True))
         limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
                       max_layers=int(config.get('concept_max_layers') or 0),
@@ -464,6 +468,9 @@ def run_training(root, identifier, stop_event=None):
 def generate(store, job, request, directory):
     """Continue a prompt with a checkpoint: the result in the shape the generation page reads."""
     from transformers import AutoTokenizer
+    if job['config'].get('architecture') == 'tabular-next':
+        from .tabular_trainer import generate_tabular
+        return generate_tabular(store, job, request, directory)
     from .concept_lm import load
     from .media import readable
     from .probes import chat_prompt, stop_tokens

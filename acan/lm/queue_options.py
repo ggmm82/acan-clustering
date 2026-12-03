@@ -34,9 +34,9 @@ def validate_options(options):
     for key in RETIRED:
         options.pop(key, None)
     extra={key:options.get(key,value) for key,value in EXTRA.items()}
-    if extra['architecture']!='concepts' or extra['routing_profile']!='concept-pairs-v1':
-        raise ValueError('Il modello generativo è la rete a concetti (architettura «concepts», profilo concept-pairs-v1): '
-                         'i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
+    if extra['architecture'] not in ('concepts', 'tabular-next') or extra['routing_profile']!='concept-pairs-v1':
+        raise ValueError('Il modello generativo è la rete a concetti («concepts») o il tabellare puro («tabular-next»), '
+                         'profilo concept-pairs-v1: i progetti con un modello linguistico innestato non fanno più parte del prodotto.')
     if extra['protocol']!='controlled-v1':
         raise ValueError('Protocollo di training non supportato.')
     for key,lo,hi in [('validation_batches',1,64)]:
