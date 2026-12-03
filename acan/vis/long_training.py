@@ -29,6 +29,11 @@ STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara
           'pausing': 'si sta fermando', 'paused': 'in pausa', 'completed': 'appreso', 'failed': 'errore',
           'interrupted': 'interrotto (riprende da solo se previsto)'}
 QUEUE_NAME = 'Modello a concetti'
+WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value=0),
+              dict(label='128 colonne', value=128),
+              dict(label='160 colonne (10 canali con base 16)', value=160),
+              dict(label='192 colonne (12 canali con base 16)', value=192),
+              dict(label='256 colonne (16 canali con base 16)', value=256)]
 
 
 def profile(cuda, size=None):
@@ -39,7 +44,7 @@ def profile(cuda, size=None):
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
                 concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
-                concept_growth_kinds=['concetti', 'strato'])
+                concept_growth_kinds=['concetti', 'strato'], concept_receptive_growth=True)
 
 
 def reading(progress):
@@ -371,7 +376,105 @@ def _network_details(shape):
     return f"{shape['dim']} coordinate · {groups} · {shape['parameters']:,} parametri"
 
 
+def _ema_span(lam):
+    lam = float(lam)
+    if not 0.0 < lam < 1.0:
+        return 0.0, 0.0
+    rate = -math.log(lam)
+    return 1.0 / rate, math.log(2.0) / rate
+
+
+def context_reach(shape, config):
+    """Translate the encoder's columns into how far back it reads and how wide it is."""
+    config = config or {}
+    if not shape or not shape.get('dim'):
+        return dict(ready=False)
+    dim = int(shape.get('dim') or 0)
+    lags = sorted({int(x) for x in (shape.get('lag_offsets') or []) if int(x) >= 0})
+    decays = [float(x) for x in (shape.get('decays') or [])]
+    channels = len(lags) + len(decays)
+    if channels <= 0:
+        return dict(ready=False)
+    per_channel = int(shape.get('embed_dim') or 0)
+    if per_channel <= 0:
+        per_channel = int(dim // channels) if channels else int(config.get('concept_start_dim') or 0)
+    per_channel = max(1, per_channel)
+    max_channels = int(shape.get('max_channels') or 0)
+    if max_channels <= 0:
+        max_dim = int(config.get('concept_max_dim') or 0)
+        max_channels = max(1, max_dim // per_channel) if max_dim > per_channel else 8
+    spans = [(lam,) + _ema_span(lam) for lam in decays]
+    longest = max([span[1] for span in spans] or [0.0])
+    return dict(
+        ready=True, dim=dim, lags=lags, decays=decays, channels=channels, per_channel=per_channel,
+        exact=max(lags) if lags else 0, spans=spans, longest=longest,
+        max_channels=max_channels, max_width=max_channels * per_channel,
+        max_lag=int(shape.get('max_lag') or 5), remaining=max(0, max_channels - channels),
+        lex_orders=int(shape.get('lex_orders') or 0), lex_bytes=int(shape.get('lex_bytes') or 0),
+        lex_caps=list(shape.get('lex_caps') or []), lex_top_m=list(shape.get('lex_top_m') or []),
+        episodic_orders=list(shape.get('episodic_orders') or []), sparse_cap=int(shape.get('sparse_cap') or 0),
+        min_gain=float(shape.get('min_structural_gain') or 0.0),
+    )
+
+
+def context_panel(shape, config):
+    """The readable answer to «how much past does it read?»: lag tokens, EMA horizons, width and envelope."""
+    reach = context_reach(shape, config)
+    title = html.H6('Come legge il passato (contesto)', className='mt-3 mb-1')
+    if not reach.get('ready'):
+        return html.Div([title, html.P('Il contesto si popola appena la rete legge il primo brano.',
+                                       className='small text-muted')], className='border rounded p-3 my-2')
+    lags = ', '.join('t' if o == 0 else f't-{o}' for o in reach['lags']) or 'solo il token corrente'
+    spans = '; '.join(f"λ={lam:.3f} → orizzonte ~{ef:.0f} token (metà del peso ~{half:.0f})"
+                      for lam, ef, half in reach['spans']) or 'nessuna scala EMA'
+    horizon = f"~{reach['longest']:.0f} token" if reach['longest'] else 'solo i lag'
+    exact = f"{reach['exact']} token indietro" if reach['exact'] else 'nessun lag passato'
+    room = f"restano {reach['remaining']} canali" if reach['remaining'] else 'al tetto'
+    lex = ''
+    if reach['lex_orders']:
+        caps = '/'.join(f"{c:,}".replace(',', '.') for c in reach['lex_caps']) or '—'
+        lex = (f"Memoria lessicale locale: {reach['lex_orders']} ordini (1..{reach['lex_orders']}), "
+               f"{_bytes(reach['lex_bytes'])}; cap {caps} contesti. ")
+    episodic = ', '.join(str(o) for o in reach['episodic_orders']) or '—'
+    current = f"gli ultimi {reach['exact']} token" if reach['exact'] else 'il token corrente'
+    simple = (f"legge {current} in modo esatto e riassume il resto su {len(reach['spans'])} scale, "
+              f"fino a {horizon}. Gli {reach['dim']} numeri sono la larghezza del vettore, non la lunghezza del passato.")
+    details = [f"canali contestuali: {reach['max_channels']} (larghezza massima {reach['max_width']} colonne)",
+               f"lag massimo: t-{reach['max_lag']} (scelto dal modello, non configurabile)",
+               f"larghezza base: {reach['per_channel']} (16 o 32; fissa alla creazione)"]
+    if reach['lex_orders']:
+        details.append(f"memoria lessicale: {reach['lex_orders']} ordini, {reach['lex_bytes']:,} byte".replace(',', '.'))
+    if reach['lex_top_m']:
+        details.append(f"seguaci per contesto: {'/'.join(str(m) for m in reach['lex_top_m'])}")
+    if reach['sparse_cap']:
+        details.append(f"seguaci per concetto: {reach['sparse_cap']}")
+    if reach['episodic_orders']:
+        details.append(f"cue episodici: {', '.join(str(o) for o in reach['episodic_orders'])} simboli")
+    if reach['min_gain']:
+        details.append(f"guadagno strutturale minimo: {reach['min_gain']:.1e} nat + 1 errore standard")
+    return html.Div([
+        title,
+        html.Ul([
+            html.Li([html.B('Guarda indietro: '), f"{exact} ({lags}); {spans}."]),
+            html.Li([html.B('Larghezza: '), f"{reach['dim']} colonne = {reach['channels']} canali × {reach['per_channel']}. "
+                     f"Cresce di {reach['per_channel']} colonne per ogni lag o EMA accettato; qui il tetto è "
+                     f"{reach['max_channels']} canali = {reach['max_width']} colonne."]),
+            html.Li([html.B('Spazio rimasto: '), f"{room}. Può provare lag fino a t-{reach['max_lag']} e altre EMA; "
+                     "un candidato entra solo se migliora la NLL di validazione, altrimenti viene rifiutato."]),
+            *([html.Li([html.B('Memoria: '), f"{lex}Cue episodici: {episodic}."])] if lex else []),
+            html.Li([html.B('In parole semplici: '), simple]),
+        ], className='small mb-1'),
+        dbc.Accordion([dbc.AccordionItem([
+            html.Ul([html.Li(x) for x in details], className='small'),
+            html.P('Sono limiti di memoria e di decisione, non parametri appresi: il contenuto è scelto dai dati; '
+                   'l’envelope dice solo quanto spazio ha.', className='small text-muted mb-0')],
+            title='Perché questi numeri? (limiti tecnici)')], start_collapsed=True),
+    ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
+
+
     """The main real-time numbers of the unified concept model, as tiles: progress, ETA, speed, live validation NLL, perplexity, concepts, layers, size."""
     step, total = progress.get('step', 0), config.get('total_steps') or 0
     ready = bool(reading(progress))
@@ -499,7 +602,19 @@ def concept_footprint_view(item):
         ('larghezza', 'concept_max_dim'), ('livelli', 'concept_max_layers'), ('concetti/livello', 'concept_max_concepts'))
         if int(config.get(key) or 0) > 0]
     cap_parts = ([f"adattamenti attivi: {', '.join(kinds) or 'nessuno'}"] if kinds is not None else []) + (
-        explicit_caps or ['automatico dai dati (regola 1-SE su validazione, nel solo limite della memoria disponibile)'])
+        ['contesto temporale: lag + scale EMA scoperti dai dati'
+         if config.get('concept_network_growth', True) and config.get('concept_receptive_growth', True)
+         else 'contesto temporale fisso (solo il token corrente)']
+        + (explicit_caps or ['automatico dai dati (regola 1-SE su validazione, nel solo limite della memoria disponibile)']))
+    context_text = ('codifica causale multi-scala (lag locali e scale EMA scoperte dai dati, con persistenza e '
+                    'potatura automatiche delle ridondanze), livelli residui gerarchici, memoria lessicale limitata '
+                    'per salienza e memoria episodica esatta del documento (cue → seguaci)')
+    if shape and shape.get('lag_offsets') is not None:
+        n_lags, n_emas = len(shape.get('lag_offsets') or []), len(shape.get('decays') or [])
+        if n_lags + n_emas:
+            per_channel = int(shape.get('dim', 0)) // (n_lags + n_emas)
+            context_text += (f" Canali attivi: {n_lags} lag + {n_emas} scale EMA = "
+                             f"{shape.get('dim', 0)} colonne ({per_channel} per canale); la larghezza cresce con i canali scoperti.")
     layer_p = (shape or {}).get('layer_parameters') or 0
     concept_p = (shape or {}).get('layer_concept_parameters') or 0
     concept_share = (f"{100 * concept_p / layer_p:.0f}% ({concept_p:,} su {layer_p:,} parametri degli strati)"
@@ -510,7 +625,7 @@ def concept_footprint_view(item):
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'codifica causale multi-scala (3 lag posizionali esatti + 3 medie esponenziali pesate per salienza), livelli residui gerarchici, memoria lessicale limitata per salienza e cache episodica sentinella del documento'),
+            ('Contesto letto', context_text),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),
@@ -555,7 +670,8 @@ def concept_footprint_view(item):
     details = folded('Tutti i dettagli: vocabolario, concetti, contesto, memoria e disco',
                      [dbc.Row([dbc.Col(table, md=6) for table in tables]), note],
                      'lm-long-details')
-    return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')), details])
+    return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')),
+                     context_panel(shape, config), details])
 
 
 def graph_section(item):
@@ -875,17 +991,29 @@ layout = html.Div([
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-long-growth', value=True, label='Adattamento automatico del grafo di concetti e dei livelli residui'),
              html.Small("Come nel modello tabulare, non c'è alcun numero di concetti o di strati da fissare a mano: il modello parte compatto "
-                        "(contesto multi-scala a 3 lag + 3 medie esponenziali, 16 concetti iniziali) e adatta automaticamente la struttura "
-                        "lungo la lettura di ciascun pezzo — dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
+                        "(contesto immediato minimo, nessuna scala temporale predefinita, 16 concetti iniziali) e adatta automaticamente la struttura "
+                        "lungo la lettura di ciascun pezzo — scoprendo i lag locali e le persistenze EMA utili, potando i canali ridondanti, "
+                        "dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
                         "fondendo quelli ridondanti e aggiungendo livelli residui quando la validazione fuori campione migliora di oltre un errore standard.",
                         className='text-muted d-block mb-2'),
+             dbc.Row([
+                 dbc.Col([dbc.Label('Larghezza iniziale (base per token)'),
+                          dcc.Dropdown(id='lm-long-start-dim', clearable=False, value=0,
+                                       options=[dict(label='Automatica (16)', value=0),
+                                                dict(label='16 colonne', value=16),
+                                                dict(label='32 colonne (più capacità)', value=32)]),
+                          html.Small('Fissa alla creazione: il contesto cresce di questa larghezza per ogni lag/EMA scoperto. '
+                                     '32 richiede un nuovo progetto.', className='text-muted d-block')], md=6),
+                 dbc.Col([dbc.Label('Larghezza massima del contesto'),
+                          dcc.Dropdown(id='lm-long-max-dim', clearable=False, value=0, options=WIDTH_CAPS),
+                          html.Small('Tetto delle nuove crescite: il modello si ferma qui anche se un canale aiuterebbe. '
+                                     '0 = 8 canali. Il valore è in colonne; con base 32 i canali sono metà.', className='text-muted d-block')], md=6),
+             ], className='mb-2'),
              # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
              html.Div([
-                 dbc.Input(id='lm-long-start-dim', type='number', value=0),
                  dbc.Input(id='lm-long-start-layers', type='number', value=0),
                  dbc.Input(id='lm-long-start-heads', type='number', value=0),
                  dbc.Input(id='lm-long-start-concepts', type='number', value=0),
-                 dbc.Input(id='lm-long-max-dim', type='number', value=0),
                  dbc.Input(id='lm-long-max-layers', type='number', value=0),
                  dbc.Input(id='lm-long-max-heads', type='number', value=0),
                  dbc.Input(id='lm-long-max-concepts', type='number', value=0),
@@ -913,11 +1041,16 @@ layout = html.Div([
                         "successivi. Disattivando un operatore si sospendono nuovi split o nuovi livelli senza perdere la struttura già appresa.",
                         className='text-muted d-block mb-2'),
              dbc.Checkbox(id='lm-growth-on', value=True, label='Adatta automaticamente concetti e livelli residui con i dati', className='mb-1'),
+             dbc.Checkbox(id='lm-growth-receptive', value=True,
+                          label='Scopri dal testo i lag locali e le scale temporali EMA (contesto passato)', className='mb-1'),
              dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['concetti', 'strato'],
                            options=[dict(label='split selettivo concetti', value='concetti'),
                                     dict(label='nuovo livello residuo', value='strato')]),
+             dbc.Row([dbc.Col([dbc.Label('Tetto di larghezza mentre impara'),
+                               dcc.Dropdown(id='lm-growth-max-dim', clearable=False, value=0, options=WIDTH_CAPS),
+                               html.Small('Cambia solo il tetto delle nuove crescite, non la larghezza già appresa. '
+                                          '0 = 8 canali; il valore è in colonne.', className='text-muted d-block')], md=6)]),
              html.Div([
-                 dbc.Input(id='lm-growth-max-dim', type='number', value=0),
                  dbc.Input(id='lm-growth-max-layers', type='number', value=0),
                  dbc.Input(id='lm-growth-max-heads', type='number', value=0),
                  dbc.Input(id='lm-growth-max-concepts', type='number', value=0),
@@ -1204,7 +1337,7 @@ def register(app):
         except ValueError as exc:
             return dbc.Alert(str(exc), color='warning'), dash.no_update
 
-    @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
+    @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-receptive', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
                   Output('lm-growth-max-layers', 'value'), Output('lm-growth-max-heads', 'value'), Output('lm-growth-max-concepts', 'value'),
                   Output('lm-growth-split-usage', 'value'), Output('lm-growth-layer-usage', 'value'), Output('lm-growth-queue', 'data'),
                   Input('lm-long-queue', 'value'), Input('lm-growth-status', 'children'), State('lm-state', 'data'),
@@ -1213,28 +1346,31 @@ def register(app):
         # The options as the queue has them, when another queue is chosen or after applying: not at every refresh of
         # the page, which would undo what is being edited.
         if queue == filled and dash.ctx.triggered_id == 'lm-long-queue':
-            return (dash.no_update,) * 9
+            return (dash.no_update,) * 10
         items = queues((state or {}).get('jobs', [])).get(queue) or []
         if not items:
-            return (dash.no_update,) * 9
+            return (dash.no_update,) * 10
         config = current_item(items)['config']
         if dash.ctx.triggered_id == 'lm-growth-status':          # just applied: the state of the page may be a refresh behind
-            return (dash.no_update,) * 8 + (queue,)
+            return (dash.no_update,) * 9 + (queue,)
         return (bool(config.get('concept_network_growth', True)),
+                bool(config.get('concept_receptive_growth', True)),
                 list(config.get('concept_growth_kinds') or ['concetti', 'strato']),
                 *[int(config.get(key) or 0) for key in ('concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts')],
                 int(config.get('concept_split_usage') or 0), int(config.get('concept_layer_usage') or 0), queue)
 
     @app.callback(Output('lm-growth-status', 'children'), Input('lm-growth-apply', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-growth-on', 'value'),
+                  State('lm-growth-receptive', 'value'),
                   State('lm-growth-kinds', 'value'), State('lm-growth-max-dim', 'value'), State('lm-growth-max-layers', 'value'),
                   State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), State('lm-growth-split-usage', 'value'),
                   State('lm-growth-layer-usage', 'value'), prevent_initial_call=True)
-    def apply_growth(clicks, workspace, queue, grows, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
+    def apply_growth(clicks, workspace, queue, grows, receptive, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
         try:
             if not queue:
                 raise ValueError('Scegli prima una coda.')
-            payload = dict(concept_network_growth=bool(grows), concept_growth_kinds=list(kinds or []),
+            payload = dict(concept_network_growth=bool(grows), concept_receptive_growth=bool(receptive),
+                           concept_growth_kinds=list(kinds or []),
                            concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
                            concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
                            concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None

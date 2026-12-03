@@ -348,6 +348,24 @@ class StructureProgressTest(unittest.TestCase):
         self.assertIn('19 di 32 · 44 di 64', str(concept_summary(measured, dict(total_steps=45), status='paused')))
 
     @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_context_reach_translates_columns_into_past_tokens(self):
+        from acan.vis.long_training import context_panel, context_reach
+        shape = dict(dim=80, lag_offsets=[0, 1, 2], decays=[0.8364, 0.9677],
+                     embed_dim=16, max_channels=8, max_lag=5)
+        reach = context_reach(shape, {})
+        self.assertEqual(reach['exact'], 2)
+        self.assertEqual(reach['channels'], 5)
+        self.assertEqual(reach['per_channel'], 16)
+        self.assertEqual(reach['max_width'], 128)
+        self.assertEqual(reach['remaining'], 3)
+        self.assertAlmostEqual(reach['longest'], 30.457, places=2)
+        text = str(context_panel(shape, {}))
+        for phrase in ('2 token indietro', '80 colonne', '128 colonne',
+                       'non la lunghezza del passato', 't-5'):
+            self.assertIn(phrase, text)
+        self.assertFalse(context_reach(None, {})['ready'])
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_live_subblock_progress_and_adaptation_log_have_no_legacy_races(self):
         from acan.vis.long_training import concept_footprint_view, concept_summary, graph_section
 

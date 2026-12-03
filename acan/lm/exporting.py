@@ -23,8 +23,9 @@ def export_bundle(store, job, name):
 CONCEPT_README = """Modello linguistico a concetti ACAN.
 
 concepts.safetensors   le statistiche sufficienti del modello unificato a concetti (voci unified_lm.*):
-                       encoder contestuale multi-scala, concetti gerarchici appresi con EM naturale supervisionato
-                       e memoria episodica del documento. Tutto gira in NumPy puro, senza PyTorch.
+                       encoder contestuale multi-scala con lag e scale temporali scoperte dai dati, concetti
+                       gerarchici appresi con EM naturale supervisionato e memoria episodica esatta del documento.
+                       Tutto gira in NumPy puro, senza PyTorch.
                        (safetensors: un formato standard e sicuro per tabelle di numeri)
 tokenizer/             il tokenizer che trasforma il testo in token e viceversa
 scrivi.py              uno script pronto: carica il modello e scrive
