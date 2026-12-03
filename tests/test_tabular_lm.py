@@ -1,10 +1,12 @@
 """Tests for the pure tabular next-token model."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
-from acan.lm.tabular_lm import TabularNextTokenModel
+from acan.lm.tabular_lm import TabularNextTokenModel, train_tabular_next_token
 from acan.lm.unified_concept_lm import build_token_space
 
 
@@ -59,3 +61,32 @@ class TabularNextTokenTest(unittest.TestCase):
         expected = [self.C] * 5 + [self.D] * 5
         predicted = [model.next_token(seq) for seq in test]
         self.assertGreaterEqual(float(np.mean(np.asarray(predicted) == expected)), .9)
+
+    def test_train_save_load_and_generate(self):
+        vocabulary = 32000
+        fill = np.arange(5, vocabulary)
+        rng = np.random.default_rng(5)
+
+        def sequence(cue, target=None, length=32):
+            ids = rng.choice(fill, size=length).astype(np.int64)
+            ids[-2] = cue
+            if target is not None:
+                ids[-1] = target
+            return ids
+
+        train = [sequence(self.A, self.C) for _ in range(8)]
+        train += [sequence(self.B, self.D) for _ in range(8)]
+        model = train_tabular_next_token(
+            train, vocabulary, 16, semantic=True, token_vocab=[self.A, self.B, self.C, self.D],
+            ngram_vocab=[(self.A,), (self.B,)], segments=4, window=64, eos=0,
+            max_concepts=16, seed=0,
+        )
+        prompt = sequence(self.A)[:-1]
+        expected = model.next_token(prompt)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = TabularNextTokenModel.load(path)
+        self.assertEqual(loaded.next_token(prompt), expected)
+        generated = loaded.generate(prompt, steps=3)
+        self.assertEqual(len(generated), len(prompt) + 3)

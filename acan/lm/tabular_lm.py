@@ -116,3 +116,31 @@ class TabularNextTokenModel:
     def next_token(self, sequence):
         probability, classes = self.predict_proba(sequence)
         return int(np.asarray(classes)[int(np.argmax(probability))])
+
+    def generate(self, prompt, steps=8):
+        sequence = [int(t) for t in prompt]
+        for _ in range(max(0, int(steps))):
+            sequence.append(self.next_token(sequence))
+        return sequence
+
+    def save(self, path):
+        import pickle
+        with open(path, 'wb') as stream:
+            pickle.dump(self, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        return path
+
+    @classmethod
+    def load(cls, path):
+        import pickle
+        with open(path, 'rb') as stream:
+            return pickle.load(stream)
+
+
+def train_tabular_next_token(sequences, vocabulary, embed_dim=16, semantic=True, **options):
+    """Train the pure tabular model locally: PPMI token space, rows per position, semantic target."""
+    from .unified_concept_lm import build_token_space
+    train_ids = np.concatenate([np.asarray(seq, np.int64) for seq in sequences])
+    embeddings = build_token_space(train_ids, vocabulary, embed_dim, eos=0)[0] if semantic else None
+    model = TabularNextTokenModel(vocabulary, semantic=semantic, embeddings=embeddings, **options)
+    model.fit(sequences)
+    return model
