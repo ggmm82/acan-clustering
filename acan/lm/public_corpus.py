@@ -157,10 +157,12 @@ def experiment(store, owner, dataset, preset):
         raise ValueError('Worker occupato: metti in pausa il progetto attivo prima di avviare una prova pubblica.')
     spec, settings = CATALOG[dataset], PRESETS[preset]
     corpus, provenance = import_corpus(store, owner, dataset)
-    # The concept model on the public text: its tokenizer is learned from it, the text is counted.
+    # The tabular model on the public text: its tokenizer is learned from it, the text is counted.
     config = validate_options(dict(corpus_id=corpus['id'], name=spec['title']+' · '+settings['title'],
-                                   architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=4000,
+                                   architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=4000,
                                    sequence_length=settings['sequence_length'], save_steps=1, concept_piece=settings['piece'],
+                                   tabular_context=512, tabular_start_dim=16, tabular_feature_segments=16,
+                                   tabular_max_concepts=256, tabular_max_tokens=0, tabular_decode_temperature=1.0,
                                    validation_batches=8, chat_probes=False))
     job = store.create_job(owner, config)
     atomic_json(store.directory('jobs', job['id'])/'public-source.json', provenance)

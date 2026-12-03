@@ -106,8 +106,8 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 |---|---|---|---|---|
 | Canali contestuali | 8 (oppure `concept_max_dim // embed_dim` se l'utente imposta un tetto di larghezza) | `_run_receptive_morphogenesis` | No: envelope | la riga contestuale è $D_x = (\text{canali}) \cdot d_e$; 8 canali × 16 = 128 colonne. Il run usa 5 canali = 80 |
 | Lag massimo | $\min(5,\ \text{mediana dei documenti}-1)$ | `_run_receptive_morphogenesis` | No: envelope; i lag effettivi sono scelti | evita righe troppo lunghe; un lag oltre la mediana del documento non ha storia da leggere. Il run usa 0, 1, 2 |
-| Larghezza base $d_e$ | 16 (fino a 32 con `concept_start_dim`) | `for_queue` | No: inizializzazione | è la larghezza dell'embedding dei token; il contesto cresce moltiplicando per i canali |
-| Contesto massimo | 512 token | `concept_context` | No: opzione di coda | limite di lettura del documento, non un parametro del modello |
+| Larghezza base $d_e$ | 16 (fino a 1024 con `tabular_start_dim`) | `for_queue` | No: inizializzazione | è la larghezza dell'embedding dei token; il contesto cresce moltiplicando per i canali |
+| Contesto massimo | 512 token | `tabular_context` | No: opzione di coda | limite di lettura del documento, non un parametro del modello |
 | Memoria lessicale | 524.288 / 1.048.576 / 524.288 contesti su budget 1 GiB | `_ensure_lex_layers` | No: capacità; i contesti sono appresi | il run reale usa 57,7 MB, non 400 MB: il tetto è una capacità, non un obiettivo |
 | Seguaci per contesto | 24 / 12 / 8 | `_ensure_lex_layers` | No: capacità | tabella sparsa; il resto della massa resta nel prior |
 | Seguaci per concetto | 1024 | `ConceptLevel.sparse_cap` | No: capacità | per $V > 4096$; la massa residua è conservata esattamente |
@@ -122,7 +122,7 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 
 **Perché 524.288/1.048.576/524.288.** Sono una frazione del budget dichiarato della coda (1 GiB), non un numero scelto dal modello. Il vecchio `NetText` da 4,89 usava 562 MB di memoria, ma comprendeva contesti di ordine superiore che qui non vengono reintrodotti. Il tetto attuale è una costante di sicurezza; può essere reso una frazione pura del budget (senza ceiling) se si vuole usare più memoria.
 
-**Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i limiti `concept_max_*`, ma non ancora questi valori interni; vanno esposti come diagnostic read-only o come opzioni di coda.
+**Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i parametri `tabular_*`; i limiti interni restano diagnostic read-only.
 
 #### 3.5 · Codifica tabellare di una sequenza variabile (prototipo)
 
@@ -146,9 +146,22 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 `acan/lm/tabular_lm.py` realizza la sostituzione pura: per **ogni posizione** `WindowFeatureEncoder` costruisce la riga dal prefisso e il `ConceptModel` tabulare impara $p(\text{prossimo token} \mid \text{riga})$. Non c'è encoder locale, né EMA, né lessico/episodico, né `ConceptLevel`/morfogenesi: solo testo→tabella e learner tabulare. Il target da 32.000 token può essere fattorizzato in **gruppo + token** (`factorized=True`), così il learner resta lo stesso `ConceptModel` ma su due tabelle.
 
-È un modello separato: non è ancora il default della coda finché un A/B reale non mostra una NLL migliore; il test sintetico mostra che la finestra intera (non solo gli ultimi token) predice il prossimo token. La GUI e la coda restano sul modello attuale finché l'A/B non decide.
+È il modello dei nuovi progetti. Il vecchio `concepts` resta leggibile e generabile dai checkpoint esistenti, ma non è più selezionabile nella GUI.
 
 **Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti; export/API/archive e la rimozione completa del vecchio modello sono i passi successivi.
+
+#### 3.7 · Parametri del modello tabellare
+
+| Parametro | Default | Intervallo | Cosa cambia |
+|---|---|---|---|
+| `tabular_context` | 512 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
+| `tabular_start_dim` | 16 | 0 (automatico) o 4…1024 | coordinate dell'embedding e del target semantico |
+| `tabular_feature_segments` | 16 | 2…1024 | segmenti in cui la riga riassume il passato |
+| `tabular_max_concepts` | 256 | 2…65.536 | celle del `ConceptModel` per posizione |
+| `tabular_max_tokens` | 0 | 0…50.000.000 | token usati nel fit; 0 = tutto il testo |
+| `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
+
+Questi sono gli unici parametri del modello esposti dalla GUI. I vecchi `concept_*` restano accettati solo per i progetti e i checkpoint creati prima del passaggio e non vengono più mostrati né inviati dai nuovi progetti; `concept_piece` resta interno alla coda come dimensione del pezzo, non è un parametro del modello.
 
 
 

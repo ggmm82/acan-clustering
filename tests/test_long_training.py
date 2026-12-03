@@ -263,6 +263,8 @@ class QueueOptionsTest(unittest.TestCase):
             config = validate_options(dict(profile(cuda), corpus_id='a'*32))
             self.assertEqual(config['device'], 'auto')
             self.assertEqual((config['architecture'], config['routing_profile']), ('tabular-next', 'concept-pairs-v1'))
+            self.assertEqual((config['tabular_context'], config['tabular_start_dim'], config['tabular_feature_segments']), (512, 16, 16))
+            self.assertNotIn('concept_start_dim', config)
         for other in (dict(architecture='native', routing_profile='concept-graph-v2'), dict(architecture='hybrid')):
             with self.assertRaisesRegex(ValueError, 'non fanno più parte del prodotto'):
                 validate_options(dict(profile(False), corpus_id='a'*32, **other))
