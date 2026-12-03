@@ -166,6 +166,8 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 Con un contesto da 1M il trainer non materializza tutte le posizioni: `features_document` accetta le posizioni da calcolare e `tabular_max_rows` campiona le righe (default 200.000), mentre la generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nel numero di righe campionate, non quadratico nel contesto.
 
+**Export.** L'export di un checkpoint tabellare è un pacchetto autonomo: `model.pkl`, i file del tokenizer, i moduli `acan/` che il pickle importa, `generate.py` e `requirements.txt`. `python generate.py "..." --tokens 64` funziona senza installare ACAN e senza una classe `transformers`; non è un modello `pipeline`, è il runtime del modello tabellare.
+
 Questi sono gli unici parametri del modello esposti dalla GUI. I vecchi `concept_*` restano accettati solo per i progetti e i checkpoint creati prima del passaggio e non vengono più mostrati né inviati dai nuovi progetti; `concept_piece` resta interno alla coda come dimensione del pezzo, non è un parametro del modello.
 
 

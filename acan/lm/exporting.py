@@ -15,7 +15,14 @@ def export_bundle(store, job, name):
     directory = store.directory('jobs', job['id'])
     snapshot = directory/'checkpoints'/name
     receipt = checkpoints.verify(snapshot)
-    if job['config'].get('architecture') != 'concepts':
+    architecture = job['config'].get('architecture')
+    if architecture == 'tabular-next':
+        exports = directory/'exports'; exports.mkdir(exist_ok=True)
+        destination = exports/(name+'.zip')
+        if destination.exists():
+            return destination
+        return _tabular_huggingface(store, job, name, snapshot, directory, exports, destination)
+    if architecture != 'concepts':
         raise ValueError('Questo progetto usa un modello che non fa più parte del prodotto: non si può esportare.')
     return _export_concepts(directory, snapshot, name, receipt, job)
 
@@ -271,20 +278,97 @@ def model_card(job, state, net_config, texts, licence, test):
     return '\n'.join(header) + '\n\n' + '\n'.join(lines)
 
 
-def _tabular_huggingface(store, job, name, snapshot, directory, exports, destination):
+TABULAR_RUNTIME = ('concept_algebra.py', 'core/scan.py', 'core/concepts.py', 'lm/tabular_text.py', 'lm/tabular_lm.py')
+TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN tabular checkpoint: no transformers model class needed."""
+import argparse
+from pathlib import Path
+
+from transformers import AutoTokenizer
+
+from acan.lm.tabular_lm import TabularNextTokenModel
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Continue a prompt with this ACAN tabular model.')
+    parser.add_argument('prompt', help='text to continue')
+    parser.add_argument('--tokens', type=int, default=64, help='new tokens to write')
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent
+    model = TabularNextTokenModel.load(root / 'model.pkl')
+    tokenizer = AutoTokenizer.from_pretrained(str(root), local_files_only=True)
+    ids = tokenizer(args.prompt)['input_ids']
+    if not ids:
+        raise SystemExit('The prompt is empty.')
+    print(tokenizer.decode(model.generate(ids, args.tokens), skip_special_tokens=True))
+
+
+if __name__ == '__main__':
+    main()
+'''
+
+
+def tabular_runtime_files():
+    """The source files the pickle needs, so the exported folder runs without the ACAN package installed."""
+    root = Path(__file__).resolve().parents[1]
+    files = {'acan/__init__.py': b'"""Standalone ACAN tabular runtime."""\n',
+             'acan/core/__init__.py': b'', 'acan/lm/__init__.py': b''}
+    files.update({'acan/' + name: (root / name).read_bytes() for name in TABULAR_RUNTIME})
+    return files
+
+
+def tabular_card(job, state, config, texts, licence, test):
+    """README.md for the standalone tabular package: files, use, measures, sources and limits."""
+    nll = state.get('validation_nll')
+    lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
+             '# ACAN tabular next-token model', '',
+             'A pure tabular language model: every position is a row of the causal prefix; the row predicts the semantic',
+             'vector of the next token and the decoder chooses the nearest token embedding. It runs with numpy and pandas,',
+             'with no attention layers and no transformers model class.', '',
+             '## Files', '', '- `model.pkl`: the fitted tabular model (pickle).',
+             '- `tokenizer/`: the tokenizer learned on the training text.',
+             '- `acan/`: the source modules the pickle imports, vendored so the folder is standalone.',
+             '- `generate.py`: the command-line runtime.', '- `requirements.txt`: numpy, pandas, transformers.', '',
+             '## Run', '', '```sh', 'python -m pip install -r requirements.txt',
+             'python generate.py "Ciao, come stai?" --tokens 64', '```', '',
+             'The same code can be imported:', '', '```python', 'from acan.lm.tabular_lm import TabularNextTokenModel',
+             'model = TabularNextTokenModel.load("model.pkl")', '```', '',
+             '## Model', '', f"- vocabulary {config.get('vocabulary', '?'):,} tokens",
+             f"- context {config.get('tabular_context', '?'):,} tokens, {config.get('tabular_feature_segments', '?')} segments",
+             f"- embedding {config.get('tabular_start_dim', '?')} coordinates, {config.get('tabular_max_concepts', '?'):,} concepts",
+             f"- trained on {state.get('tokens_trained', 0):,} tokens"]
+    if nll is not None:
+        lines.append(f'- validation NLL {nll:.4f} nats/token')
+    if test:
+        lines.append(f"- test NLL {test['nll']:.4f} nats/token on {test['tokens']:,} tokens")
+    lines += ['', '## Training text and licence', '']
+    for text in texts:
+        lines.append(f"- {text['name']}: licence {text.get('sources') and 'recorded in the project' or 'not recorded'}")
+    lines += ['', '## Limits', '', 'This is a tabular compressor of the causal prefix, not a transformer: it keeps global content,',
+              'local order and segment order, not the exact position of every token. It can reproduce pieces of its training',
+              'text; it was not filtered for safety.', '']
+    return '\n'.join(lines)
+
+
+
     """The tabular checkpoint as a Hub folder: the pickle, the tokenizer, the configuration and the model card."""
     from .tabular_trainer import load_tabular_checkpoint
     model, state = load_tabular_checkpoint(snapshot)
     texts = queue_provenance(store, job)
     licence = weights_license(texts)
     test = test_error(store, job, model, directory/'tokenizer')
-    net_config = dict(dim=int(model.embeddings.shape[1]) if model.embeddings is not None else 0,
-                      layers=1, heads=1, concepts=int(model.max_concepts), vocabulary=int(model.encoder.vocabulary))
-    card = model_card(job, state, net_config, texts, licence, test)
+    config = dict(format='tabular-next', runtime='standalone', vocabulary=int(model.encoder.vocabulary),
+                  tabular_context=int(model.encoder.window), tabular_feature_segments=int(model.encoder.segments),
+                  tabular_start_dim=int(model.embeddings.shape[1]) if model.embeddings is not None else 0,
+                  tabular_max_concepts=int(model.max_concepts), semantic=bool(model.semantic),
+                  factorized=bool(model.factorized))
+    card = tabular_card(job, state, config, texts, licence, test)
     payloads = {'model.pkl': (snapshot/'model.pkl').read_bytes(),
-                'config.json': json.dumps(dict(format='tabular-next', **net_config, semantic=bool(model.semantic),
-                                               factorized=bool(model.factorized)), indent=2).encode(),
-                'README.md': card.encode()}
+                'config.json': json.dumps(config, indent=2).encode(),
+                'README.md': card.encode(),
+                'generate.py': TABULAR_GENERATE.encode(),
+                'requirements.txt': b'numpy>=1.24\npandas>=2.0\ntransformers>=4.40\n',
+                'LICENSE-code': b'MIT License: the runtime in acan/ and generate.py.\n'}
+    payloads.update(tabular_runtime_files())
     for item in sorted((directory/'tokenizer').iterdir()):
         payloads[item.name] = item.read_bytes()
     manifest = dict(format=1, checkpoint=name, files_sha256={key: hashlib.sha256(value).hexdigest()
