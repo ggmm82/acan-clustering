@@ -16,6 +16,20 @@ from acan.core.concepts import ConceptModel
 from .tabular_text import WindowFeatureEncoder
 
 
+class _TabularCursor:
+    """Minimal streaming cursor: the row is rebuilt from the prefix at each step."""
+
+    def __init__(self, model, ids=()):
+        self.model = model
+        self.ids = [int(t) for t in ids]
+
+    def distribution(self):
+        return self.model.distribution(self.ids)
+
+    def observe(self, token, remember=False):
+        self.ids.append(int(token))
+
+
 class TabularNextTokenModel:
     """Pure tabular language model: one row per position, target the next token."""
 
@@ -116,6 +130,30 @@ class TabularNextTokenModel:
     def next_token(self, sequence):
         probability, classes = self.predict_proba(sequence)
         return int(np.asarray(classes)[int(np.argmax(probability))])
+
+    def distribution(self, ids):
+        probability, _ = self.predict_proba(np.asarray(ids, np.int64))
+        return probability
+
+    def logp(self, ids, positions=None):
+        ids = np.asarray(ids, np.int64)
+        pos = np.arange(1, len(ids)) if positions is None else np.asarray(positions, np.int64)
+        values = []
+        for at in pos:
+            if at <= 0 or at >= len(ids):
+                continue
+            values.append(-np.log(max(float(self.distribution(ids[:at])[int(ids[at])]), 1e-300)))
+        return np.asarray(values, np.float64)
+
+    def nbytes(self):
+        import pickle
+        return len(pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL))
+
+    def concepts(self):
+        return []
+
+    def cursor(self, ids):
+        return _TabularCursor(self, ids)
 
     def generate(self, prompt, steps=8):
         sequence = [int(t) for t in prompt]

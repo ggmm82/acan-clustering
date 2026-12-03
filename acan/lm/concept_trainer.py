@@ -498,7 +498,12 @@ def evaluate(store, job, request, directory, check):
     """The error on the test documents (never counted, never used to choose the weights)."""
     from .concept_lm import load
     from .corpus_data import Blocks
-    model, state = load(directory)
+    tabular = job['config'].get('architecture') == 'tabular-next'
+    if tabular:
+        from .tabular_trainer import load_tabular_checkpoint
+        model, state = load_tabular_checkpoint(directory)
+    else:
+        model, state = load(directory)
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
     limit = int(request.get('test_batches', 32))
@@ -511,7 +516,8 @@ def evaluate(store, job, request, directory, check):
     every = np.concatenate(values)
     nll = float(-every.mean())
     quality = dict(nll=nll, perplexity=math.exp(nll) if nll < 700 else None, tokens=len(every), batches=len(values),
-                   block_indices=blocks.evaluation_indices('test', limit), step=state['step'], concept_model=True)
+                   block_indices=blocks.evaluation_indices('test', limit), step=state['step'], concept_model=not tabular,
+                   tabular_model=tabular)
     tokenizer_path = folder/'tokenizer'
     if tokenizer_path.exists():                                 # the error of text, images and videos, audio apart
         from transformers import AutoTokenizer
@@ -524,11 +530,19 @@ def evaluate(store, job, request, directory, check):
         check()
         prompt = np.resize(tokens, length) if length > len(tokens) else tokens[:length]   # longer than the test text: repeated
         started = time.perf_counter()
-        cursor = model.prediction_cursor(prompt)
+        if tabular:
+            cursor = model.cursor(prompt)
+            cursor.distribution()
+        else:
+            cursor = model.prediction_cursor(prompt)
         reading = time.perf_counter()-started
         new_tokens = int(request.get('new_tokens', 16))
         started = time.perf_counter()
-        model.generate((), new_tokens, temperature=0., cursor=cursor)
+        if tabular:
+            for _ in range(new_tokens):
+                cursor.observe(model.next_token(cursor.ids), remember=False)
+        else:
+            model.generate((), new_tokens, temperature=0., cursor=cursor)
         writing = time.perf_counter()-started
         memory = model.nbytes()
         performance.append(dict(prompt_tokens=length, new_tokens=new_tokens, prefill_seconds=reading,

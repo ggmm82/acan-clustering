@@ -472,7 +472,30 @@ def context_panel(shape, config):
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
 
+def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
+    """The main real-time numbers of the pure tabular model."""
+    step = progress.get('step', 0)
+    nll = progress.get('validation_nll')
+    before = progress.get('baseline_nll')
+    perplexity = math.exp(nll) if nll is not None and nll < 700 else None
+    size = (progress.get('network') or {}).get('bytes') or progress.get('statistics_bytes')
+    return html.Div([dbc.Row([
+        _tile('Avanzamento', 'finito' if status == 'completed' else f'passo {step:,}',
+              f"{progress.get('tokens_trained', 0):,} token letti · il modello è pronto dopo il primo passo"),
+        _tile('Errore su testo mai visto', '—' if nll is None else f'{nll:.3f}',
+              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),
+        _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
+              'fra quanti token il modello esita in media, sul testo mai visto'),
+        _tile('Dimensione del modello', _bytes(size) if size else '—',
+              'il file del modello' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
+        _tile('Modello', 'tabellare puro',
+              'una riga per posizione: predice il vettore del prossimo token e lo decodifica con gli embedding'),
+    ])])
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
+    if progress.get('tabular_next'):
+        return _tabular_summary(progress, config, checkpoint_bytes, status)
 
 
     """The main real-time numbers of the unified concept model, as tiles: progress, ETA, speed, live validation NLL, perplexity, concepts, layers, size."""
@@ -582,6 +605,10 @@ def _adaptation_summary(event):
 def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
+    if progress.get('tabular_next'):
+        return html.Div([html.P('Il modello tabellare non ha un grafo di concetti: ogni posizione è una riga che predice '
+                                'il vettore del prossimo token, e la decodifica sceglie il token più vicino fra gli embedding.',
+                                className='text-muted')])
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
