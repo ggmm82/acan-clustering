@@ -3277,9 +3277,10 @@ class UnifiedConceptLM:
             self._receptive_cooldown -= 1
             return False, [], x_tr, x_va
 
-        allowed = self.kinds_allowed
-        allow_lag = allowed is None or 'contesto' in allowed or 'tempo' in allowed
-        allow_ema = allowed is None or 'tempo' in allowed
+        # Receptive fields (local lags + temporal EMA scales) are the encoder's own axis, independent of the
+        # structural races chosen in the queue: the dedicated option controls them. This keeps the temporal
+        # morphogenesis alive for legacy queues whose ``concept_growth_kinds`` only lists «concetti»/«strato».
+        allow_lag = allow_ema = bool(self.receptive_growth)
         max_dim_cfg = self.limits.get('max_dim', 0)
         max_channels = (max(1, max_dim_cfg // self.embed_dim) if max_dim_cfg > self.embed_dim else 8)
 
@@ -3357,11 +3358,17 @@ class UnifiedConceptLM:
                             )
                             if idx_l < len(self.levels) - 1:
                                 cur_x_em = lvl.residual_only(cur_x_em)
-                    elif len(self.levels) == 1:
-                        self.levels[0].em_update(
-                            x_tr_cand, y_tr_emb, y_tr_grp, y_tr, self.group_prior,
-                            step=0.35, iters=1, unigram=self.unigram,
-                        )
+                    else:
+                        # A later piece of a mature model: refit the new channel on every level with a small
+                        # natural-EM step (not only for single-level models), so the trial can judge it fairly.
+                        cur_x_em = x_tr_cand
+                        for idx_l, lvl in enumerate(self.levels):
+                            lvl.em_update(
+                                cur_x_em, y_tr_emb, y_tr_grp, y_tr, self.group_prior,
+                                step=0.35, iters=1, unigram=self.unigram,
+                            )
+                            if idx_l < len(self.levels) - 1:
+                                cur_x_em = lvl.residual_only(cur_x_em)
                     self._calibrate_kappas(x_va_cand, y_va, fast=True)
                     cand_lp = np.log(np.maximum(self.target_probs_context(x_va_cand, y_va), 1e-300))
                     if not (_paired_better(cand_lp, base_lp) and float((cand_lp - base_lp).mean()) > 1e-3) and coevolve_left > 0:

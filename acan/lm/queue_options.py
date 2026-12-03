@@ -19,6 +19,7 @@ EXTRA=dict(protocol='controlled-v1',routing_profile='concept-pairs-v1',architect
            validation_batches=8,
            milestone_steps=0,chat_probes=False,probe_prompts=[],auto_resume=False,passes=0,warm_start=False,vocabulary=32000,
            concept_memory_mb=0,concept_piece=1_000_000,concept_context=512,concept_network_growth=True,
+           concept_receptive_growth=True,
            concept_max_dim=0,concept_max_layers=0,concept_max_heads=0,concept_max_concepts=0,concept_start_dim=0,concept_start_layers=0,concept_start_heads=0,concept_start_concepts=0,concept_split_usage=0,concept_layer_usage=0,concept_growth_kinds=['concetti','strato'])
 # Options of the earlier generative models and of the retired networks grafted into language models: accepted from
 # older clients and saved projects, and ignored.
@@ -80,8 +81,8 @@ def validate_options(options):
     heads=extra['concept_start_heads'] or 1
     if (start or 32)%heads:
         raise ValueError('La larghezza iniziale deve essere divisibile per le teste iniziali.')
-    if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network_growth')):
-        raise ValueError('Parametro non valido: chat_probes, auto_resume, warm_start o concept_network_growth')
+    if any(not isinstance(extra[key],bool) for key in ('chat_probes','auto_resume','warm_start','concept_network_growth','concept_receptive_growth')):
+        raise ValueError('Parametro non valido: chat_probes, auto_resume, warm_start, concept_network_growth o concept_receptive_growth')
     if isinstance(extra['passes'],bool) or not isinstance(extra['passes'],(int,float)) or not 0<=extra['passes']<=1000:
         raise ValueError('Giri sul testo: da 0 (usa i passi) a 1000.')
     prompts=extra['probe_prompts']

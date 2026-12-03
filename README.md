@@ -92,7 +92,7 @@ python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 
 ## Generativo
 
-La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala con lag e scale EMA scoperti dai dati, EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica esatta per documento e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
+La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala con lag e scale EMA scoperti dai dati e attivi per impostazione predefinita, EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica esatta per documento e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
 pubblici con licenze aperte (verificati e scaricati dal worker, con pausa e
 ripresa), impara una coda di testi uno dopo l'altro (anche file propri:
 Markdown, Python, ZIP, EPUB, DOCX, PDF), salva in modo permanente, riprende da

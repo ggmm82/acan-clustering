@@ -161,6 +161,9 @@ class UnifiedConceptLMTests(unittest.TestCase):
         from acan.lm.queue_options import validate_options
         opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'))
         self.assertEqual(opts['concept_growth_kinds'], ['concetti', 'strato'])
+        self.assertTrue(opts['concept_receptive_growth'])
+        self.assertFalse(validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
+                                               concept_receptive_growth=False))['concept_receptive_growth'])
 
         stream = _make_contextual_corpus(n_docs=180, seed=21)
         val = _make_contextual_corpus(n_docs=40, seed=22)
@@ -606,7 +609,34 @@ class UnifiedConceptLMTests(unittest.TestCase):
         np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-6, atol=1e-6)
 
 
-    def test_pinned_receptive_fields_are_preserved(self):
+    def test_receptive_growth_is_independent_of_structural_kinds(self):
+        """Legacy queue options (only concept/layer splits) must not switch off lag/EMA discovery."""
+        train = _make_contextual_corpus(n_docs=180, seed=10)
+        val = _make_contextual_corpus(n_docs=60, seed=99)
+        model = UnifiedConceptLM.for_queue(vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+                                           growth=True, start=dict(dim=8, concepts=6), seed=0)
+        model.kinds_allowed = {'concetti', 'strato'}      # the historical queue default
+        self.assertTrue(model.receptive_growth)
+        model.fit(train, val_ids=val, em_iters=3, growth_rounds=2)
+        self.assertGreaterEqual(len(model.encoder.lag_offsets), 2,
+                                'Structural-only kinds must not freeze the encoder at lag 0')
+        self.assertGreaterEqual(len(model.encoder.decays), 1,
+                                'Structural-only kinds must not switch off temporal EMA discovery')
+        val_nll = float(-model.logp(val).mean())
+        unigram_nll = float(-np.log(np.maximum(model.unigram[val], 1e-300)).mean())
+        self.assertLess(val_nll, unigram_nll - 1.0)
+
+    def test_receptive_growth_option_can_disable_channels(self):
+        """The dedicated option still lets a queue stay with the immediate symbol only."""
+        train = _make_contextual_corpus(n_docs=120, seed=1)
+        model = UnifiedConceptLM.for_queue(vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+                                           growth=True, start=dict(dim=8, concepts=6), seed=0)
+        model.receptive_growth = False
+        model.fit(train, em_iters=2, growth_rounds=1)
+        self.assertEqual(model.encoder.lag_offsets, (0,))
+        self.assertEqual(model.encoder.decays, ())
+
+
         """Explicit lags/decays stay exactly as requested: autonomous discovery only runs on data-driven queues."""
         train = _make_contextual_corpus(n_docs=120, seed=1)
         model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
