@@ -43,6 +43,10 @@ from acan.concept_algebra import (
 
 VERSION = 4
 EPS = 1e-12
+# A split or a new level must lower the paired held-out NLL by at least this much (in nat): the 1-SE
+# rule alone accepts ~1e-4 gains that do not generalize, and the model then grows hundreds of useless
+# concepts. Receptive channels keep their stricter 1e-3 gate below.
+MIN_STRUCTURAL_GAIN = 2e-4
 # Associative episodic memory: exact per-document cue recurrence over these span lengths. No EMA, no distance decay.
 EPISODIC_ORDERS = (1, 2, 3)
 EPISODIC_MIX_GRID = (0.1, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9)
@@ -1762,18 +1766,17 @@ class ConceptLevel:
                         pos_p = np.searchsorted(union_t, p_toks)
                         hist_u[pos_p] = p_vals
                     r0_u = (emp0_u + tau * f0) / (emp0_u + emp1_u + tau)
-                    sv_hist_sum = max(float(self.Sv_tot[idx]), 1e-9)
-                    sv_transferred = min(w_tot, sv_hist_sum)
-                    hist_rem_scale = max(sv_hist_sum - sv_transferred, 0.0) / sv_hist_sum
-                    sv_emp_scale = sv_transferred / w_tot
-                    sv_u_pair = (hist_rem_scale * r0_u * hist_u + sv_emp_scale * emp0_u,
-                                 hist_rem_scale * (1.0 - r0_u) * hist_u + sv_emp_scale * emp1_u)
+                    sv_hist_sum = float(self.Sv_tot[idx])
+                    # Partition the parent follower counts with the child responsibilities (sum = parent).
+                    sv_u_pair = (r0_u * hist_u, (1.0 - r0_u) * hist_u)
+                    sv_tot_pair = (sv_hist_sum * f0, sv_hist_sum * f1)
                     sv_dist_base = max(float(len(union_t)), float(self.Sv_dist[idx]))
                 else:
                     union_t = ut_s.astype(np.int64)
                     scale_0 = (parent_c * f0) / max(w0_sum, 1e-9)
                     scale_1 = (parent_c * f1) / max(w1_sum, 1e-9)
                     sv_u_pair = (sv0_emp * scale_0, sv1_emp * scale_1)
+                    sv_tot_pair = (parent_c * f0, parent_c * f1)
                     sv_dist_base = float(len(union_t))
 
             for child_i, (wp, wp_sum, frac) in enumerate(((w0, w0_sum, f0), (w1, w1_sum, f1))):
@@ -1797,24 +1800,19 @@ class ConceptLevel:
 
                 ng_emp = ng0 if child_i == 0 else ng1
                 hist_ng = self.Ng[idx]
-                hist_sum = max(float(hist_ng.sum()), 1e-9)
-                transferred = min(w_tot, hist_sum)
-                hist_part = max(hist_sum - transferred, 0.0) / hist_sum
-                emp_scale = transferred / w_tot
-                # Exact mass conservation for any historical/empirical ratio: the two children always sum
-                # back to the parent row (never lost when the current sample outweighs the stored history).
-                ng_child = hist_part * r_g_pair[child_i] * hist_ng + emp_scale * ng_emp
+                # Partition the parent's historical group counts with the child responsibilities: the two
+                # children sum back to the parent row exactly, per group. The current sample only shapes the
+                # split; its mass is already part of the parent (adding it again shifts the group totals).
+                ng_child = (hist_ng * r_g_pair[child_i] if float(hist_ng.sum()) > 1e-12
+                            else ng_emp * (c_child / wp_sum))
                 new_Ng.append(ng_child)
 
                 if self.exact_token_table:
                     nv_emp = nv_emp_pair[child_i]
                     if self.Nv is not None:
                         hist_nv = self.Nv[idx]
-                        nv_sum = max(float(hist_nv.sum()), 1e-9)
-                        nv_transferred = min(w_tot, nv_sum)
-                        nv_hist_part = max(nv_sum - nv_transferred, 0.0) / nv_sum
-                        nv_emp_scale = nv_transferred / w_tot
-                        nv_child = nv_hist_part * r_v_pair[child_i] * hist_nv + nv_emp_scale * nv_emp
+                        nv_child = (hist_nv * r_v_pair[child_i] if float(hist_nv.sum()) > 1e-12
+                                    else nv_emp * (c_child / wp_sum))
                     else:
                         nv_child = nv_emp * (c_child / wp_sum)
                     new_Nv.append(nv_child)
@@ -1823,7 +1821,6 @@ class ConceptLevel:
                     s_val = np.zeros(self.sparse_cap, np.float64)
                     utoks = union_t
                     uvals = sv_u_pair[child_i]
-                    alloc = float(np.sum(uvals))
                     pos_nz = uvals > 1e-9
                     utoks, uvals = utoks[pos_nz], uvals[pos_nz]
                     if len(utoks) > self.sparse_cap:
@@ -1836,9 +1833,9 @@ class ConceptLevel:
                     s_val[:m_len] = uvals
                     new_Sv_idx.append(s_idx)
                     new_Sv_val.append(s_val)
-                    # Stored total = full child mass (the two children sum back to the parent), even when the
-                    # follower list is truncated to the top-B entries.
-                    new_Sv_tot.append(max(alloc, 1e-12))
+                    # The stored total is the parent's total split by the child fraction: the two children
+                    # sum back to the parent exactly, even when the follower list is truncated to the top-B.
+                    new_Sv_tot.append(max(float(sv_tot_pair[child_i]), 1e-12))
                     new_Sv_dist.append(max(sv_dist_base * frac, float(m_len)))
 
         if not new_C:
@@ -2260,6 +2257,8 @@ class UnifiedConceptLM:
         self._calibrated_tokens = -1
         self._layer_cooldown = 0
         self._receptive_cooldown = 0
+        self._pruned_lags: set = set()
+        self._pruned_emas: set = set()
         self.growth_history: list[dict] = []
         self.model = None  # populated with SimpleNamespace(net=self, tables={}) once initialized
 
@@ -2280,6 +2279,8 @@ class UnifiedConceptLM:
         other.trace = list(self.trace)
         other.races = list(self.races)
         other.growth_history = list(self.growth_history)
+        other._pruned_lags = set(self._pruned_lags)
+        other._pruned_emas = set(self._pruned_emas)
         other.unigram = self.unigram.copy()
         other.group_prior = self.group_prior.copy()
         if self.encoder is not None:
@@ -2409,9 +2410,11 @@ class UnifiedConceptLM:
             return
         want = self._active_lex_order()
         if self.budget_bytes > 0:
-            cap1 = min(32768, max(2048, self.budget_bytes // 16384))
-            cap2 = min(98304, max(4096, self.budget_bytes // 8192))
-            cap3 = min(49152, max(2048, self.budget_bytes // 16384))
+            # The lexical memory is bounded by the budget, not by fixed tiny caps: on a 1 GiB budget this
+            # allows ~130k/260k/130k local contexts instead of 32k/98k/49k, while staying far below the cap.
+            cap1 = min(131072, max(32768, self.budget_bytes // 8192))
+            cap2 = min(393216, max(98304, self.budget_bytes // 4096))
+            cap3 = min(196608, max(49152, self.budget_bytes // 8192))
         else:
             cap1, cap2, cap3 = 32768, 98304, 49152
         specs = [(cap1, 24, 2.0), (cap2, 12, 2.0), (cap3, 8, 4.0)]
@@ -3296,7 +3299,12 @@ class UnifiedConceptLM:
         lag_budget = max(1, int(max_ops)) if allow_lag else 0
         ema_budget = max(1, int(max_ops)) if allow_ema else 0
 
-        for family, fam_budget in (('lag', lag_budget), ('ema', ema_budget)):
+        # Once the model already reads several past symbols, temporal scales are the most valuable next
+        # axis: try them before re-proposing lags that were pruned as redundant.
+        families = [('lag', lag_budget), ('ema', ema_budget)]
+        if len(self.encoder.decays) >= 1 or len(self.encoder.lag_offsets) >= 3:
+            families = [('ema', ema_budget), ('lag', lag_budget)]
+        for family, fam_budget in families:
             for _ in range(fam_budget):
                 if check is not None:
                     check()
@@ -3305,20 +3313,22 @@ class UnifiedConceptLM:
                 candidates = []
                 if family == 'lag':
                     existing_offs = set(self.encoder.lag_offsets)
-                    missing = [d for d in range(1, max_lag_cap + 1) if d not in existing_offs]
+                    missing = [d for d in range(1, max_lag_cap + 1)
+                               if d not in existing_offs and d not in self._pruned_lags]
                     if missing:
                         candidates.append(('lag', int(missing[0])))
                 else:
                     if len(self.encoder.decays) < max(1, max_channels - len(self.encoder.lag_offsets)):
                         for lam in self._propose_ema_candidates(tr_docs):
-                            candidates.append(('ema', float(lam)))
+                            if all(abs(float(lam) - p) > 0.03 for p in self._pruned_emas):
+                                candidates.append(('ema', float(lam)))
                 if not candidates:
                     break
 
                 t_joints = self._joint_responsibilities_all_levels(x_tr, y_tr_emb, y_tr_grp, y_tr)
                 ref_nll = float(-base_lp.mean())
                 best_trial = None
-                coevolve_left = 2
+                coevolve_left = 3 if family == 'ema' else 2
 
                 for kind, param in candidates:
                     if check is not None:
@@ -3379,12 +3389,14 @@ class UnifiedConceptLM:
                         hist_len, race_len = len(self.growth_history), len(self.races)
                         self._run_morphogenesis(
                             x_tr_cand, y_tr, y_tr_emb, y_tr_grp, x_va_cand, y_va, np.random.default_rng(0),
-                            growth_rounds=2, split_batch=0, em_iters=1, em_step=1.0, first_piece=first_piece,
+                            growth_rounds=4 if kind == 'ema' else 2, split_batch=0, em_iters=1, em_step=1.0,
+                            first_piece=first_piece,
                         )
                         self._calibrate_kappas(x_va_cand, y_va, fast=True)
                         cand_lp = np.log(np.maximum(self.target_probs_context(x_va_cand, y_va), 1e-300))
                         self.growth_history = self.growth_history[:hist_len]
                         self.races = self.races[:race_len]
+                    accepted = False
                     if _paired_better(cand_lp, base_lp) and float((cand_lp - base_lp).mean()) > 1e-3:
                         shift = max(1, len(col_va) // 2)
                         x_va_perm = np.hstack([x_va[:, :off], np.roll(col_va, shift, axis=0), x_va[:, off:]])
@@ -3398,6 +3410,27 @@ class UnifiedConceptLM:
                                     cand_nll, kind, param, self.encoder.clone(),
                                     [l.clone() for l in self.levels], x_tr_cand, x_va_cand, cand_lp, ref_nll,
                                 )
+                                accepted = True
+                    if not accepted:
+                        # Keep the reason in the growth diary: the model is not silently stuck, the candidate
+                        # simply does not pay for itself on held-out text (1 SE / permutation control).
+                        gain = float((cand_lp - base_lp).mean())
+                        reason = ('guadagno non significativo (1 SE)' if not _paired_better(cand_lp, base_lp)
+                                  else 'guadagno < 0.001 nat' if gain <= 1e-3 else 'controllo di permutazione')
+                        self.growth_history.append(dict(
+                            event='reject_channel', kind=kind, param=float(param), reason=reason,
+                            lag_offsets=list(self.encoder.lag_offsets), decays=list(self.encoder.decays),
+                            levels=[l.k for l in self.levels], val_nll=float(-cand_lp.mean()),
+                        ))
+                        self.races.append(dict(
+                            tokens=int(self.tokens_trained),
+                            choice='tempo' if kind == 'ema' else 'contesto',
+                            detail=f'{kind} {param}: rifiutato ({reason})', retained=False,
+                            reference_nll=ref_nll, held_out=float(-cand_lp.mean()),
+                            layer=1, dim=self.encoder.dim, layers=len(self.levels), heads=1,
+                            concepts=[l.k for l in self.levels],
+                            lag_offsets=list(self.encoder.lag_offsets), decays=list(self.encoder.decays),
+                        ))
                     self.encoder = enc_bak
                     self.levels = lvl_bak
 
@@ -3536,6 +3569,8 @@ class UnifiedConceptLM:
 
             for _, ch_drop in prune_candidates[:1]:
                 is_lag = ch_drop < len(self.encoder.lag_offsets)
+                dropped_param = (('lag', int(self.encoder.lag_offsets[ch_drop])) if is_lag else
+                                 ('ema', round(float(self.encoder.decays[ch_drop - len(self.encoder.lag_offsets)]), 5)))
                 dropped_desc = (f"contesto t-{self.encoder.lag_offsets[ch_drop]}"
                                 if is_lag else f"scala EMA λ={self.encoder.decays[ch_drop - len(self.encoder.lag_offsets)]:.3f}")
                 ref_nll = float(-base_lp.mean())
@@ -3554,6 +3589,10 @@ class UnifiedConceptLM:
                 if float(diff.mean()) >= -0.15 * se:
                     x_tr, x_va = x_tr_pruned, x_va_pruned
                     self._sync_receptive_attrs()
+                    if dropped_param[0] == 'lag':
+                        self._pruned_lags.add(dropped_param[1])
+                    else:
+                        self._pruned_emas.add(dropped_param[1])
                     self._calibrate_kappas(x_va, y_va, fast=False)
                     base_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                     won_nll = float(-base_lp.mean())
@@ -3576,7 +3615,7 @@ class UnifiedConceptLM:
                     self.levels = lvl_bak
 
         if not changed_any and not first_piece:
-            self._receptive_cooldown = 2
+            self._receptive_cooldown = 1
         return changed_any, notes, x_tr, x_va
 
     def _run_morphogenesis(self, x_tr, y_tr, y_tr_emb, y_tr_grp, x_va, y_va, rng,
@@ -3721,7 +3760,8 @@ class UnifiedConceptLM:
                         else:
                             self._calibrate_kappas(x_va, y_va, level_idx=cur_idx, fast=True)
                         new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
-                        if _paired_better(new_lp, base_lp):
+                        if (_paired_better(new_lp, base_lp)
+                                and float((new_lp - base_lp).mean()) >= MIN_STRUCTURAL_GAIN):
                             self._calibrate_kappas(x_va, y_va, level_idx=None if cur_idx < len(self.levels) - 1 else cur_idx, fast=False)
                             new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                             won_nll = float(-new_lp.mean())
@@ -3798,7 +3838,8 @@ class UnifiedConceptLM:
                     self._calibrate_kappas(x_va, y_va, level_idx=len(self.levels) - 1)
                     new_lp = np.log(np.maximum(self.target_probs_context(x_va, y_va), 1e-300))
                     cand_nll = float(-new_lp.mean())
-                    if _paired_better(new_lp, base_lp):
+                    if (_paired_better(new_lp, base_lp)
+                            and float((new_lp - base_lp).mean()) >= MIN_STRUCTURAL_GAIN):
                         base_lp = new_lp
                         grew = True
                         grew_any = True
@@ -4057,7 +4098,7 @@ class UnifiedConceptLM:
                         rec_docs, val_docs, x_rec, y_rec,
                         self.encoder.embeddings[y_rec].astype(np.float64), self.groups[y_rec],
                         x_va, y_va, first_piece=first_piece,
-                        max_ops=(3 if (first_piece and m == 0) else (2 if first_piece else 1)),
+                        max_ops=(3 if (first_piece and m == 0) else 2),
                         check=check,
                     )
                     if grew_rec:

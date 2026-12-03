@@ -503,6 +503,15 @@ def concept_footprint_view(item):
          if config.get('concept_network_growth', True) and config.get('concept_receptive_growth', True)
          else 'contesto temporale fisso (solo il token corrente)']
         + (explicit_caps or ['automatico dai dati (regola 1-SE su validazione, nel solo limite della memoria disponibile)']))
+    context_text = ('codifica causale multi-scala (lag locali e scale EMA scoperte dai dati, con persistenza e '
+                    'potatura automatiche delle ridondanze), livelli residui gerarchici, memoria lessicale limitata '
+                    'per salienza e memoria episodica esatta del documento (cue → seguaci)')
+    if shape and shape.get('lag_offsets') is not None:
+        n_lags, n_emas = len(shape.get('lag_offsets') or []), len(shape.get('decays') or [])
+        if n_lags + n_emas:
+            per_channel = int(shape.get('dim', 0)) // (n_lags + n_emas)
+            context_text += (f" Canali attivi: {n_lags} lag + {n_emas} scale EMA = "
+                             f"{shape.get('dim', 0)} colonne ({per_channel} per canale); la larghezza cresce con i canali scoperti.")
     layer_p = (shape or {}).get('layer_parameters') or 0
     concept_p = (shape or {}).get('layer_concept_parameters') or 0
     concept_share = (f"{100 * concept_p / layer_p:.0f}% ({concept_p:,} su {layer_p:,} parametri degli strati)"
@@ -513,7 +522,7 @@ def concept_footprint_view(item):
             ('Vocabolario', f"{reading(progress).get('vocabulary', 0):,} token" if reading(progress) else
              (f"{config.get('vocabulary', 32000):,} token, lo stesso del testo precedente della coda (si stanno preparando i token di questo testo)"
               if config.get('warm_start') else f"{config.get('vocabulary', 32000):,} token (raggruppati in concetti lessicali semantici)")),
-            ('Contesto letto', 'codifica causale multi-scala (lag locali e scale EMA scoperte dai dati, con persistenza e potatura automatiche delle ridondanze), livelli residui gerarchici, memoria lessicale limitata per salienza e memoria episodica esatta del documento (cue → seguaci)'),
+            ('Contesto letto', context_text),
             ('Concetti per livello', ' → '.join(f'{count:,}' for count in levels) if levels else '—'),
             ('Concetti in tutto', f'{sum(levels):,}' if levels else '—'),
             *([('Quota concetti negli strati', concept_share)] if concept_share else []),

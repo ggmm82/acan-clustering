@@ -675,6 +675,14 @@ class UnifiedConceptLMTests(unittest.TestCase):
         np.testing.assert_allclose(expected, reloaded.logp(val), rtol=1e-10, atol=1e-10)
 
 
+    def test_lexical_capacity_scales_with_budget(self):
+        """The local lexical memory uses the queue budget instead of a fixed tiny cap."""
+        model = UnifiedConceptLM.for_queue(vocabulary=32000, eos=0, budget=1 << 30, growth=True, seed=0)
+        model._ensure_lex_layers()
+        self.assertTrue(model.lex_layers)
+        self.assertGreaterEqual(model.lex_layers[0].max_contexts, 131072)
+
+
 if __name__ == '__main__':
     unittest.main()
 
