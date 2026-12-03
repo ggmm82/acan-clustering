@@ -446,8 +446,8 @@ class GradualTabularEMTest(unittest.TestCase):
                                  start=dict(layers=3, concepts=1024)).network['concepts'], [1024, 1024, 1024])
         from acan.lm.queue_options import validate_options
         from acan.vis.long_training import profile
-        queue = dict(profile(False), name='coda', passes=1., save_steps=10, concept_start_dim=16, concept_start_heads=4,
-                     concept_max_dim=64, concept_max_heads=0)
+        queue = dict(profile(False), architecture='concepts', name='coda', passes=1., save_steps=10, concept_start_dim=16,
+                     concept_start_heads=4, concept_max_dim=64, concept_max_heads=0)
         self.assertEqual(validate_options(queue)['concept_start_dim'], 16)
         for bad in (-8, 128, 30):                                 # negative, above the ceiling, not divisible by the 4 heads
             with self.assertRaisesRegex(ValueError, 'arghezza iniziale'):

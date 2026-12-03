@@ -19,6 +19,7 @@ from .store import ACTIVE, atomic_json, digest_file
 
 SNAPSHOT = re.compile(r'(?:step|best|milestone)-[a-z0-9-]{1,100}')
 CHECKPOINT_FILES = ('manifest.json', 'state.json', 'trainables.safetensors', 'optimizer.pt', 'rng.pt')
+TABULAR_CHECKPOINT_FILES = ('manifest.json', 'state.json', 'model.pkl')
 JOB_FILES = ('base.json', 'document-tokens.json', *(role + '.bin' for role in ROLES))
 OPTIONAL = ('answers.jsonl', 'public-source.json')
 
@@ -42,8 +43,8 @@ def export_project(store, owner, identifier):
     if job['status'] in ACTIVE or not job['checkpoint']:
         raise ValueError('Metti il progetto in pausa e attendi un checkpoint prima di esportare.')
     config = job['config']
-    if config.get('architecture') != 'concepts' or config.get('routing_profile') != PROFILE:
-        raise ValueError('L’esportazione supporta i progetti della rete a concetti.')
+    if config.get('architecture') not in ('concepts', 'tabular-next') or config.get('routing_profile') != PROFILE:
+        raise ValueError('L’esportazione supporta i progetti a concetti o tabellari.')
     corpus = store.corpus(config['corpus_id'], owner, ready=True)
     root = store.directory('jobs', identifier)
     archive = tempfile.TemporaryFile(dir=store.root)
@@ -70,8 +71,9 @@ def export_project(store, owner, identifier):
             for name in dict.fromkeys([latest, best]):
                 if name:
                     checkpoints.verify(root/'checkpoints'/name)
+                    parts = TABULAR_CHECKPOINT_FILES if config.get('architecture') == 'tabular-next' else CHECKPOINT_FILES
                     files.update({f'job/checkpoints/{name}/{part}': root/'checkpoints'/name/part
-                                  for part in CHECKPOINT_FILES})
+                                  for part in parts})
             files['corpus'] = store.directory('corpora', corpus['id'])/'corpus'
             available_disk(store, sum(path.stat().st_size for path in files.values()))
             with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as out:
