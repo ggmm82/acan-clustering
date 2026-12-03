@@ -122,7 +122,24 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 
 **Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i limiti `concept_max_*`, ma non ancora questi valori interni; vanno esposti come diagnostic read-only o come opzioni di coda.
 
----
+#### 3.5 · Codifica tabellare di una sequenza variabile (prototipo)
+
+Il dominio tabulare riceve righe di feature già pronte; il testo è una sequenza. `acan/lm/tabular_text.py` costruisce una **riga fissa** da una sequenza di lunghezza qualsiasi, così il `ConceptModel` tabulare può imparare $p(y \mid \text{riga})$ senza cambiare la sua algebra:
+
+| Parte della riga | Cosa cattura | Come |
+|---|---|---|
+| conteggi di token e gruppi | contenuto globale | `bincount` o hash deterministico |
+| conteggi di n-grammi **scelti** | ordine locale | vocabolario esplicito o hash |
+| $S$ segmenti, in ordine | ordine strutturato | conteggi dei token scelti, media embedding, media stato locale, responsabilità dei concetti |
+| medie globali | contenuto | embedding, stato locale, concetti |
+| statistiche | forma del documento | lunghezza, unicità, entropia, quota di `eos` |
+
+La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il contenuto dei conteggi e delle medie. Se si passa un modello `UnifiedConceptLM` a `TextFeatureEncoder.from_model`, i suoi embedding, gruppi, stato locale e concetti diventano l'estrattore: ogni segmento riceve lo stato locale e le responsabilità dei concetti, mentre la riga conserva anche le medie globali.
+
+**La selezione delle feature è necessaria.** Con n-grammi espliciti `A B` / `B A` e un token globale `C`, il modello passa da **0,707** (soli conteggi di token) a **1,000**; l'ordine dei segmenti con i token di segmento scelti supera **0,85**. Dare invece tutti gli n-grammi hash in 256 colonne non basta: con 1.000 righe il `ConceptModel` non seleziona le feature rare e resta al livello dei soli conteggi. Per un corpus reale la selezione va fatta con il dominio, i top-$K$ del lessico o i contesti del modello; l'hash resta per le feature non selezionate.
+
+**Limiti.** La riga è una compressione: conserva contenuto globale, ordine locale e ordine dei segmenti, non la posizione arbitraria di ogni token. Una $X$ = una riga: il tabulare impara da molte righe; con una sola coppia $(X,y)$ memorizza, non generalizza. Per una dipendenza su una posizione arbitraria dentro il milione di token serve un encoder sequenziale (attention/SSM/retrieval); per contenuto globale e ordine locale/strutturato questa codifica è la strada. La scansione di 1M token va fatta in streaming; le feature scelte determinano il tetto di ciò che il modello può imparare.
+
 ---
 
 ### 4 · Teorema di unificazione dell'apprendimento: gradiente naturale di Fisher ed EM
