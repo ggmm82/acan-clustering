@@ -20,7 +20,7 @@ def main():
         if args.kind == 'train':
             from .store import Store
             options=Store(args.root).job(args.job)['config']
-            if options.get('architecture')!='concepts':     # a project of a model that is no longer part of the product
+            if options.get('architecture') not in ('concepts', 'tabular-next'):     # a project of a model that is no longer part of the product
                 Store(args.root).update(args.job,status='failed',pause=0,
                                         error='Questo progetto usa un modello che non fa più parte del prodotto: crea una coda nuova.')
                 return
