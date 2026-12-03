@@ -1,5 +1,6 @@
 """Tests for UnifiedConceptLM: multi-scale context, target-weighted EM, selective morphogenesis, and parity."""
 import unittest
+import json
 import numpy as np
 
 from acan.lm.concept_lm import from_checkpoint_arrays
@@ -30,6 +31,19 @@ def _make_contextual_corpus(n_docs=180, seed=7):
         doc += [5, ent, 0]
         docs.append(np.array(doc, dtype=np.int64))
     return np.concatenate(docs)
+
+
+def _make_remote_cue_corpus(n_docs=80, seed=3):
+    """Documents where a unique local cue (11, 12) recurs far from its first occurrence and the same entity
+    follows it both times: only an exact episodic cue table can recall the second one."""
+    rng = np.random.default_rng(seed)
+    docs = []
+    for _ in range(n_docs):
+        ent = int(rng.integers(16, 24))
+        fill_a = list(rng.integers(3, 10, size=24))
+        fill_b = list(rng.integers(3, 10, size=24))
+        docs.append(np.array([0, 1] + fill_a + [11, 12, ent] + fill_b + [11, 12, ent, 0], np.int64))
+    return docs
 
 
 class UnifiedConceptLMTests(unittest.TestCase):
@@ -147,6 +161,9 @@ class UnifiedConceptLMTests(unittest.TestCase):
         from acan.lm.queue_options import validate_options
         opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'))
         self.assertEqual(opts['concept_growth_kinds'], ['concetti', 'strato'])
+        self.assertTrue(opts['concept_receptive_growth'])
+        self.assertFalse(validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
+                                               concept_receptive_growth=False))['concept_receptive_growth'])
 
         stream = _make_contextual_corpus(n_docs=180, seed=21)
         val = _make_contextual_corpus(n_docs=40, seed=22)
@@ -509,6 +526,161 @@ class UnifiedConceptLMTests(unittest.TestCase):
             ))
             self.assertIn(f"{len(pieces[-1]):,} token", summary_html)
             self.assertNotIn('gara', summary_html.lower())
+
+
+    def test_receptive_morphogenesis_discovers_temporal_scales_from_data(self):
+        """A data-driven queue starts with zero EMAs and no past lags, then discovers both from held-out NLL."""
+        train = _make_contextual_corpus(n_docs=180, seed=10)
+        val = _make_contextual_corpus(n_docs=60, seed=99)
+        model = UnifiedConceptLM.for_queue(vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+                                           growth=True, start=dict(dim=8, concepts=6), seed=0)
+        self.assertEqual(model.lag_offsets, (0,), 'Adaptive encoder must start with the immediate symbol only')
+        self.assertEqual(model.decays, (), 'Adaptive encoder must start with zero temporal EMA traces')
+        self.assertTrue(model.receptive_growth)
+
+        model.fit(train, val_ids=val, em_iters=3, growth_rounds=4)
+
+        self.assertGreaterEqual(len(model.encoder.lag_offsets), 2, 'Morphogenesis must discover past lag positions')
+        self.assertGreaterEqual(len(model.encoder.decays), 1, 'Morphogenesis must discover temporal EMA scales')
+        for lam in model.encoder.decays:
+            self.assertGreater(lam, 0.0)
+            self.assertLess(lam, 1.0)
+        events = {h.get('event') for h in model.growth_history}
+        self.assertIn('grow_lag', events)
+        self.assertIn('grow_ema', events)
+        self.assertTrue(all('val_nll' in h for h in model.growth_history),
+                        'Every accepted growth event must record the held-out NLL it improved')
+
+        val_nll = float(-model.logp(val).mean())
+        unigram_nll = float(-np.log(np.maximum(model.unigram[val], 1e-300)).mean())
+        self.assertLess(val_nll, unigram_nll - 1.0, 'Discovered receptive fields must beat the unigram baseline')
+
+        reloaded = from_checkpoint_arrays(model.arrays())
+        self.assertEqual(tuple(reloaded.encoder.lag_offsets), tuple(model.encoder.lag_offsets))
+        self.assertEqual(tuple(reloaded.encoder.decays), tuple(model.encoder.decays))
+        np.testing.assert_allclose(model.logp(val), reloaded.logp(val), rtol=1e-10, atol=1e-10)
+
+    def test_episodic_cue_memory_recalls_remote_event_exactly(self):
+        """Temporal EMAs summarize the past; only the separate episodic cue table recalls a specific remote event."""
+        docs = _make_remote_cue_corpus(80, seed=3)
+        train, held = docs[:60], docs[60:]
+        tr, va = np.concatenate(train), np.concatenate(held)
+
+        def make(cache, decays):
+            return UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, decays=decays, start_concepts=6,
+                                    max_concepts=16, max_levels=1, use_cache=cache, seed=0)
+
+        episodic = make(True, ())
+        plain = make(False, ())
+        ema_only = make(False, (0.5, 0.85, 0.98))
+        for model in (episodic, plain, ema_only):
+            model.fit(tr, val_ids=va, em_iters=3, growth_rounds=2)
+
+        self.assertEqual(episodic.encoder.decays, (), 'This probe isolates episodic memory from temporal EMAs')
+        self.assertGreater(episodic.cache_mix, 0.0, 'The cue memory must be calibrated on when it helps')
+
+        def score(model):
+            probs, ranks = [], []
+            for doc in held:
+                prompt = [int(t) for t in doc[:-2]]
+                entity = int(doc[-2])
+                p = model.distribution(prompt)
+                probs.append(float(p[entity]))
+                ranks.append(int(np.where(np.argsort(-p) == entity)[0][0]) + 1)
+            return float(np.mean(probs)), float(np.mean(ranks))
+
+        p_epi, rank_epi = score(episodic)
+        p_plain, rank_plain = score(plain)
+        p_ema, rank_ema = score(ema_only)
+        self.assertGreater(p_epi, 1.5 * max(p_plain, p_ema),
+                           f'Exact cue recall must beat both baselines: {p_epi} vs {p_plain}/{p_ema}')
+        self.assertLessEqual(rank_epi, 2.0, f'The recalled entity must be ranked first: {rank_epi}')
+        self.assertGreater(rank_ema, 2.0, 'Temporal EMAs alone must not guarantee exact remote recall')
+        self.assertGreater(rank_plain, 2.0)
+
+        # Bulk target probabilities and the streaming cursor share the same episodic table.
+        doc = np.asarray(held[0])
+        bulk = episodic.targets(doc)
+        cur = episodic.cursor(())
+        streamed = []
+        for tok in doc[1:]:
+            streamed.append(float(cur.distribution()[int(tok)]))
+            cur.observe(int(tok), remember=True)
+        np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-6, atol=1e-6)
+
+
+    def test_receptive_growth_is_independent_of_structural_kinds(self):
+        """Legacy queue options (only concept/layer splits) must not switch off lag/EMA discovery."""
+        train = _make_contextual_corpus(n_docs=180, seed=10)
+        val = _make_contextual_corpus(n_docs=60, seed=99)
+        model = UnifiedConceptLM.for_queue(vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+                                           growth=True, start=dict(dim=8, concepts=6), seed=0)
+        model.kinds_allowed = {'concetti', 'strato'}      # the historical queue default
+        self.assertTrue(model.receptive_growth)
+        model.fit(train, val_ids=val, em_iters=3, growth_rounds=2)
+        self.assertGreaterEqual(len(model.encoder.lag_offsets), 2,
+                                'Structural-only kinds must not freeze the encoder at lag 0')
+        self.assertGreaterEqual(len(model.encoder.decays), 1,
+                                'Structural-only kinds must not switch off temporal EMA discovery')
+        val_nll = float(-model.logp(val).mean())
+        unigram_nll = float(-np.log(np.maximum(model.unigram[val], 1e-300)).mean())
+        self.assertLess(val_nll, unigram_nll - 1.0)
+
+    def test_receptive_growth_option_can_disable_channels(self):
+        """The dedicated option still lets a queue stay with the immediate symbol only."""
+        train = _make_contextual_corpus(n_docs=120, seed=1)
+        model = UnifiedConceptLM.for_queue(vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+                                           growth=True, start=dict(dim=8, concepts=6), seed=0)
+        model.receptive_growth = False
+        model.fit(train, em_iters=2, growth_rounds=1)
+        self.assertEqual(model.encoder.lag_offsets, (0,))
+        self.assertEqual(model.encoder.decays, ())
+
+
+        """Explicit lags/decays stay exactly as requested: autonomous discovery only runs on data-driven queues."""
+        train = _make_contextual_corpus(n_docs=120, seed=1)
+        model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
+                                 start_concepts=8, max_concepts=32, max_levels=2, seed=0)
+        self.assertFalse(model.receptive_growth)
+        model.fit(train, em_iters=2, growth_rounds=2)
+        self.assertEqual(model.encoder.lag_offsets, (0, 1, 2))
+        self.assertEqual(tuple(model.encoder.decays), (0.5, 0.85, 0.98))
+
+    def test_version3_checkpoint_still_loads_exactly(self):
+        """A VERSION 3 checkpoint (fixed lags/decays, legacy state-cosine cache) reloads with identical logp."""
+        train = _make_contextual_corpus(n_docs=120, seed=4)
+        val = _make_contextual_corpus(n_docs=40, seed=5)
+        model = UnifiedConceptLM(vocabulary=24, eos=0, embed_dim=8, lags=3, decays=(0.5, 0.85, 0.98),
+                                 start_concepts=6, max_concepts=24, max_levels=2, seed=0)
+        model.fit(train, val_ids=val, em_iters=3, growth_rounds=2)
+        # Reproduce the VERSION 3 state: no adaptive context spans, legacy episodic cache, legacy EMA gate.
+        model.ctx_orders = []
+        model.cache_mix = 0.0
+        model._episodic_mode = 'legacy_ctx'
+        expected = model.logp(val)
+
+        arrays = dict(model.arrays())
+        cfg = json.loads(bytes(arrays['unified_lm.config']).decode('utf-8'))
+        cfg['version'] = 3
+        for key in ('lag_offsets', 'receptive_growth', 'episodic_mode', 'cache_mix', 'n_ctx'):
+            cfg.pop(key, None)
+        arrays = {key: value for key, value in arrays.items() if not key.startswith('unified_lm.ctx.')}
+        arrays['unified_lm.config'] = np.frombuffer(json.dumps(cfg).encode('utf-8'), np.uint8)
+
+        reloaded = from_checkpoint_arrays(arrays)
+        self.assertEqual(reloaded._episodic_mode, 'legacy_ctx')
+        self.assertFalse(reloaded.receptive_growth)
+        self.assertEqual(reloaded.encoder.lag_offsets, (0, 1, 2))
+        self.assertEqual(tuple(reloaded.encoder.decays), (0.5, 0.85, 0.98))
+        np.testing.assert_allclose(expected, reloaded.logp(val), rtol=1e-10, atol=1e-10)
+
+
+    def test_lexical_capacity_scales_with_budget(self):
+        """The local lexical memory uses the queue budget instead of a fixed tiny cap."""
+        model = UnifiedConceptLM.for_queue(vocabulary=32000, eos=0, budget=1 << 30, growth=True, seed=0)
+        model._ensure_lex_layers()
+        self.assertTrue(model.lex_layers)
+        self.assertGreaterEqual(model.lex_layers[0].max_contexts, 524288)
 
 
 if __name__ == '__main__':
