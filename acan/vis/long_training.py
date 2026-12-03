@@ -30,8 +30,8 @@ STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara
           'interrupted': 'interrotto (riprende da solo se previsto)'}
 QUEUE_NAME = 'Modello tabellare'
 TABULAR_CONTEXTS = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-TABULAR_DIMS = (8, 16, 32, 64, 128, 256, 512, 1024)
-TABULAR_SEGMENTS = (8, 16, 32, 64, 128, 256, 512, 1024)
+TABULAR_DIMS = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+TABULAR_SEGMENTS = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 
 
 def profile(cuda, size=None):
