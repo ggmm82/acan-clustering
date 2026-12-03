@@ -28,23 +28,21 @@ def backend(*args, **kwargs):
 STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara i token', 'running': 'sta imparando',
           'pausing': 'si sta fermando', 'paused': 'in pausa', 'completed': 'appreso', 'failed': 'errore',
           'interrupted': 'interrotto (riprende da solo se previsto)'}
-QUEUE_NAME = 'Modello a concetti'
-WIDTH_CAPS = [dict(label='Automatica (8 canali: 128 colonne con base 16)', value=0),
-              dict(label='128 colonne', value=128),
-              dict(label='160 colonne (10 canali con base 16)', value=160),
-              dict(label='192 colonne (12 canali con base 16)', value=192),
-              dict(label='256 colonne (16 canali con base 16)', value=256)]
+QUEUE_NAME = 'Modello tabellare'
+TABULAR_CONTEXTS = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+TABULAR_DIMS = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+TABULAR_SEGMENTS = (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 
 
 def profile(cuda, size=None):
-    """The settings of the concept language model: a hierarchical graph of concepts, abstractions and sub-concepts.
+    """The settings of the tabular language model: text windows as rows, next-token prediction.
     ``size`` is accepted for earlier callers and ignored."""
-    return dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
+    return dict(protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
-                chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
-                concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
-                concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
-                concept_growth_kinds=['concetti', 'strato'], concept_receptive_growth=True)
+                chat_probes=True, auto_resume=True, sequence_length=256,
+                tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_max_rows=200_000,
+                tabular_decode_temperature=1.0)
 
 
 def reading(progress):
@@ -472,7 +470,30 @@ def context_panel(shape, config):
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
 
+def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
+    """The main real-time numbers of the pure tabular model."""
+    step = progress.get('step', 0)
+    nll = progress.get('validation_nll')
+    before = progress.get('baseline_nll')
+    perplexity = math.exp(nll) if nll is not None and nll < 700 else None
+    size = (progress.get('network') or {}).get('bytes') or progress.get('statistics_bytes')
+    return html.Div([dbc.Row([
+        _tile('Avanzamento', 'finito' if status == 'completed' else f'passo {step:,}',
+              f"{progress.get('tokens_trained', 0):,} token letti · il modello è pronto dopo il primo passo"),
+        _tile('Errore su testo mai visto', '—' if nll is None else f'{nll:.3f}',
+              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),
+        _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
+              'fra quanti token il modello esita in media, sul testo mai visto'),
+        _tile('Dimensione del modello', _bytes(size) if size else '—',
+              'il file del modello' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
+        _tile('Modello', 'tabellare puro',
+              'una riga per posizione: predice il vettore del prossimo token e lo decodifica con gli embedding'),
+    ])])
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
+    if progress.get('tabular_next'):
+        return _tabular_summary(progress, config, checkpoint_bytes, status)
 
 
     """The main real-time numbers of the unified concept model, as tiles: progress, ETA, speed, live validation NLL, perplexity, concepts, layers, size."""
@@ -582,6 +603,10 @@ def _adaptation_summary(event):
 def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
+    if progress.get('tabular_next'):
+        return html.Div([html.P('Il modello tabellare non ha un grafo di concetti: ogni posizione è una riga che predice '
+                                'il vettore del prossimo token, e la decodifica sceglie il token più vicino fra gli embedding.',
+                                className='text-muted')])
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
@@ -984,47 +1009,45 @@ layout = html.Div([
          dbc.Label('Domande di prova (una per riga, al massimo 6; vuoto = domande predefinite in italiano e inglese)'),
          dbc.Textarea(id='lm-long-questions', rows=3, placeholder='Ciao! Chi sei?\nQual è la capitale della Francia?'),
          dbc.Accordion([dbc.AccordionItem([
+             dbc.Label('Modello generativo'),
+             dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
+                          options=[dict(label='Tabellare puro (unico modello per i nuovi progetti)', value='tabular-next')]),
+             html.Small("Le righe del testo diventano una tabella per posizione; il modello predice il vettore semantico del "
+                        "prossimo token. I progetti già salvati con il vecchio modello restano leggibili.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
              html.Small("Un passo elabora un pezzo di testo suddiviso in blocchi sequenziali bilanciati, accumulando statistiche sufficienti estensive senza rileggere daccapo i testi già visti. "
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
-             dbc.Checkbox(id='lm-long-growth', value=True, label='Adattamento automatico del grafo di concetti e dei livelli residui'),
-             html.Small("Come nel modello tabulare, non c'è alcun numero di concetti o di strati da fissare a mano: il modello parte compatto "
-                        "(contesto immediato minimo, nessuna scala temporale predefinita, 16 concetti iniziali) e adatta automaticamente la struttura "
-                        "lungo la lettura di ciascun pezzo — scoprendo i lag locali e le persistenze EMA utili, potando i canali ridondanti, "
-                        "dividendo selettivamente i concetti ad alto errore predittivo lungo l'asse di varianza del target, "
-                        "fondendo quelli ridondanti e aggiungendo livelli residui quando la validazione fuori campione migliora di oltre un errore standard.",
-                        className='text-muted d-block mb-2'),
              dbc.Row([
-                 dbc.Col([dbc.Label('Larghezza iniziale (base per token)'),
-                          dcc.Dropdown(id='lm-long-start-dim', clearable=False, value=0,
-                                       options=[dict(label='Automatica (16)', value=0),
-                                                dict(label='16 colonne', value=16),
-                                                dict(label='32 colonne (più capacità)', value=32)]),
-                          html.Small('Fissa alla creazione: il contesto cresce di questa larghezza per ogni lag/EMA scoperto. '
-                                     '32 richiede un nuovo progetto.', className='text-muted d-block')], md=6),
-                 dbc.Col([dbc.Label('Larghezza massima del contesto'),
-                          dcc.Dropdown(id='lm-long-max-dim', clearable=False, value=0, options=WIDTH_CAPS),
-                          html.Small('Tetto delle nuove crescite: il modello si ferma qui anche se un canale aiuterebbe. '
-                                     '0 = 8 canali. Il valore è in colonne; con base 32 i canali sono metà.', className='text-muted d-block')], md=6),
+                 dbc.Col([dbc.Label('Contesto (token)'),
+                          dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
+                                       options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
+                          html.Small('Quanti token a sinistra entrano nella riga: fino a 1M, con costo proporzionale.', className='text-muted d-block')], md=4),
+                 dbc.Col([dbc.Label('Dimensione embedding'),
+                          dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
+                                       options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
+                          html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
+                 dbc.Col([dbc.Label('Segmenti di contesto'),
+                          dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
+                                       options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
+                          html.Small('Quante scale del passato la riga riassume.', className='text-muted d-block')], md=4),
              ], className='mb-2'),
-             # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
-             html.Div([
-                 dbc.Input(id='lm-long-start-layers', type='number', value=0),
-                 dbc.Input(id='lm-long-start-heads', type='number', value=0),
-                 dbc.Input(id='lm-long-start-concepts', type='number', value=0),
-                 dbc.Input(id='lm-long-max-layers', type='number', value=0),
-                 dbc.Input(id='lm-long-max-heads', type='number', value=0),
-                 dbc.Input(id='lm-long-max-concepts', type='number', value=0),
-                 dbc.Input(id='lm-long-split-usage', type='number', value=0),
-                 dbc.Input(id='lm-long-layer-usage', type='number', value=0),
-             ], style={'display': 'none'}),
+             dbc.Row([
+                 dbc.Col([dbc.Label('Concetti massimi'),
+                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
+                          html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
+                 dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
+                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
+                          html.Small('Limite per le prove rapide; 0 usa tutto il testo.', className='text-muted d-block')], md=3),
+                 dbc.Col([dbc.Label('Righe di addestramento (0 = tutte)'),
+                          dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=50000000),
+                          html.Small('Posizioni campionate dal contesto: poche centinaia di migliaia bastano per pochi GB.', className='text-muted d-block')], md=3),
+                 dbc.Col([dbc.Label('Temperatura di decodifica'),
+                          dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
+                          html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
+             ], className='mb-2'),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
-         # Earlier controls kept for the callbacks they feed: a concept model has no size, no passes and no piece length to choose.
-         html.Div([dcc.Dropdown(id='lm-long-model', value='micro', options=[dict(label='micro', value='micro')]),
-                   dbc.Input(id='lm-long-passes', type='number', value=1), dbc.Input(id='lm-long-length', type='number', value=256)],
-                  style={'display': 'none'}),
          dbc.Button('Crea la coda e avvia', id='lm-long-start', color='primary', className='mt-2'),
          html.Div(id='lm-long-start-status', role='status', className='small mt-1'), folding=True),
     step(3, 'Segui la coda',
@@ -1037,41 +1060,10 @@ layout = html.Div([
          html.Div(id='lm-long-queue-view'),
          html.Div(id='lm-long-queue-status', role='status', className='small'),
          dbc.Accordion([dbc.AccordionItem([
-             html.Small("Si possono cambiare anche mentre la coda impara: valgono dal prossimo passo del testo in corso e per i testi "
-                        "successivi. Disattivando un operatore si sospendono nuovi split o nuovi livelli senza perdere la struttura già appresa.",
-                        className='text-muted d-block mb-2'),
-             dbc.Checkbox(id='lm-growth-on', value=True, label='Adatta automaticamente concetti e livelli residui con i dati', className='mb-1'),
-             dbc.Checkbox(id='lm-growth-receptive', value=True,
-                          label='Scopri dal testo i lag locali e le scale temporali EMA (contesto passato)', className='mb-1'),
-             dbc.Checklist(id='lm-growth-kinds', inline=True, className='mb-2', value=['concetti', 'strato'],
-                           options=[dict(label='split selettivo concetti', value='concetti'),
-                                    dict(label='nuovo livello residuo', value='strato')]),
-             dbc.Row([dbc.Col([dbc.Label('Tetto di larghezza mentre impara'),
-                               dcc.Dropdown(id='lm-growth-max-dim', clearable=False, value=0, options=WIDTH_CAPS),
-                               html.Small('Cambia solo il tetto delle nuove crescite, non la larghezza già appresa. '
-                                          '0 = 8 canali; il valore è in colonne.', className='text-muted d-block')], md=6)]),
-             html.Div([
-                 dbc.Input(id='lm-growth-max-layers', type='number', value=0),
-                 dbc.Input(id='lm-growth-max-heads', type='number', value=0),
-                 dbc.Input(id='lm-growth-max-concepts', type='number', value=0),
-                 dbc.Input(id='lm-growth-split-usage', type='number', value=0),
-                 dbc.Input(id='lm-growth-layer-usage', type='number', value=0),
-             ], style={'display': 'none'}),
-             dbc.Button('Applica alla coda', id='lm-growth-apply', size='sm', color='primary'),
-             html.Div(id='lm-growth-status', role='status', className='small mt-1'), dcc.Store(id='lm-growth-queue'),
-         ], title='Adattamento automatico della struttura (si cambia mentre impara)')], start_collapsed=True, className='my-2'),
-         dbc.Accordion([dbc.AccordionItem([
              dbc.Row([dbc.Col(dcc.Dropdown(id='lm-long-add-corpus', placeholder='Un testo già preparato'), md=8),
                       dbc.Col(dbc.Button('Aggiungi in fondo alla coda', id='lm-long-add', outline=True, color='primary'), md=4)], className='mb-2'),
-             dbc.Checkbox(id='lm-long-add-growth', value=True, label='Continua a far crescere il grafo di concetti sul nuovo testo', className='small mb-1'),
-             html.Div([
-                 dbc.Input(id='lm-long-add-max-dim', type='number', value=0),
-                 dbc.Input(id='lm-long-add-max-layers', type='number', value=0),
-                 dbc.Input(id='lm-long-add-max-heads', type='number', value=0),
-                 dbc.Input(id='lm-long-add-max-concepts', type='number', value=0),
-             ], style={'display': 'none'}),
              html.Small(f'Oppure un documento dal computer ({FORMATS}): viene caricato, convertito in testo e aggiunto in fondo alla coda scelta. '
-                        'Usa il vocabolario della coda, imparato all\'avvio, e continua ad accrescere i concetti automaticamente dai dati.', className='text-muted d-block'),
+                        'Usa il vocabolario della coda, imparato all\'avvio.', className='text-muted d-block'),
              html.Div(id='lm-long-file-upload'), html.Div(id='lm-long-upload-status', role='status', className='small'),
              dcc.Store(id='lm-long-upload-state'),
          ], title='Aggiungi un testo alla coda')], start_collapsed=True, className='my-2'),
@@ -1240,19 +1232,18 @@ def register(app):
         except ValueError as exc:
             return dbc.Alert(str(exc), color='warning')
 
-    @app.callback(Output('lm-long-corpora', 'options'), Output('lm-long-add-corpus', 'options'), Output('lm-long-model', 'options'),
-                  Output('lm-long-queue', 'options'), Output('lm-long-queue', 'value'), Output('lm-long-model', 'value'),
-                  Input('lm-state', 'data'), State('lm-long-queue', 'value'), State('lm-long-model', 'value'))
-    def queue_options(state, current, size=None):
+    @app.callback(Output('lm-long-corpora', 'options'), Output('lm-long-add-corpus', 'options'),
+                  Output('lm-long-queue', 'options'), Output('lm-long-queue', 'value'),
+                  Input('lm-state', 'data'), State('lm-long-queue', 'value'))
+    def queue_options(state, current):
         if not state:
-            return [], [], [], [], None, size or 'micro'
+            return [], [], [], None
         corpora = [dict(label=f"{item['name']} ({item['received']/1048576:,.1f} MB)", value=item['id'])
                    for item in state.get('corpora', []) if item['status'] == 'ready']
-        models = [dict(label='micro', value='micro')]           # no size to choose: the network grows with the text
         found = queues(state.get('jobs', []))
         options = [dict(label=f"{items[0]['config']['name'].split(' · ')[0]} · {len(items)} testi · #{key[:4]}", value=key) for key, items in found.items()]
         value = current if current in found else (options[0]['value'] if options else None)
-        return corpora, corpora, models, options, value, 'micro'
+        return corpora, corpora, options, value
 
     @app.callback(Output('lm-long-queue-view', 'children'), Input('lm-state', 'data'), Input('lm-long-queue', 'value'))
     def queue_view(state, queue):
@@ -1268,34 +1259,24 @@ def register(app):
     @app.callback(Output('lm-long-start-status', 'children'), Output('lm-long-queue', 'value', allow_duplicate=True),
                   Output('lm-active-job', 'data', allow_duplicate=True),
                   Input('lm-long-start', 'n_clicks'), State('lm-workspace', 'data'), State('lm-long-corpora', 'value'),
-                  State('lm-long-model', 'value'), State('lm-long-passes', 'value'), State('lm-long-save', 'value'),
-                  State('lm-long-milestone', 'value'), State('lm-long-questions', 'value'), State('lm-state', 'data'),
-                  State('lm-long-length', 'value'), State('lm-long-growth', 'value'),
-                  State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
-                  State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
-                  State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'), prevent_initial_call=True)
-    def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
-              max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
-              split_usage=80, layer_usage=50):
+                  State('lm-long-save', 'value'), State('lm-long-milestone', 'value'), State('lm-long-questions', 'value'),
+                  State('lm-state', 'data'), State('lm-long-tabular-context', 'value'), State('lm-long-tabular-dim', 'value'),
+                  State('lm-long-tabular-segments', 'value'), State('lm-long-tabular-concepts', 'value'),
+                  State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-max-rows', 'value'),
+                  State('lm-long-tabular-temperature', 'value'),
+                  State('lm-long-architecture', 'value'), prevent_initial_call=True)
+    def start(clicks, workspace, corpora, save, milestone, questions, state, context=1_048_576, start_dim=32, segments=32,
+              max_concepts=4096, max_tokens=0, max_rows=200000, temperature=1.0, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
-                        milestone_steps=int(milestone or 0), concept_network_growth=bool(growth),
-                        concept_max_dim=max(0, int(max_dim or 0)),
-                        concept_max_layers=max(0, int(max_layers or 0)),
-                        concept_max_heads=max(0, int(max_heads or 0)),
-                        concept_max_concepts=max(0, int(max_concepts or 0)),
-                        concept_start_dim=max(0, int(start_dim or 0)),
-                        concept_start_layers=max(0, int(start_layers or 0)),
-                        concept_start_heads=max(0, int(start_heads or 0)),
-                        concept_start_concepts=max(0, int(start_concepts or 0)),
-                        concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None
-                                                                else profile(cuda)['concept_split_usage']))),
-                        concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None
-                                                                else profile(cuda)['concept_layer_usage']))),
+                        architecture=architecture or 'tabular-next', milestone_steps=int(milestone or 0),
+                        tabular_context=int(context or 1_048_576), tabular_start_dim=int(start_dim or 32),
+                        tabular_feature_segments=int(segments or 32), tabular_max_concepts=int(max_concepts or 4096),
+                        tabular_max_tokens=int(max_tokens or 0), tabular_max_rows=int(max_rows or 0),
+                        tabular_decode_temperature=float(temperature or 1.0),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)
@@ -1306,12 +1287,8 @@ def register(app):
     @app.callback(Output('lm-long-queue-status', 'children'), Output('lm-active-job', 'data', allow_duplicate=True),
                   Input('lm-long-add', 'n_clicks'), Input('lm-long-pause', 'n_clicks'), Input('lm-long-resume', 'n_clicks'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-long-add-corpus', 'value'),
-                  State('lm-state', 'data'), State('lm-long-add-growth', 'value'),
-                  State('lm-long-add-max-dim', 'value'), State('lm-long-add-max-layers', 'value'),
-                  State('lm-long-add-max-heads', 'value'), State('lm-long-add-max-concepts', 'value'),
-                  prevent_initial_call=True)
-    def queue_action(add, pause, resume, workspace, queue, corpus, state,
-                     add_growth=None, max_dim=None, max_layers=None, max_heads=None, max_concepts=None):
+                  State('lm-state', 'data'), prevent_initial_call=True)
+    def queue_action(add, pause, resume, workspace, queue, corpus, state):
         items = queues((state or {}).get('jobs', [])).get(queue)
         try:
             if not items:
@@ -1319,14 +1296,7 @@ def register(app):
             if dash.ctx.triggered_id == 'lm-long-add':
                 if not corpus:
                     raise ValueError('Scegli il testo da aggiungere.')
-                payload = dict(corpus_id=corpus)
-                if add_growth is not None:
-                    payload['concept_network_growth'] = bool(add_growth)
-                for key, val in (('concept_max_dim', max_dim), ('concept_max_layers', max_layers),
-                                 ('concept_max_heads', max_heads), ('concept_max_concepts', max_concepts)):
-                    if val is not None:
-                        payload[key] = max(0, int(val or 0))
-                job = backend(workspace, f'/queues/{queue}/add', 'POST', payload)
+                job = backend(workspace, f'/queues/{queue}/add', 'POST', dict(corpus_id=corpus))
                 return f"Aggiunto come testo {job['config']['series']['order']+1}.", dash.no_update
             job = current_item(items)
             if dash.ctx.triggered_id == 'lm-long-pause':
@@ -1337,75 +1307,18 @@ def register(app):
         except ValueError as exc:
             return dbc.Alert(str(exc), color='warning'), dash.no_update
 
-    @app.callback(Output('lm-growth-on', 'value'), Output('lm-growth-receptive', 'value'), Output('lm-growth-kinds', 'value'), Output('lm-growth-max-dim', 'value'),
-                  Output('lm-growth-max-layers', 'value'), Output('lm-growth-max-heads', 'value'), Output('lm-growth-max-concepts', 'value'),
-                  Output('lm-growth-split-usage', 'value'), Output('lm-growth-layer-usage', 'value'), Output('lm-growth-queue', 'data'),
-                  Input('lm-long-queue', 'value'), Input('lm-growth-status', 'children'), State('lm-state', 'data'),
-                  State('lm-growth-queue', 'data'))
-    def growth_options(queue, applied, state, filled):
-        # The options as the queue has them, when another queue is chosen or after applying: not at every refresh of
-        # the page, which would undo what is being edited.
-        if queue == filled and dash.ctx.triggered_id == 'lm-long-queue':
-            return (dash.no_update,) * 10
-        items = queues((state or {}).get('jobs', [])).get(queue) or []
-        if not items:
-            return (dash.no_update,) * 10
-        config = current_item(items)['config']
-        if dash.ctx.triggered_id == 'lm-growth-status':          # just applied: the state of the page may be a refresh behind
-            return (dash.no_update,) * 9 + (queue,)
-        return (bool(config.get('concept_network_growth', True)),
-                bool(config.get('concept_receptive_growth', True)),
-                list(config.get('concept_growth_kinds') or ['concetti', 'strato']),
-                *[int(config.get(key) or 0) for key in ('concept_max_dim', 'concept_max_layers', 'concept_max_heads', 'concept_max_concepts')],
-                int(config.get('concept_split_usage') or 0), int(config.get('concept_layer_usage') or 0), queue)
-
-    @app.callback(Output('lm-growth-status', 'children'), Input('lm-growth-apply', 'n_clicks'),
-                  State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-growth-on', 'value'),
-                  State('lm-growth-receptive', 'value'),
-                  State('lm-growth-kinds', 'value'), State('lm-growth-max-dim', 'value'), State('lm-growth-max-layers', 'value'),
-                  State('lm-growth-max-heads', 'value'), State('lm-growth-max-concepts', 'value'), State('lm-growth-split-usage', 'value'),
-                  State('lm-growth-layer-usage', 'value'), prevent_initial_call=True)
-    def apply_growth(clicks, workspace, queue, grows, receptive, kinds, max_dim, max_layers, max_heads, max_concepts, split_usage=0, layer_usage=0):
-        try:
-            if not queue:
-                raise ValueError('Scegli prima una coda.')
-            payload = dict(concept_network_growth=bool(grows), concept_receptive_growth=bool(receptive),
-                           concept_growth_kinds=list(kinds or []),
-                           concept_max_dim=max(0, int(max_dim or 0)), concept_max_layers=max(0, int(max_layers or 0)),
-                           concept_max_heads=max(0, int(max_heads or 0)), concept_max_concepts=max(0, int(max_concepts or 0)),
-                           concept_split_usage=max(0, min(100, int(split_usage if split_usage is not None
-                                                                   else profile(False)['concept_split_usage']))),
-                           concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None
-                                                                   else profile(False)['concept_layer_usage']))))
-            result = backend(workspace, f'/queues/{queue}/growth', 'POST', payload)
-            texts = '1 testo' if result['changed'] == 1 else f"{result['changed']} testi"
-            return (f"Applicato a {texts} della coda: vale dal prossimo pezzo." if result['changed']
-                    else 'La coda ha già finito tutti i testi: niente da cambiare.')
-        except ValueError as exc:
-            return dbc.Alert(str(exc), color='warning', className='small py-2')
 
     @app.callback(Output('lm-long-queue-status', 'children', allow_duplicate=True), Input('lm-long-upload-state', 'data'),
                   State('lm-workspace', 'data'), State('lm-long-queue', 'value'), State('lm-state', 'data'),
-                  State('lm-long-add-growth', 'value'),
-                  State('lm-long-add-max-dim', 'value'), State('lm-long-add-max-layers', 'value'),
-                  State('lm-long-add-max-heads', 'value'), State('lm-long-add-max-concepts', 'value'),
                   prevent_initial_call=True)
-    def add_uploaded(uploaded, workspace, queue, state,
-                     add_growth=None, max_dim=None, max_layers=None, max_heads=None, max_concepts=None):
+    def add_uploaded(uploaded, workspace, queue, state):
         """A document just uploaded from the queue section goes to the end of the chosen queue."""
         try:
             if not uploaded or not uploaded.get('id'):
                 raise ValueError('Caricamento non riuscito.')
             if not queues((state or {}).get('jobs', [])).get(queue):
                 raise ValueError(f"«{uploaded.get('name', 'Il documento')}» è caricato: scegli una coda e aggiungilo dal menu qui sopra.")
-            payload = dict(corpus_id=uploaded['id'])
-            if add_growth is not None:
-                payload['concept_network_growth'] = bool(add_growth)
-            for key, val in (('concept_max_dim', max_dim), ('concept_max_layers', max_layers),
-                             ('concept_max_heads', max_heads), ('concept_max_concepts', max_concepts)):
-                if val is not None:
-                    payload[key] = max(0, int(val or 0))
-            job = backend(workspace, f'/queues/{queue}/add', 'POST', payload)
+            job = backend(workspace, f'/queues/{queue}/add', 'POST', dict(corpus_id=uploaded['id']))
             return f"«{uploaded.get('name', 'Documento')}» aggiunto come testo {job['config']['series']['order']+1} della coda."
         except ValueError as exc:
             return dbc.Alert(str(exc), color='warning')
@@ -1415,11 +1328,6 @@ def register(app):
     def chart(clicks, queue, state):
         job = current_item(queues((state or {}).get('jobs', [])).get(queue) or [])
         return job['id'] if job else dash.no_update
-
-    @app.callback(Output('lm-long-size-info', 'children'), Input('lm-long-model', 'value'))
-    def size_info(size):
-        return ("Non c'è una dimensione da scegliere: la rete a concetti parte piccola e cresce con il testo che legge, "
-                "quando la validazione dice che una rete più grande prevede meglio. Legge il documento attraverso i suoi concetti, a qualunque distanza.")
 
     @app.callback(Output('lm-guide', 'children'), Input('lm-state', 'data'), Input('lm-long-builds', 'data'))
     def show_guide(state, builds):
