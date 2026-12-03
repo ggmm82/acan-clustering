@@ -291,8 +291,8 @@ class WindowFeatureEncoder:
     """
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, group_vocab=None,
-                 ngram_vocab=None, segments=16, segment_token_vocab=None,
-                 segment_group_vocab=None, eos=0, window=1_000_000):
+                 ngram_vocab=None, segments=32, segment_token_vocab=None,
+                 segment_group_vocab=None, eos=0, window=1_048_576):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.groups = None if groups is None else np.asarray(groups, np.int64)

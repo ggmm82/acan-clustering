@@ -1,5 +1,7 @@
 # ACAN 12 · Modello tabellare del testo
 
+Versione **12.2.0**.
+
 > Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): una riga per posizione, predizione del vettore semantico del prossimo token e decodifica con gli embedding. Il modello a concetti descritto sotto resta per i progetti e i checkpoint esistenti.
 
 ## Matematica
@@ -155,11 +157,11 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 | Parametro | Default | Intervallo | Cosa cambia |
 |---|---|---|---|
 | `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
-| `tabular_start_dim` | 32 | 0 (automatico) o 4…1024 | coordinate dell'embedding e del target semantico |
-| `tabular_feature_segments` | 32 | 2…1024 | segmenti in cui la riga riassume il passato |
-| `tabular_max_concepts` | 4.096 | 2…65.536 | celle del `ConceptModel` per posizione |
-| `tabular_max_tokens` | 0 | 0…50.000.000 | token usati nel fit; 0 = tutto il testo |
-| `tabular_max_rows` | 200.000 | 0…10.000.000 | posizioni campionate per il fit; 0 = tutte |
+| `tabular_start_dim` | 32 | 0 (automatico) o 4…4.096 | coordinate dell'embedding e del target semantico |
+| `tabular_feature_segments` | 32 | 2…4.096 | segmenti in cui la riga riassume il passato |
+| `tabular_max_concepts` | 4.096 | 2…1.048.576 | celle del `ConceptModel` per posizione |
+| `tabular_max_tokens` | 0 | 0…1.000.000.000 | token usati nel fit; 0 = tutto il testo |
+| `tabular_max_rows` | 200.000 | 0…50.000.000 | posizioni campionate per il fit; 0 = tutte |
 | `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
 
 Con un contesto da 1M il trainer non materializza tutte le posizioni: `features_document` accetta le posizioni da calcolare e `tabular_max_rows` campiona le righe (default 200.000), mentre la generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nel numero di righe campionate, non quadratico nel contesto.

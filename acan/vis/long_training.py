@@ -30,8 +30,8 @@ STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara
           'interrupted': 'interrotto (riprende da solo se previsto)'}
 QUEUE_NAME = 'Modello tabellare'
 TABULAR_CONTEXTS = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-TABULAR_DIMS = (8, 16, 32, 64, 128)
-TABULAR_SEGMENTS = (8, 16, 32, 64, 128)
+TABULAR_DIMS = (8, 16, 32, 64, 128, 256, 512, 1024)
+TABULAR_SEGMENTS = (8, 16, 32, 64, 128, 256, 512, 1024)
 
 
 def profile(cuda, size=None):
@@ -1035,13 +1035,13 @@ layout = html.Div([
              ], className='mb-2'),
              dbc.Row([
                  dbc.Col([dbc.Label('Concetti massimi'),
-                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=65536),
+                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
                           html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
-                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=50000000),
+                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
                           html.Small('Limite per le prove rapide; 0 usa tutto il testo.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Righe di addestramento (0 = tutte)'),
-                          dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=10000000),
+                          dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=50000000),
                           html.Small('Posizioni campionate dal contesto: poche centinaia di migliaia bastano per pochi GB.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Temperatura di decodifica'),
                           dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),

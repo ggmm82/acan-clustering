@@ -45,8 +45,8 @@ class TabularNextTokenModel:
     """Pure tabular language model: one row per position, target the next token."""
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
-                 segments=16, window=1_000_000, eos=0, factorized=False,
-                 max_concepts=256, seed=0, semantic=False, embeddings=None,
+                 segments=32, window=1_048_576, eos=0, factorized=False,
+                 max_concepts=4096, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, **concept_options):
         self.encoder = WindowFeatureEncoder(
             vocabulary, groups=groups, token_vocab=token_vocab, ngram_vocab=ngram_vocab,
@@ -211,7 +211,7 @@ class TabularNextTokenModel:
             return pickle.load(stream)
 
 
-def train_tabular_next_token(sequences, vocabulary, embed_dim=16, semantic=True, max_rows=None, **options):
+def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None, **options):
     """Train the pure tabular model locally: PPMI token space, rows per position, semantic target."""
     from .unified_concept_lm import build_token_space
     train_ids = np.concatenate([np.asarray(seq, np.int64) for seq in sequences])

@@ -57,11 +57,11 @@ def validate_options(options):
     if architecture == 'tabular-next':
         if extra['tabular_context'] not in tuple(1 << k for k in range(3, 21)):
             raise ValueError('Contesto del tabellare: una potenza di 2 da 8 a 1.048.576 token.')
-        for key, lo, hi, label in [('tabular_start_dim', 0, 1024, 'Dimensione embedding'),
-                                   ('tabular_feature_segments', 2, 1024, 'Segmenti di contesto'),
-                                   ('tabular_max_concepts', 2, 65536, 'Concetti massimi'),
-                                   ('tabular_max_tokens', 0, 50_000_000, 'Token massimi'),
-                                   ('tabular_max_rows', 0, 10_000_000, 'Righe di addestramento')]:
+        for key, lo, hi, label in [('tabular_start_dim', 0, 4096, 'Dimensione embedding'),
+                                   ('tabular_feature_segments', 2, 4096, 'Segmenti di contesto'),
+                                   ('tabular_max_concepts', 2, 1_048_576, 'Concetti massimi'),
+                                   ('tabular_max_tokens', 0, 1_000_000_000, 'Token massimi'),
+                                   ('tabular_max_rows', 0, 50_000_000, 'Righe di addestramento')]:
             value = extra[key]
             if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
                 raise ValueError(f'{label}: un intero da {lo} a {hi}.')

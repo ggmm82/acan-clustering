@@ -48,15 +48,15 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                          piece, budget, identity, previous=None):
     """Fit the pure tabular model on the queue text and write its first checkpoint."""
     eos = tokenizer.eos_token_id
-    max_context = int(config.get('tabular_context', config.get('concept_context', 512)) or 512)
+    max_context = int(config.get('tabular_context', config.get('concept_context', 1_048_576)) or 1_048_576)
     limit = int(config.get('tabular_max_tokens') or 0) or None
     docs = _documents(train, eos, max_context, limit)
     if not docs:
         raise ValueError('Nessun documento utilizzabile per il modello tabellare.')
     model = train_tabular_next_token(
-        docs, len(tokenizer), embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 16)) or 16),
-        semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 16)) or 16),
-        window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 256)) or 256),
+        docs, len(tokenizer), embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
+        semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 32)) or 32),
+        window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
         seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
         max_rows=int(config.get('tabular_max_rows') or 0) or None,
     )
