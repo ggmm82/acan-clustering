@@ -62,7 +62,25 @@ class TabularNextTokenTest(unittest.TestCase):
         predicted = [model.next_token(seq) for seq in test]
         self.assertGreaterEqual(float(np.mean(np.asarray(predicted) == expected)), .9)
 
-    def test_train_save_load_and_generate(self):
+    def test_rows_are_sampled_and_generation_is_incremental(self):
+        rng = np.random.default_rng(11)
+        seq = rng.integers(0, self.V, size=1200).astype(np.int64)
+        model = TabularNextTokenModel(
+            self.V, token_vocab=list(range(self.V)), segments=8, window=1200,
+            eos=0, max_concepts=32, seed=0,
+        ).fit([seq], max_rows=128)
+        rows, labels = model._rows([seq], max_rows=128)
+        self.assertLessEqual(len(rows), 128)
+        self.assertEqual(len(rows), len(labels))
+        cursor = model.cursor(seq[:50])
+        distribution = cursor.distribution()
+        self.assertEqual(distribution.shape, (self.V,))
+        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=6)
+        cursor.observe(int(np.argmax(distribution)))
+        self.assertEqual(len(cursor.ids), 51)
+        self.assertEqual(model.logp(seq, np.array([1, 10, 50])).shape, (3,))
+
+
         vocabulary = 32000
         fill = np.arange(5, vocabulary)
         rng = np.random.default_rng(5)

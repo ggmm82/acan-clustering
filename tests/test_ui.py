@@ -325,7 +325,7 @@ b,?,no
         options=backend.call_args_list[0].args[3]
         self.assertEqual(options['protocol'],'controlled-v1')
         self.assertEqual((options['architecture'],options['routing_profile']),('tabular-next','concept-pairs-v1'))
-        self.assertEqual((options['tabular_context'], options['tabular_start_dim'], options['tabular_feature_segments']), (512, 16, 16))
+        self.assertEqual((options['tabular_context'], options['tabular_start_dim'], options['tabular_feature_segments']), (1_048_576, 32, 32))
         self.assertEqual((options['sequence_length'],options['save_steps'],options['validation_batches']),(64,5,32))
         self.assertEqual(result['lm-active-job']['data'],'new-job')
 

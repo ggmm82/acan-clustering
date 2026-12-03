@@ -29,9 +29,9 @@ STATUS = {'created': 'in attesa', 'queued': 'in partenza', 'preparing': 'prepara
           'pausing': 'si sta fermando', 'paused': 'in pausa', 'completed': 'appreso', 'failed': 'errore',
           'interrupted': 'interrotto (riprende da solo se previsto)'}
 QUEUE_NAME = 'Modello tabellare'
-TABULAR_CONTEXTS = (256, 512, 1024, 2048, 4096)
-TABULAR_DIMS = (8, 16, 32, 64)
-TABULAR_SEGMENTS = (8, 16, 32, 64)
+TABULAR_CONTEXTS = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+TABULAR_DIMS = (8, 16, 32, 64, 128)
+TABULAR_SEGMENTS = (8, 16, 32, 64, 128)
 
 
 def profile(cuda, size=None):
@@ -40,8 +40,9 @@ def profile(cuda, size=None):
     return dict(protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256,
-                tabular_context=512, tabular_start_dim=16, tabular_feature_segments=16,
-                tabular_max_concepts=256, tabular_max_tokens=0, tabular_decode_temperature=1.0)
+                tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_max_rows=200_000,
+                tabular_decode_temperature=1.0)
 
 
 def reading(progress):
@@ -1020,28 +1021,31 @@ layout = html.Div([
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Row([
                  dbc.Col([dbc.Label('Contesto (token)'),
-                          dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=512,
+                          dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
                                        options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
-                          html.Small('Quanti token a sinistra entrano nella riga: più contesto, più costo.', className='text-muted d-block')], md=4),
+                          html.Small('Quanti token a sinistra entrano nella riga: fino a 1M, con costo proporzionale.', className='text-muted d-block')], md=4),
                  dbc.Col([dbc.Label('Dimensione embedding'),
-                          dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=16,
+                          dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
                                        options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
                           html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
                  dbc.Col([dbc.Label('Segmenti di contesto'),
-                          dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=16,
+                          dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
                                        options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
                           html.Small('Quante scale del passato la riga riassume.', className='text-muted d-block')], md=4),
              ], className='mb-2'),
              dbc.Row([
                  dbc.Col([dbc.Label('Concetti massimi'),
-                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=256, min=2, max=65536),
-                          html.Small('Celle della tabella per posizione; 256 è un buon compromesso.', className='text-muted d-block')], md=4),
+                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=65536),
+                          html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
                           dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=50000000),
-                          html.Small('Limite per le prove rapide; 0 usa tutto il testo.', className='text-muted d-block')], md=4),
+                          html.Small('Limite per le prove rapide; 0 usa tutto il testo.', className='text-muted d-block')], md=3),
+                 dbc.Col([dbc.Label('Righe di addestramento (0 = tutte)'),
+                          dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=10000000),
+                          html.Small('Posizioni campionate dal contesto: poche centinaia di migliaia bastano per pochi GB.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Temperatura di decodifica'),
                           dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
-                          html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=4),
+                          html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
              ], className='mb-2'),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
          dbc.Button('Crea la coda e avvia', id='lm-long-start', color='primary', className='mt-2'),
@@ -1258,19 +1262,21 @@ def register(app):
                   State('lm-long-save', 'value'), State('lm-long-milestone', 'value'), State('lm-long-questions', 'value'),
                   State('lm-state', 'data'), State('lm-long-tabular-context', 'value'), State('lm-long-tabular-dim', 'value'),
                   State('lm-long-tabular-segments', 'value'), State('lm-long-tabular-concepts', 'value'),
-                  State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-temperature', 'value'),
+                  State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-max-rows', 'value'),
+                  State('lm-long-tabular-temperature', 'value'),
                   State('lm-long-architecture', 'value'), prevent_initial_call=True)
-    def start(clicks, workspace, corpora, save, milestone, questions, state, context=512, start_dim=16, segments=16,
-              max_concepts=256, max_tokens=0, temperature=1.0, architecture='tabular-next'):
+    def start(clicks, workspace, corpora, save, milestone, questions, state, context=1_048_576, start_dim=32, segments=32,
+              max_concepts=4096, max_tokens=0, max_rows=200000, temperature=1.0, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
                         architecture=architecture or 'tabular-next', milestone_steps=int(milestone or 0),
-                        tabular_context=int(context or 512), tabular_start_dim=int(start_dim or 16),
-                        tabular_feature_segments=int(segments or 16), tabular_max_concepts=int(max_concepts or 256),
-                        tabular_max_tokens=int(max_tokens or 0), tabular_decode_temperature=float(temperature or 1.0),
+                        tabular_context=int(context or 1_048_576), tabular_start_dim=int(start_dim or 32),
+                        tabular_feature_segments=int(segments or 32), tabular_max_concepts=int(max_concepts or 4096),
+                        tabular_max_tokens=int(max_tokens or 0), tabular_max_rows=int(max_rows or 0),
+                        tabular_decode_temperature=float(temperature or 1.0),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)

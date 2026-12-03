@@ -33,13 +33,14 @@ def _documents(train, eos, max_context, limit=None):
     return docs
 
 
-def _nll(model, docs):
+def _nll(model, docs, limit=2048):
     losses = []
     for doc in docs:
         if len(doc) < 2:
             continue
-        probability, _ = model.predict_proba(doc[:-1])
-        losses.append(-np.log(np.maximum(probability[doc[1:]], 1e-300)))
+        steps = min(int(limit), len(doc) - 1)
+        positions = np.unique(np.linspace(1, len(doc) - 1, steps).round().astype(np.int64))
+        losses.append(model.logp(doc, positions))
     return float(np.concatenate(losses).mean()) if losses else float(math.log(max(model.encoder.vocabulary, 2)))
 
 
@@ -57,6 +58,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 16)) or 16),
         window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 256)) or 256),
         seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+        max_rows=int(config.get('tabular_max_rows') or 0) or None,
     )
     evaluation = judge if judge else tune
     baseline = _nll(model, evaluation)

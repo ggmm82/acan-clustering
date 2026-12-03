@@ -263,8 +263,9 @@ def manual_config(corpus, name, steps, length, save_steps, validation):
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=int(validation or 8), device='auto', chat_probes=True,
-                tabular_context=512, tabular_start_dim=16, tabular_feature_segments=16,
-                tabular_max_concepts=256, tabular_max_tokens=0, tabular_decode_temperature=1.0)
+                tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_max_rows=200_000,
+                tabular_decode_temperature=1.0)
 
 
 def media_view(text, small=False):

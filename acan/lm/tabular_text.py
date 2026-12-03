@@ -362,10 +362,15 @@ class WindowFeatureEncoder:
         stats = np.array([np.log1p(position), unique / n, entropy, eos_count / n], np.float64)
         return np.concatenate([token, group, ngram, onehot, seg_t, seg_g, seg_fraction, stats]).astype(np.float32)
 
-    def features_document(self, ids):
+    def features_document(self, ids, positions=None):
         ids = np.asarray(ids, np.int64)
         T = len(ids)
         if not T:
+            return np.zeros((0, self.width), np.float32)
+        every = np.arange(T, dtype=np.int64)
+        positions = every if positions is None else np.asarray(positions, np.int64)
+        positions = positions[(positions >= 0) & (positions < T)]
+        if not len(positions):
             return np.zeros((0, self.width), np.float32)
         token_cum = np.cumsum(ids[:, None] == self.token_vocab[None, :], axis=0, dtype=np.float64)
         if self.groups is not None and len(self.group_vocab):
@@ -374,24 +379,27 @@ class WindowFeatureEncoder:
         else:
             group_cum = np.zeros((T, len(self.group_vocab)), np.float64)
         ngram_cum = np.cumsum(self._ngram_matches(ids), axis=0)
-        positions = np.arange(T, dtype=np.int64)
-        seg_index = np.minimum((positions * self.segments) // self.window, self.segments - 1)
-        change = np.r_[True, seg_index[1:] != seg_index[:-1]]
-        starts = np.maximum.accumulate(np.where(change, positions, 0))
+        seg_index_all = np.minimum((every * self.segments) // self.window, self.segments - 1)
+        change = np.r_[True, seg_index_all[1:] != seg_index_all[:-1]]
+        starts_all = np.maximum.accumulate(np.where(change, every, 0))
+        seg_index = seg_index_all[positions]
+        starts = starts_all[positions]
         seg_len = positions - starts + 1
         prev_t = np.where((starts > 0)[:, None], token_cum[np.maximum(starts - 1, 0)], 0.0)
-        seg_token = token_cum[:, :len(self.segment_token_vocab)] - prev_t[:, :len(self.segment_token_vocab)]
+        seg_token = token_cum[positions, :len(self.segment_token_vocab)] - prev_t[:, :len(self.segment_token_vocab)]
         if group_cum.shape[1]:
             prev_g = np.where((starts > 0)[:, None], group_cum[np.maximum(starts - 1, 0)], 0.0)
-            seg_group = group_cum[:, :len(self.segment_group_vocab)] - prev_g[:, :len(self.segment_group_vocab)]
+            seg_group = group_cum[positions, :len(self.segment_group_vocab)] - prev_g[:, :len(self.segment_group_vocab)]
         else:
-            seg_group = np.zeros((T, 0), np.float64)
-        seen, unique, eos_cum = set(), np.zeros(T), np.cumsum(ids == self.eos)
+            seg_group = np.zeros((len(positions), 0), np.float64)
+        seen, unique_all = set(), np.zeros(T)
         for i, tok in enumerate(ids):
             seen.add(int(tok))
-            unique[i] = len(seen)
-        rows = [self._row(token_cum[i], group_cum[i], ngram_cum[i], seg_index[i], seg_token[i],
-                          seg_group[i], seg_len[i], i + 1, unique[i], eos_cum[i]) for i in range(T)]
+            unique_all[i] = len(seen)
+        eos_cum = np.cumsum(ids == self.eos)
+        rows = [self._row(token_cum[i], group_cum[i], ngram_cum[i], seg_index[j], seg_token[j],
+                          seg_group[j], seg_len[j], int(i) + 1, unique_all[i], eos_cum[i])
+                for j, i in enumerate(positions)]
         return np.vstack(rows).astype(np.float32)
 
     def initial_state(self):
@@ -447,8 +455,10 @@ class WindowFeatureEncoder:
                         len(state['seen']), state['eos_count'])
         return row, state
 
-    def encode(self, ids):
-        rows = self.features_document(ids)
+    def encode(self, ids, position=None):
+        if not len(ids):
+            return np.zeros(self.width, np.float32)
+        rows = self.features_document(ids, None if position is None else [position])
         return rows[-1] if len(rows) else np.zeros(self.width, np.float32)
 
     def encode_frame(self, sequences, labels=None):

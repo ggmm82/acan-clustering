@@ -72,6 +72,9 @@ class TextTabularEncodingTest(unittest.TestCase):
         changed = ids.copy()
         changed[30] = self.C
         np.testing.assert_allclose(encoder.features_document(changed)[:20], bulk[:20], atol=1e-6)
+        selected = np.array([0, 7, 20, 59], np.int64)
+        np.testing.assert_allclose(encoder.features_document(ids, positions=selected), bulk[selected], atol=1e-6)
+        np.testing.assert_allclose(encoder.encode(ids, position=20), bulk[20], atol=1e-6)
         self.assertTrue(np.isfinite(bulk).all())
         self.assertEqual(bulk.shape, (60, encoder.width))
 

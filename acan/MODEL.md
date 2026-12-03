@@ -154,12 +154,15 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 | Parametro | Default | Intervallo | Cosa cambia |
 |---|---|---|---|
-| `tabular_context` | 512 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
-| `tabular_start_dim` | 16 | 0 (automatico) o 4…1024 | coordinate dell'embedding e del target semantico |
-| `tabular_feature_segments` | 16 | 2…1024 | segmenti in cui la riga riassume il passato |
-| `tabular_max_concepts` | 256 | 2…65.536 | celle del `ConceptModel` per posizione |
+| `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
+| `tabular_start_dim` | 32 | 0 (automatico) o 4…1024 | coordinate dell'embedding e del target semantico |
+| `tabular_feature_segments` | 32 | 2…1024 | segmenti in cui la riga riassume il passato |
+| `tabular_max_concepts` | 4.096 | 2…65.536 | celle del `ConceptModel` per posizione |
 | `tabular_max_tokens` | 0 | 0…50.000.000 | token usati nel fit; 0 = tutto il testo |
+| `tabular_max_rows` | 200.000 | 0…10.000.000 | posizioni campionate per il fit; 0 = tutte |
 | `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
+
+Con un contesto da 1M il trainer non materializza tutte le posizioni: `features_document` accetta le posizioni da calcolare e `tabular_max_rows` campiona le righe (default 200.000), mentre la generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nel numero di righe campionate, non quadratico nel contesto.
 
 Questi sono gli unici parametri del modello esposti dalla GUI. I vecchi `concept_*` restano accettati solo per i progetti e i checkpoint creati prima del passaggio e non vengono più mostrati né inviati dai nuovi progetti; `concept_piece` resta interno alla coda come dimensione del pezzo, non è un parametro del modello.
 

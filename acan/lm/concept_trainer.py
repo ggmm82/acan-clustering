@@ -540,7 +540,7 @@ def evaluate(store, job, request, directory, check):
         started = time.perf_counter()
         if tabular:
             for _ in range(new_tokens):
-                cursor.observe(model.next_token(cursor.ids), remember=False)
+                cursor.observe(int(np.argmax(cursor.distribution())), remember=False)
         else:
             model.generate((), new_tokens, temperature=0., cursor=cursor)
         writing = time.perf_counter()-started

@@ -17,17 +17,28 @@ from .tabular_text import WindowFeatureEncoder
 
 
 class _TabularCursor:
-    """Minimal streaming cursor: the row is rebuilt from the prefix at each step."""
+    """Streaming cursor: one encoder step per token, so generation does not re-read the prefix."""
 
     def __init__(self, model, ids=()):
         self.model = model
-        self.ids = [int(t) for t in ids]
+        self.encoder = model.encoder
+        self.state = self.encoder.initial_state()
+        self.ids = []
+        self.row = None
+        for token in ids:
+            self._step(token)
+
+    def _step(self, token):
+        self.row, self.state = self.encoder.step(self.state, int(token))
+        self.ids.append(int(token))
 
     def distribution(self):
-        return self.model.distribution(self.ids)
+        if self.row is None:
+            return np.full(int(self.encoder.vocabulary), 1.0 / max(int(self.encoder.vocabulary), 1))
+        return np.asarray(self.model.probabilities(self.row)[0]).reshape(-1)
 
     def observe(self, token, remember=False):
-        self.ids.append(int(token))
+        self._step(token)
 
 
 class TabularNextTokenModel:
@@ -60,16 +71,31 @@ class TabularNextTokenModel:
         base.update(self.concept_options)
         return base
 
-    def _rows(self, sequences):
+    def _rows(self, sequences, max_rows=None):
+        counts = [max(len(seq) - 1, 0) for seq in sequences]
+        total = sum(counts)
+        if max_rows and total > int(max_rows):
+            chosen = []
+            for count in counts:
+                if not count:
+                    chosen.append(np.empty(0, np.int64))
+                    continue
+                take = max(1, int(round(int(max_rows) * count / total)))
+                take = min(take, count)
+                chosen.append(np.unique(np.linspace(0, count - 1, take).round().astype(np.int64)))
+        else:
+            chosen = [np.arange(count, dtype=np.int64) for count in counts]
         rows, labels = [], []
-        for seq in sequences:
-            features = self.encoder.features_document(seq)
-            rows.append(features[:-1])
-            labels.append(np.asarray(seq, np.int64)[1:])
+        for seq, positions in zip(sequences, chosen):
+            seq = np.asarray(seq, np.int64)
+            if not len(positions):
+                continue
+            rows.append(self.encoder.features_document(seq, positions=positions))
+            labels.append(seq[positions + 1])
         return np.vstack(rows), np.concatenate(labels)
 
-    def fit(self, sequences):
-        X, y = self._rows(sequences)
+    def fit(self, sequences, max_rows=None):
+        X, y = self._rows(sequences, max_rows=max_rows)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
         if self.semantic:
             vectors = self.embeddings[y]
@@ -98,8 +124,7 @@ class TabularNextTokenModel:
             self.token_models[int(gid)] = model
         return self
 
-    def predict_proba(self, sequence):
-        row = self.encoder.encode(sequence)
+    def probabilities(self, row):
         frame = pd.DataFrame([row], columns=self.encoder.feature_names)
         if self.semantic:
             vector = np.asarray([float(self.model.predict(frame, label)[0]) for label in self.embed_labels])
@@ -127,22 +152,31 @@ class TabularNextTokenModel:
             probability[np.asarray([int(str(c)[1:]) for c in classes], np.int64)] += group_p[0, j] * p[0]
         return probability, np.arange(self.encoder.vocabulary)
 
+    def predict_proba(self, sequence):
+        """The next-token distribution from the row of the last token of ``sequence``."""
+        if not len(sequence):
+            raise ValueError('Per predire il prossimo token serve almeno un token.')
+        return self.probabilities(self.encoder.encode(sequence, len(sequence) - 1))
+
     def next_token(self, sequence):
         probability, classes = self.predict_proba(sequence)
         return int(np.asarray(classes)[int(np.argmax(probability))])
 
     def distribution(self, ids):
         probability, _ = self.predict_proba(np.asarray(ids, np.int64))
-        return probability
+        return np.asarray(probability).reshape(-1)
 
     def logp(self, ids, positions=None):
         ids = np.asarray(ids, np.int64)
         pos = np.arange(1, len(ids)) if positions is None else np.asarray(positions, np.int64)
+        pos = pos[(pos > 0) & (pos < len(ids))]
+        if not len(pos):
+            return np.zeros(0, np.float64)
+        rows = self.encoder.features_document(ids, positions=pos - 1)
         values = []
-        for at in pos:
-            if at <= 0 or at >= len(ids):
-                continue
-            values.append(-np.log(max(float(self.distribution(ids[:at])[int(ids[at])]), 1e-300)))
+        for row, at in zip(rows, pos):
+            probability = np.asarray(self.probabilities(row)[0]).reshape(-1)
+            values.append(-np.log(max(float(probability[int(ids[at])]), 1e-300)))
         return np.asarray(values, np.float64)
 
     def nbytes(self):
@@ -157,8 +191,11 @@ class TabularNextTokenModel:
 
     def generate(self, prompt, steps=8):
         sequence = [int(t) for t in prompt]
+        cursor = self.cursor(sequence)
         for _ in range(max(0, int(steps))):
-            sequence.append(self.next_token(sequence))
+            token = int(np.argmax(cursor.distribution()))
+            sequence.append(token)
+            cursor.observe(token)
         return sequence
 
     def save(self, path):
@@ -174,11 +211,11 @@ class TabularNextTokenModel:
             return pickle.load(stream)
 
 
-def train_tabular_next_token(sequences, vocabulary, embed_dim=16, semantic=True, **options):
+def train_tabular_next_token(sequences, vocabulary, embed_dim=16, semantic=True, max_rows=None, **options):
     """Train the pure tabular model locally: PPMI token space, rows per position, semantic target."""
     from .unified_concept_lm import build_token_space
     train_ids = np.concatenate([np.asarray(seq, np.int64) for seq in sequences])
     embeddings = build_token_space(train_ids, vocabulary, embed_dim, eos=0)[0] if semantic else None
     model = TabularNextTokenModel(vocabulary, semantic=semantic, embeddings=embeddings, **options)
-    model.fit(sequences)
+    model.fit(sequences, max_rows=max_rows)
     return model
