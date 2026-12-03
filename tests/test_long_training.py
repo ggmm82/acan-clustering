@@ -253,6 +253,14 @@ class MediaTest(unittest.TestCase):
         self.assertTrue(records[0]['text'].startswith('<|image|>') and records[0]['text'].endswith('<|/image|>'))   # one whole record
 
 
+class WorkerArchitectureTest(unittest.TestCase):
+    def test_worker_trains_tabular_and_saved_concept_projects(self):
+        from acan.lm.worker import training_architecture
+        self.assertTrue(training_architecture('tabular-next'))
+        self.assertTrue(training_architecture('concepts'))
+        self.assertFalse(training_architecture('native'))
+
+
 @unittest.skipUnless(SERVICE, 'Requires LM service dependencies')
 class QueueOptionsTest(unittest.TestCase):
     @unittest.skipUnless(UI, 'Requires the ui extra')
