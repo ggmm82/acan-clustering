@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from acan.lm.tabular_text import TextFeatureEncoder, TextTabularClassifier
+from acan.lm.tabular_text import TextFeatureEncoder, TextTabularClassifier, WindowFeatureEncoder
 
 
 class TextTabularEncodingTest(unittest.TestCase):
@@ -51,6 +51,45 @@ class TextTabularEncodingTest(unittest.TestCase):
             sequences.append(self.segment_sequence(rng, order, c))
             labels.append('yes' if (order and c) else 'no')
         return sequences, labels
+
+    def test_window_prefix_rows_match_step_and_do_not_leak(self):
+        rng = np.random.default_rng(3)
+        ids = rng.integers(0, self.V, size=60).astype(np.int64)
+        ids[8:10] = [self.A, self.B]
+        ids[20] = self.C
+        encoder = WindowFeatureEncoder(self.V, token_vocab=[self.A, self.B, self.C], segments=4,
+                                       ngram_vocab=[(self.A, self.B), (self.B, self.A)],
+                                       window=64, eos=0)
+        bulk = encoder.features_document(ids)
+        state = encoder.initial_state()
+        rows = []
+        for token in ids:
+            row, state = encoder.step(state, int(token))
+            rows.append(row)
+        step = np.vstack(rows)
+        np.testing.assert_allclose(bulk, step, atol=1e-6)
+        np.testing.assert_allclose(encoder.features_document(ids[:11])[-1], bulk[10], atol=1e-6)
+        changed = ids.copy()
+        changed[30] = self.C
+        np.testing.assert_allclose(encoder.features_document(changed)[:20], bulk[:20], atol=1e-6)
+        self.assertTrue(np.isfinite(bulk).all())
+        self.assertEqual(bulk.shape, (60, encoder.width))
+
+    def test_window_encoder_exposes_local_order_to_the_tabular_model(self):
+        rng = np.random.default_rng(17)
+        train_x, train_y = self.ordered_dataset(rng, 300)
+        test_x, test_y = self.ordered_dataset(rng, 120)
+        hybrid = WindowFeatureEncoder(self.V, token_vocab=[self.A, self.B, self.C], segments=4,
+                                      ngram_vocab=[(self.A, self.B), (self.B, self.A)],
+                                      window=200, eos=0)
+        bag = WindowFeatureEncoder(self.V, token_vocab=[self.A, self.B, self.C], segments=4,
+                                   ngram_vocab=None, window=200, eos=0)
+        accurate = []
+        for encoder in (hybrid, bag):
+            model = TextTabularClassifier(encoder, max_concepts=128, seed=9).fit(train_x, train_y)
+            accurate.append(float(np.mean(model.predict(test_x) == np.asarray(test_y))))
+        self.assertGreaterEqual(accurate[0], .9)
+        self.assertLess(accurate[1], .8)
 
     def test_row_is_fixed_for_variable_lengths(self):
         embeddings = np.eye(self.V, 8, dtype=np.float32)

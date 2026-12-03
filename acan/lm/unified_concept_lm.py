@@ -2108,6 +2108,8 @@ class UnifiedCursor:
         self.after = []
         self.ep_tokens = []     # every symbol observed in the current document (cue positions refer to this list)
         self.ep_cues = {}       # (order, hash) -> {follower: [positions of the last cue symbol]}
+        self.feature_state = (model.feature_encoder.initial_state()
+                              if getattr(model, 'feature_encoder', None) is not None else None)
         self.observe(model.eos, remember=False)
         for tok in ids:
             self.observe(int(tok), remember=True)
@@ -2125,6 +2127,8 @@ class UnifiedCursor:
         other.after = list(self.after)
         other.ep_tokens = list(self.ep_tokens)
         other.ep_cues = {key: {tok: list(pos) for tok, pos in rec.items()} for key, rec in self.ep_cues.items()}
+        from copy import deepcopy
+        other.feature_state = deepcopy(self.feature_state)
         return other
 
     def _episodic_record(self, token):
@@ -2159,7 +2163,12 @@ class UnifiedCursor:
         if len(self.hist) > MAX_CONTEXT_ORDER + 1:
             del self.hist[:-(MAX_CONTEXT_ORDER + 1)]
         self.ep_tokens.append(token)
-        self.state_x, self.enc_state = self.model.encoder.step(token, self.enc_state)
+        local_x, self.enc_state = self.model.encoder.step(token, self.enc_state)
+        if getattr(self.model, 'feature_encoder', None) is not None:
+            row, self.feature_state = self.model.feature_encoder.step(self.feature_state, token)
+            self.state_x = np.concatenate([local_x, row])
+        else:
+            self.state_x = local_x
 
     def distribution(self):
         if self.state_x is None:
@@ -2186,7 +2195,8 @@ class UnifiedConceptLM:
     def __init__(self, vocabulary, eos=0, embed_dim=16, lags=None, decays=None,
                  start_concepts=4, max_concepts=0, max_levels=0, target_weight=2.0,
                  use_cache=True, seed=0, budget_bytes=0, max_context=512, growth=True, limits=None,
-                 lag_offsets=None, receptive_growth=None):
+                 lag_offsets=None, receptive_growth=None, context_features=False,
+                 feature_tokens=128, feature_ngrams=64, feature_segments=16):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.embed_dim = int(embed_dim)
@@ -2221,6 +2231,13 @@ class UnifiedConceptLM:
         self.target_weight = float(target_weight)
         self.use_cache = bool(use_cache)
         self.seed = int(seed)
+        self.context_features = bool(context_features)
+        self.feature_tokens = max(0, int(feature_tokens))
+        self.feature_ngrams = max(0, int(feature_ngrams))
+        self.feature_segments = max(1, int(feature_segments))
+        self.feature_spec = None
+        self.feature_encoder = None
+        self.feature_dim = 0
 
         # Queue / app compatibility attributes
         self.budget_bytes = int(budget_bytes or 0)
@@ -2300,7 +2317,8 @@ class UnifiedConceptLM:
         return other
 
     @classmethod
-    def for_queue(cls, vocabulary, eos, budget, max_context=512, growth=True, limits=None, start=None, seed=0):
+    def for_queue(cls, vocabulary, eos, budget, max_context=512, growth=True, limits=None, start=None, seed=0,
+                  context_features=False, feature_tokens=128, feature_ngrams=64, feature_segments=16):
         """Factory matching ``concept_trainer.run_training``: starts from 0 EMA scales & minimal local context."""
         clean = cls._clean_limits(limits)
         start = dict(start or {})
@@ -2318,13 +2336,16 @@ class UnifiedConceptLM:
             vocabulary=vocabulary, eos=eos, embed_dim=embed_dim, lags=None, decays=None,
             start_concepts=start_k, max_concepts=max_k, max_levels=max_l, target_weight=2.0,
             use_cache=True, seed=seed, budget_bytes=budget, max_context=max_context, growth=growth, limits=clean,
+            context_features=context_features, feature_tokens=feature_tokens,
+            feature_ngrams=feature_ngrams, feature_segments=feature_segments,
         )
 
     @property
     def config(self):
         return dict(
             architecture='unified-concepts',
-            dim=self.encoder.dim if self.encoder is not None else (self.lags + len(self.decays)) * self.embed_dim,
+            dim=((self.encoder.dim if self.encoder is not None else (self.lags + len(self.decays)) * self.embed_dim)
+                 + self.feature_dim),
             embed_dim=self.embed_dim,
             lags=self.lags,
             decays=list(self.decays),
@@ -2544,7 +2565,7 @@ class UnifiedConceptLM:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
-            x = self.encoder.encode_document(doc[:-1], normalize=True)
+            x = self._encode_rows(doc[:-1])
             (k1, v1, s1), (k2, v2, s2), (k3, v3, s3) = self._doc_lex_keys_and_saliences(doc)
             ctx.append((doc[1:], x, k1, v1, s1, k2, v2, s2, k3, v3, s3))
         return ctx
@@ -2724,7 +2745,7 @@ class UnifiedConceptLM:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
-            x = self.encoder.encode_document(doc[:-1], normalize=True)
+            x = self._encode_rows(doc[:-1])
             items.append((doc, self.target_probs_context(x, doc[1:]), _context_hashes(doc, max(n_max, 1))))
         return items
 
@@ -2796,6 +2817,12 @@ class UnifiedConceptLM:
                 v_src &= (gates[prv] >= 0.20)
         return v_src
 
+    def _encode_rows(self, ids):
+        x = self.encoder.encode_document(ids, normalize=True)
+        if getattr(self, 'feature_encoder', None) is not None:
+            x = np.hstack([x, self.feature_encoder.features_document(ids)])
+        return x
+
     def _encode_pairs(self, docs, check=None):
         xs, y_toks = [], []
         for i, doc in enumerate(docs):
@@ -2803,10 +2830,11 @@ class UnifiedConceptLM:
                 check()
             if len(doc) < 2:
                 continue
-            xs.append(self.encoder.encode_document(doc[:-1], normalize=True))
+            x_doc = self._encode_rows(doc[:-1])
+            xs.append(x_doc)
             y_toks.append(doc[1:])
         if not xs:
-            return np.zeros((0, self.encoder.dim), np.float32), np.zeros(0, np.int64)
+            return np.zeros((0, self.encoder.dim + self.feature_dim), np.float32), np.zeros(0, np.int64)
         return np.concatenate(xs, axis=0), np.concatenate(y_toks, axis=0)
 
     def _fit_token_space(self, train_ids):
@@ -2819,6 +2847,41 @@ class UnifiedConceptLM:
         # only the autonomous encoder uses the smooth persistence-weighted modulation of every discovered scale.
         self.encoder = ContextEncoder(emb, decays=self.decays, token_gates=gates, lag_offsets=self.lag_offsets,
                                       legacy_ema_gate=not self.receptive_growth)
+        if self.context_features:
+            self._build_feature_encoder(self._make_feature_spec(train_ids))
+
+    def _make_feature_spec(self, train_ids):
+        if not self.context_features:
+            return None
+        if self.feature_tokens <= 0:
+            tokens = []
+        else:
+            ranked = np.argsort(-self.unigram)
+            tokens = [int(t) for t in ranked if int(t) != self.eos][:self.feature_tokens]
+        ngrams = []
+        if self.feature_ngrams > 0 and len(train_ids) > 1:
+            sample = np.asarray(train_ids[:min(len(train_ids), 2_000_000)], np.int64)
+            pairs = (sample[:-1].astype(np.uint64) << np.uint64(32)) | sample[1:].astype(np.uint64)
+            values, counts = np.unique(pairs, return_counts=True)
+            for value in values[np.argsort(-counts)[:self.feature_ngrams]]:
+                ngrams.append([int(value >> np.uint64(32)), int(value & np.uint64(0xFFFFFFFF))])
+        return dict(tokens=tokens, ngrams=ngrams, segments=int(self.feature_segments),
+                    window=int(self.max_context))
+
+    def _build_feature_encoder(self, spec=None):
+        if not self.context_features:
+            self.feature_encoder, self.feature_dim = None, 0
+            return
+        from .tabular_text import WindowFeatureEncoder
+        spec = spec or self.feature_spec or dict(tokens=[], ngrams=[], segments=self.feature_segments,
+                                                 window=self.max_context)
+        self.feature_spec = spec
+        self.feature_encoder = WindowFeatureEncoder(
+            self.vocabulary, groups=self.groups, token_vocab=spec.get('tokens'),
+            ngram_vocab=spec.get('ngrams'), segments=spec.get('segments', self.feature_segments),
+            window=spec.get('window', self.max_context), eos=self.eos,
+        )
+        self.feature_dim = int(self.feature_encoder.width)
 
     def _calibrate_kappas(self, x_val, y_val, level_idx=None, fast=False):
         """Jointly calibrate hierarchical smoothing strengths and within-group projection scale on held-out pairs."""
@@ -3039,7 +3102,7 @@ class UnifiedConceptLM:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 3:
                 continue
-            x = self.encoder.encode_document(doc[:-1], normalize=True)
+            x = self._encode_rows(doc[:-1])
             nxt = doc[1:]
             if is_legacy:
                 norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
@@ -3054,7 +3117,7 @@ class UnifiedConceptLM:
             return
         if prepared_ctx is not None and prepared_ctx:
             first_x = prepared_ctx[0][1]
-            if first_x.shape[1] != self.encoder.dim:
+            if first_x.shape[1] != self.encoder.dim + self.feature_dim:
                 prepared_ctx = None
         ctx = prepared_ctx if prepared_ctx is not None else self._prepare_cache_val(val_docs)
         if not ctx:
@@ -3155,12 +3218,12 @@ class UnifiedConceptLM:
         enc_state_cache = [None, []]
 
         def _ensure_encoded():
-            sig = (self.encoder.lag_offsets, self.encoder.decays, self.encoder.dim)
+            sig = (self.encoder.lag_offsets, self.encoder.decays, self.encoder.dim, self.feature_dim)
             if enc_state_cache[0] == sig:
                 return enc_state_cache[1]
             rows = []
             for doc, nxt, aux, earlier, same, drop_first in ep_static:
-                x = self.encoder.encode_document(doc[:-1], normalize=True)
+                x = self._encode_rows(doc[:-1])
                 if is_legacy and len(nxt) >= 2:
                     norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
                     aff_l, earlier_l, same_l = self._episodic_doc_affinities(doc, x_norm=x / norms)
@@ -3549,7 +3612,7 @@ class UnifiedConceptLM:
             for lvl in self.levels:
                 snr_total += lvl.channel_discriminative_scores(n_ch, d_e)
             # Pairwise mean absolute channel correlation across embedding dimensions
-            ch_views = x_va.reshape(len(x_va), n_ch, d_e).astype(np.float64)
+            ch_views = x_va[:, :self.encoder.dim].reshape(len(x_va), n_ch, d_e).astype(np.float64)
             ch_cent = ch_views - ch_views.mean(axis=0, keepdims=True)
             ch_norm = np.maximum(np.linalg.norm(ch_cent, axis=0), 1e-9)
             ch_unit = ch_cent / ch_norm[None, :, :]
@@ -3831,7 +3894,7 @@ class UnifiedConceptLM:
                         check()
                     emit_progress((rnd + 0.7 + 0.25 * (k_i + 0.5) / max(len(k_candidates), 1)) / max(growth_rounds, 1))
                     next_lvl = ConceptLevel(
-                        self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
+                        self.encoder.dim + self.feature_dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                         target_weight=residual_tw, level_mix=0.35,
                     )
                     next_lvl.initialize(x_tr_l, y_emb_l, y_grp_l, y_tr_l, k_next, rng)
@@ -3906,7 +3969,7 @@ class UnifiedConceptLM:
         self.tokens = self.tokens_trained
 
         lvl0 = ConceptLevel(
-            self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
+            self.encoder.dim + self.feature_dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
             target_weight=self.target_weight, level_mix=1.0,
         )
         lvl0.initialize(x_tr, y_tr_emb, y_tr_grp, y_tr, self.start_concepts, rng)
@@ -4057,7 +4120,7 @@ class UnifiedConceptLM:
 
                 if not self.levels:
                     lvl0 = ConceptLevel(
-                        self.encoder.dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
+                        self.encoder.dim + self.feature_dim, self.embed_dim, len(self.members_by_group), self.vocabulary,
                         target_weight=self.target_weight, level_mix=1.0,
                     )
                     lvl0.initialize(x_m, y_m_emb, y_m_grp, y_m, self.start_concepts, rng)
@@ -4298,7 +4361,7 @@ class UnifiedConceptLM:
             return np.zeros(0, np.float64)
         if self.encoder is None or not self.levels:
             return np.maximum(self.unigram[doc[1:]], 1e-300)
-        x = self.encoder.encode_document(doc[:-1], normalize=True)
+        x = self._encode_rows(doc[:-1])
         base_p = self._apply_lexical_targets(doc, self.target_probs_context(x, doc[1:]))
         if not self.use_cache or len(base_p) < 2:
             return base_p
@@ -4414,7 +4477,7 @@ class UnifiedConceptLM:
         lex_bytes = sum(int(lx.keys.nbytes + lx.tot.nbytes + lx.dist.nbytes + lx.f_idx.nbytes + lx.f_val.nbytes)
                         for lx in self.lex_layers)
         return dict(
-            dim=int(dim),
+            dim=int(dim) + self.feature_dim,
             layers=len(self.levels),
             groups=[[1, lvl.k] for lvl in self.levels],
             parameters=total_params,
@@ -4448,7 +4511,7 @@ class UnifiedConceptLM:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
-            cur = self.encoder.encode_document(doc, normalize=True)
+            cur = self._encode_rows(doc)
             for i, lvl in enumerate(self.levels):
                 t = lvl.route_context(cur)
                 found[i].append(t)
@@ -4488,7 +4551,7 @@ class UnifiedConceptLM:
             doc = np.asarray(doc, np.int64)
             if len(doc) < 2:
                 continue
-            cur = self.encoder.encode_document(doc[:-1], normalize=True)
+            cur = self._encode_rows(doc[:-1])
             for i, lvl in enumerate(self.levels):
                 t = lvl.route_context(cur)
                 found[i].append(t)
@@ -4605,7 +4668,7 @@ class UnifiedConceptLM:
         produced = [int(t) for t in produced]
         all_ids = prompt + produced
         words = [decode([t]) if decode else str(t) for t in all_ids]
-        full_x = self.encoder.encode_document(np.asarray(all_ids, np.int64), normalize=True)
+        full_x = self._encode_rows(np.asarray(all_ids, np.int64))
         full_memberships = []
         x_scan = full_x
         for lvl in self.levels:
@@ -4763,6 +4826,11 @@ class UnifiedConceptLM:
             growth=self.growth,
             limits=self.limits,
             n_levels=len(self.levels),
+            context_features=self.context_features,
+            feature_tokens=self.feature_tokens,
+            feature_ngrams=self.feature_ngrams,
+            feature_segments=self.feature_segments,
+            feature_spec=self.feature_spec,
         )
         data = {
             'unified_lm.config': np.frombuffer(json.dumps(cfg).encode('utf-8'), np.uint8),
@@ -4810,6 +4878,10 @@ class UnifiedConceptLM:
             limits=cfg.get('limits'),
             lag_offsets=saved_lag_offs,
             receptive_growth=receptive_growth,
+            context_features=bool(cfg.get('context_features', False)),
+            feature_tokens=int(cfg.get('feature_tokens', 128)),
+            feature_ngrams=int(cfg.get('feature_ngrams', 64)),
+            feature_segments=int(cfg.get('feature_segments', 16)),
         )
         model._episodic_mode = cfg.get('episodic_mode', 'legacy_ctx' if legacy_ver else 'associative')
         model.cache_temp = float(cfg['cache_temp'])
@@ -4824,6 +4896,8 @@ class UnifiedConceptLM:
             model.tail = np.asarray(data['unified_lm.tail'], np.int64).copy()
         model.unigram = np.asarray(data['unified_lm.unigram'], np.float64).copy()
         model._set_groups(np.asarray(data['unified_lm.groups'], np.int64).copy())
+        model.feature_spec = cfg.get('feature_spec')
+        model._build_feature_encoder(model.feature_spec)
         if 'unified_lm.embeddings' in data:
             gates = np.asarray(data['unified_lm.token_gates'], np.float32).copy() if 'unified_lm.token_gates' in data else None
             model.encoder = ContextEncoder(
@@ -4840,7 +4914,7 @@ class UnifiedConceptLM:
             n_groups = len(model.members_by_group)
             model.levels = [
                 ConceptLevel.from_arrays(
-                    data, f'unified_lm.level.{idx}.', model.encoder.dim, model.embed_dim, n_groups, model.vocabulary,
+                    data, f'unified_lm.level.{idx}.', model.encoder.dim + model.feature_dim, model.embed_dim, n_groups, model.vocabulary,
                     fallback_inv_scale=model.inv_scale,
                 )
                 for idx in range(int(cfg['n_levels']))

@@ -44,7 +44,9 @@ def profile(cuda, size=None):
                 chat_probes=True, auto_resume=True, sequence_length=256, concept_memory_mb=0, concept_piece=1_000_000,
                 concept_max_dim=0, concept_max_layers=0, concept_max_heads=0, concept_max_concepts=0, concept_start_dim=0,
                 concept_start_layers=0, concept_start_heads=0, concept_start_concepts=0, concept_split_usage=0, concept_layer_usage=0,
-                concept_growth_kinds=['concetti', 'strato'], concept_receptive_growth=True)
+                concept_growth_kinds=['concetti', 'strato'], concept_receptive_growth=True,
+                concept_tabular_context=False, concept_feature_tokens=128,
+                concept_feature_ngrams=64, concept_feature_segments=16)
 
 
 def reading(progress):
@@ -1009,6 +1011,10 @@ layout = html.Div([
                           html.Small('Tetto delle nuove crescite: il modello si ferma qui anche se un canale aiuterebbe. '
                                      '0 = 8 canali. Il valore è in colonne; con base 32 i canali sono metà.', className='text-muted d-block')], md=6),
              ], className='mb-2'),
+             dbc.Checkbox(id='lm-long-tabular-context', value=False,
+                          label='Aggiungi al contesto la codifica tabellare (conteggi globali, segmenti, n-grammi)'),
+             html.Small("La riga tabellare si aggiorna a ogni posizione: è l'esperimento per unire il testo al modello tabulare. "
+                        "Resta spenta di default finché l'A/B non mostra un miglioramento della NLL.", className='text-muted d-block mb-2'),
              # Legacy inputs kept hidden (all 0 = data-driven) for callback compatibility
              html.Div([
                  dbc.Input(id='lm-long-start-layers', type='number', value=0),
@@ -1274,10 +1280,11 @@ def register(app):
                   State('lm-long-max-dim', 'value'), State('lm-long-max-layers', 'value'),
                   State('lm-long-max-heads', 'value'), State('lm-long-max-concepts', 'value'), State('lm-long-start-dim', 'value'),
                   State('lm-long-start-layers', 'value'), State('lm-long-start-heads', 'value'), State('lm-long-start-concepts', 'value'),
-                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'), prevent_initial_call=True)
+                  State('lm-long-split-usage', 'value'), State('lm-long-layer-usage', 'value'),
+                  State('lm-long-tabular-context', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, model, passes, save, milestone, questions, state, length=256, growth=False,
               max_dim=0, max_layers=0, max_heads=0, max_concepts=0, start_dim=0, start_layers=0, start_heads=0, start_concepts=0,
-              split_usage=80, layer_usage=50):
+              split_usage=80, layer_usage=50, tabular_context=False):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
@@ -1296,6 +1303,7 @@ def register(app):
                                                                 else profile(cuda)['concept_split_usage']))),
                         concept_layer_usage=max(0, min(100, int(layer_usage if layer_usage is not None
                                                                 else profile(cuda)['concept_layer_usage']))),
+                        concept_tabular_context=bool(tabular_context),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)

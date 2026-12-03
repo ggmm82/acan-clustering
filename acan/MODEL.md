@@ -140,6 +140,9 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 **Limiti.** La riga è una compressione: conserva contenuto globale, ordine locale e ordine dei segmenti, non la posizione arbitraria di ogni token. Una $X$ = una riga: il tabulare impara da molte righe; con una sola coppia $(X,y)$ memorizza, non generalizza. Per una dipendenza su una posizione arbitraria dentro il milione di token serve un encoder sequenziale (attention/SSM/retrieval); per contenuto globale e ordine locale/strutturato questa codifica è la strada. La scansione di 1M token va fatta in streaming; le feature scelte determinano il tetto di ciò che il modello può imparare.
 
+**Integrazione nel modello generativo.** L'opzione di coda `concept_tabular_context` abilita questa riga **a ogni posizione**: il vettore $x_t$ diventa `stato locale + riga finestra`, il learner resta `ConceptLevel`/EM e il target resta il token successivo. È spenta di default: l'A/B sul corpus reale (6–10M token, stessa validazione) decide se diventa il default. Il checkpoint salva `context_features`, i token/gruppi e gli n-grammi scelti e la finestra; i checkpoint precedenti restano leggibili con l'opzione spenta.
+
+
 ---
 
 ### 4 · Teorema di unificazione dell'apprendimento: gradiente naturale di Fisher ed EM

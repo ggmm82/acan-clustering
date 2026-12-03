@@ -156,12 +156,48 @@ class UnifiedConceptLMTests(unittest.TestCase):
             cur.observe(int(tok), remember=True)
         np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-6, atol=1e-7)
 
+    def test_tabular_context_rows_are_appended_per_position(self):
+        """The window row is built for every prefix, appended to x_t, and survives the checkpoint."""
+        stream = _make_contextual_corpus(n_docs=40, seed=31)
+        val = _make_contextual_corpus(n_docs=10, seed=32)
+        model = UnifiedConceptLM.for_queue(
+            vocabulary=24, eos=0, budget=1 << 24, max_context=64,
+            growth=True, limits=dict(max_concepts=16, max_layers=2),
+            start=dict(dim=8, concepts=6), seed=0,
+            context_features=True, feature_tokens=16, feature_ngrams=8, feature_segments=4,
+        )
+        model.decide_on = val
+        model.add(stream, stream, [val], lambda: None)
+        self.assertIsNotNone(model.feature_encoder)
+        self.assertGreater(model.feature_dim, 0)
+        self.assertEqual(model.levels[0].dim_x, model.encoder.dim + model.feature_dim)
+        nll = float(-model.logp(val, np.arange(1, len(val))).mean())
+        self.assertTrue(np.isfinite(nll))
+        arrays = dict(model.arrays())
+        cfg = json.loads(bytes(arrays['unified_lm.config']).decode())
+        self.assertTrue(cfg['context_features'])
+        self.assertEqual(cfg['feature_spec']['segments'], 4)
+        reloaded = UnifiedConceptLM.from_arrays(arrays)
+        self.assertIsNotNone(reloaded.feature_encoder)
+        self.assertEqual(reloaded.levels[0].dim_x, reloaded.encoder.dim + reloaded.feature_dim)
+        self.assertAlmostEqual(nll, float(-reloaded.logp(val, np.arange(1, len(val))).mean()), places=8)
+        doc = np.r_[0, stream[:20]]
+        bulk = model.targets(doc)
+        cur = model.cursor(())
+        streamed = []
+        for tok in doc[1:]:
+            streamed.append(float(cur.distribution()[int(tok)]))
+            cur.observe(int(tok), remember=True)
+        np.testing.assert_allclose(bulk, np.asarray(streamed), rtol=1e-5, atol=1e-6)
+
     def test_queue_incremental_add_warm_start_and_introspection(self):
         """Verify full queue lifecycle: for_queue, incremental add(), warm_start, graph(), explain(), options."""
         from acan.lm.queue_options import validate_options
         opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'))
         self.assertEqual(opts['concept_growth_kinds'], ['concetti', 'strato'])
         self.assertTrue(opts['concept_receptive_growth'])
+        self.assertFalse(opts['concept_tabular_context'])
+        self.assertEqual(opts['concept_feature_tokens'], 128)
         self.assertFalse(validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
                                                concept_receptive_growth=False))['concept_receptive_growth'])
 
