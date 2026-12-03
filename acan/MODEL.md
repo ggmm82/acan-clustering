@@ -140,6 +140,13 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 **Limiti.** La riga è una compressione: conserva contenuto globale, ordine locale e ordine dei segmenti, non la posizione arbitraria di ogni token. Una $X$ = una riga: il tabulare impara da molte righe; con una sola coppia $(X,y)$ memorizza, non generalizza. Per una dipendenza su una posizione arbitraria dentro il milione di token serve un encoder sequenziale (attention/SSM/retrieval); per contenuto globale e ordine locale/strutturato questa codifica è la strada. La scansione di 1M token va fatta in streaming; le feature scelte determinano il tetto di ciò che il modello può imparare.
 
+#### 3.6 · Modello tabulare puro per il prossimo token
+
+`acan/lm/tabular_lm.py` realizza la sostituzione pura: per **ogni posizione** `WindowFeatureEncoder` costruisce la riga dal prefisso e il `ConceptModel` tabulare impara $p(\text{prossimo token} \mid \text{riga})$. Non c'è encoder locale, né EMA, né lessico/episodico, né `ConceptLevel`/morfogenesi: solo testo→tabella e learner tabulare. Il target da 32.000 token può essere fattorizzato in **gruppo + token** (`factorized=True`), così il learner resta lo stesso `ConceptModel` ma su due tabelle.
+
+È un modello separato: non è ancora il default della coda finché un A/B reale non mostra una NLL migliore; il test sintetico mostra che la finestra intera (non solo gli ultimi token) predice il prossimo token. La GUI e la coda restano sul modello attuale finché l'A/B non decide.
+
+
 ---
 
 ### 4 · Teorema di unificazione dell'apprendimento: gradiente naturale di Fisher ed EM

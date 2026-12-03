@@ -1,0 +1,35 @@
+"""Tests for the pure tabular next-token model."""
+
+import unittest
+
+import numpy as np
+
+from acan.lm.tabular_lm import TabularNextTokenModel
+
+
+class TabularNextTokenTest(unittest.TestCase):
+    V = 16
+    A, B, C, D = 1, 2, 3, 4
+    FILL = np.arange(5, V)
+
+    def sequence(self, rng, cue, target=None, length=40):
+        ids = rng.choice(self.FILL, size=length).astype(np.int64)
+        ids[-2] = cue
+        if target is not None:
+            ids[-1] = target
+        return ids
+
+    def test_pure_tabular_model_predicts_from_the_whole_window(self):
+        rng = np.random.default_rng(7)
+        train = [self.sequence(rng, self.A, self.C) for _ in range(160)]
+        train += [self.sequence(rng, self.B, self.D) for _ in range(160)]
+        model = TabularNextTokenModel(
+            self.V, token_vocab=[self.A, self.B, self.C, self.D],
+            ngram_vocab=[(self.A,), (self.B,)], segments=4, window=64,
+            eos=0, max_concepts=64, seed=3,
+        ).fit(train)
+        test = [self.sequence(rng, self.A) for _ in range(60)]
+        test += [self.sequence(rng, self.B) for _ in range(60)]
+        expected = [self.C] * 60 + [self.D] * 60
+        predicted = [model.next_token(seq) for seq in test]
+        self.assertGreaterEqual(float(np.mean(np.asarray(predicted) == expected)), .9)

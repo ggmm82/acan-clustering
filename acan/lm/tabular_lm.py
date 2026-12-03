@@ -1,0 +1,95 @@
+"""A pure tabular next-token model: text window -> row -> tabular concept model.
+
+There is no local encoder, no ConceptLevel, no lexical/episodic memory and no morphogenesis:
+for every position the prefix is converted into a fixed tabular row by
+:class:`acan.lm.tabular_text.WindowFeatureEncoder`, and the tabular ``ConceptModel`` learns
+``p(next token | row)``.  With ``factorized=True`` the target is split into the lexical group and
+then the token inside the group, so the tabular model remains practical with a 32k vocabulary.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from acan.core.concepts import ConceptModel
+from .tabular_text import WindowFeatureEncoder
+
+
+class TabularNextTokenModel:
+    """Pure tabular language model: one row per position, target the next token."""
+
+    def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
+                 segments=16, window=1_000_000, eos=0, factorized=False,
+                 max_concepts=256, seed=0, **concept_options):
+        self.encoder = WindowFeatureEncoder(
+            vocabulary, groups=groups, token_vocab=token_vocab, ngram_vocab=ngram_vocab,
+            segments=segments, window=window, eos=eos,
+        )
+        self.factorized = bool(factorized)
+        self.max_concepts = int(max_concepts)
+        self.seed = int(seed)
+        self.concept_options = dict(concept_options)
+        self.model = None
+        self.group_model = None
+        self.token_models = {}
+
+    def _options(self):
+        base = dict(max_concepts=self.max_concepts, seed=self.seed, covariance=True)
+        base.update(self.concept_options)
+        return base
+
+    def _rows(self, sequences):
+        rows, labels = [], []
+        for seq in sequences:
+            features = self.encoder.features_document(seq)
+            rows.append(features[:-1])
+            labels.append(np.asarray(seq, np.int64)[1:])
+        return np.vstack(rows), np.concatenate(labels)
+
+    def fit(self, sequences):
+        X, y = self._rows(sequences)
+        frame = pd.DataFrame(X, columns=self.encoder.feature_names)
+        if not self.factorized or self.encoder.groups is None:
+            frame['y'] = [f't{int(t)}' for t in y]
+            self.model = ConceptModel(**self._options())
+            self.model.fit(frame, ['y'])
+            return self
+        groups = self.encoder.groups[y]
+        group_frame = frame.copy()
+        group_frame['y'] = [f'g{int(g)}' for g in groups]
+        self.group_model = ConceptModel(**self._options())
+        self.group_model.fit(group_frame, ['y'])
+        for gid in np.unique(groups):
+            index = np.flatnonzero(groups == gid)
+            subset = frame.iloc[index].copy()
+            subset['y'] = [f't{int(t)}' for t in y[index]]
+            model = ConceptModel(**self._options())
+            model.fit(subset, ['y'])
+            self.token_models[int(gid)] = model
+        return self
+
+    def predict_proba(self, sequence):
+        row = self.encoder.encode(sequence)
+        frame = pd.DataFrame([row], columns=self.encoder.feature_names)
+        if self.model is not None:
+            probability, classes = self.model.predict_proba(frame, 'y')
+            return probability, np.asarray([int(str(c)[1:]) for c in classes])
+        if self.group_model is None:
+            probability = np.zeros(self.encoder.vocabulary)
+            probability[int(sequence[-1])] = 1.0
+            return probability, np.arange(self.encoder.vocabulary)
+        group_p, group_classes = self.group_model.predict_proba(frame, 'y')
+        probability = np.zeros(self.encoder.vocabulary, np.float64)
+        for j, gid in enumerate(group_classes):
+            g = int(str(gid)[1:])
+            model = self.token_models.get(g)
+            if model is None:
+                continue
+            p, classes = model.predict_proba(frame, 'y')
+            probability[np.asarray([int(str(c)[1:]) for c in classes], np.int64)] += group_p[0, j] * p[0]
+        return probability, np.arange(self.encoder.vocabulary)
+
+    def next_token(self, sequence):
+        probability, classes = self.predict_proba(sequence)
+        return int(np.asarray(classes)[int(np.argmax(probability))])

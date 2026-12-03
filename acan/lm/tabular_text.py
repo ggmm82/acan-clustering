@@ -281,3 +281,181 @@ class TextTabularClassifier:
         probability, classes = self.predict_proba(sequences)
         return np.asarray(classes)[probability.argmax(1)]
 
+
+class WindowFeatureEncoder:
+    """Causal prefix row for next-token prediction.
+
+    The features at position ``i`` use only ``ids[:i+1]`` and predict ``ids[i+1]``: the same
+    text-to-tabular row as :class:`TextFeatureEncoder`, but computed on the prefix and with a
+    ``step`` state so the unified model can use it per position.
+    """
+
+    def __init__(self, vocabulary, groups=None, token_vocab=None, group_vocab=None,
+                 ngram_vocab=None, segments=16, segment_token_vocab=None,
+                 segment_group_vocab=None, eos=0, window=1_000_000):
+        self.vocabulary = int(vocabulary)
+        self.eos = int(eos)
+        self.groups = None if groups is None else np.asarray(groups, np.int64)
+        default_tokens = range(min(self.vocabulary, 128))
+        self.token_vocab = np.asarray(sorted({int(t) for t in (token_vocab if token_vocab is not None
+                                                               else default_tokens)}), np.int64)
+        self.n_groups = int(self.groups.max()) + 1 if self.groups is not None and len(self.groups) else 0
+        self.group_vocab = (np.arange(self.n_groups, dtype=np.int64) if self.groups is not None
+                            and group_vocab is None else np.asarray(sorted({int(g) for g in (group_vocab or ())}), np.int64))
+        self.ngram_vocab = [] if ngram_vocab is None else [tuple(int(t) for t in gram) for gram in ngram_vocab]
+        self.segments = max(1, int(segments))
+        self.segment_token_vocab = np.asarray(sorted({int(t) for t in (segment_token_vocab
+                                                                       if segment_token_vocab is not None
+                                                                       else self.token_vocab[:16])}), np.int64)
+        self.segment_group_vocab = np.asarray(sorted({int(g) for g in (segment_group_vocab
+                                                                       if segment_group_vocab is not None
+                                                                       else self.group_vocab[:16])}), np.int64)
+        self.window = max(1, int(window))
+        self._names = self._feature_names()
+
+    def _feature_names(self):
+        names = [f'token_{i}' for i in range(len(self.token_vocab))]
+        names += [f'group_{i}' for i in range(len(self.group_vocab))]
+        names += [f'ngram_{i}' for i in range(len(self.ngram_vocab))]
+        names += [f'segment_{i}' for i in range(self.segments)]
+        names += [f'segment_token_{i}' for i in range(len(self.segment_token_vocab))]
+        names += [f'segment_group_{i}' for i in range(len(self.segment_group_vocab))]
+        names += ['segment_length', 'log_length', 'unique_fraction', 'entropy', 'eos_fraction']
+        return names
+
+    @property
+    def feature_names(self):
+        return list(self._names)
+
+    @property
+    def width(self):
+        return len(self._names)
+
+    def _ngram_matches(self, ids):
+        T = len(ids)
+        out = np.zeros((T, len(self.ngram_vocab)), np.float64)
+        for k, gram in enumerate(self.ngram_vocab):
+            order = len(gram)
+            if order == 0 or order > T:
+                continue
+            match = np.ones(T - order + 1, bool)
+            for j, tok in enumerate(gram):
+                match &= (ids[j:T - order + 1 + j] == tok)
+            out[order - 1:, k] = match
+        return out
+
+    def _row(self, token_counts, group_counts, ngram_counts, seg_index, seg_token, seg_group,
+             seg_len, position, unique, eos_count):
+        n = max(position, 1)
+        token = token_counts / n
+        group = group_counts / n
+        ngram = ngram_counts / n
+        onehot = np.zeros(self.segments, np.float64)
+        onehot[int(seg_index)] = 1.0
+        seg_n = max(seg_len, 1)
+        seg_t = seg_token / seg_n
+        seg_g = seg_group / seg_n
+        seg_fraction = np.array([min(seg_len / max(self.window / self.segments, 1.0), 1.0)], np.float64)
+        p = group_counts / n
+        p = p[p > 0]
+        entropy = float(-(p * np.log(p)).sum()) if len(p) else 0.0
+        stats = np.array([np.log1p(position), unique / n, entropy, eos_count / n], np.float64)
+        return np.concatenate([token, group, ngram, onehot, seg_t, seg_g, seg_fraction, stats]).astype(np.float32)
+
+    def features_document(self, ids):
+        ids = np.asarray(ids, np.int64)
+        T = len(ids)
+        if not T:
+            return np.zeros((0, self.width), np.float32)
+        token_cum = np.cumsum(ids[:, None] == self.token_vocab[None, :], axis=0, dtype=np.float64)
+        if self.groups is not None and len(self.group_vocab):
+            gids = self.groups[ids]
+            group_cum = np.cumsum(gids[:, None] == self.group_vocab[None, :], axis=0, dtype=np.float64)
+        else:
+            group_cum = np.zeros((T, len(self.group_vocab)), np.float64)
+        ngram_cum = np.cumsum(self._ngram_matches(ids), axis=0)
+        positions = np.arange(T, dtype=np.int64)
+        seg_index = np.minimum((positions * self.segments) // self.window, self.segments - 1)
+        change = np.r_[True, seg_index[1:] != seg_index[:-1]]
+        starts = np.maximum.accumulate(np.where(change, positions, 0))
+        seg_len = positions - starts + 1
+        prev_t = np.where((starts > 0)[:, None], token_cum[np.maximum(starts - 1, 0)], 0.0)
+        seg_token = token_cum[:, :len(self.segment_token_vocab)] - prev_t[:, :len(self.segment_token_vocab)]
+        if group_cum.shape[1]:
+            prev_g = np.where((starts > 0)[:, None], group_cum[np.maximum(starts - 1, 0)], 0.0)
+            seg_group = group_cum[:, :len(self.segment_group_vocab)] - prev_g[:, :len(self.segment_group_vocab)]
+        else:
+            seg_group = np.zeros((T, 0), np.float64)
+        seen, unique, eos_cum = set(), np.zeros(T), np.cumsum(ids == self.eos)
+        for i, tok in enumerate(ids):
+            seen.add(int(tok))
+            unique[i] = len(seen)
+        rows = [self._row(token_cum[i], group_cum[i], ngram_cum[i], seg_index[i], seg_token[i],
+                          seg_group[i], seg_len[i], i + 1, unique[i], eos_cum[i]) for i in range(T)]
+        return np.vstack(rows).astype(np.float32)
+
+    def initial_state(self):
+        return dict(tokens=np.zeros(len(self.token_vocab), np.float64),
+                    groups=np.zeros(len(self.group_vocab), np.float64),
+                    ngrams=np.zeros(len(self.ngram_vocab), np.float64),
+                    seg_tokens=np.zeros(len(self.segment_token_vocab), np.float64),
+                    seg_groups=np.zeros(len(self.segment_group_vocab), np.float64),
+                    segment=0, seg_len=0, position=0, history=[], seen=set(), eos_count=0)
+
+    def step(self, state, token):
+        token = int(token)
+        state = dict(state, tokens=state['tokens'].copy(), groups=state['groups'].copy(),
+                     ngrams=state['ngrams'].copy(), seg_tokens=state['seg_tokens'].copy(),
+                     seg_groups=state['seg_groups'].copy(), history=list(state['history']),
+                     seen=set(state['seen']))
+        state['position'] += 1
+        pos = state['position']
+        loc = np.flatnonzero(self.token_vocab == token)
+        if len(loc):
+            state['tokens'][loc[0]] += 1.0
+        if self.groups is not None and len(self.group_vocab):
+            g = int(self.groups[token])
+            loc = np.flatnonzero(self.group_vocab == g)
+            if len(loc):
+                state['groups'][loc[0]] += 1.0
+        order = max((len(g) for g in self.ngram_vocab), default=0)
+        state['history'].append(token)
+        for k, gram in enumerate(self.ngram_vocab):
+            if len(gram) and len(state['history']) >= len(gram) and tuple(state['history'][-len(gram):]) == gram:
+                state['ngrams'][k] += 1.0
+        if order:
+            state['history'] = state['history'][-max(order - 1, 1):]
+        new_segment = min(((pos - 1) * self.segments) // self.window, self.segments - 1)
+        if new_segment != state['segment']:
+            state['segment'], state['seg_len'] = new_segment, 0
+            state['seg_tokens'][:] = 0.0
+            state['seg_groups'][:] = 0.0
+        state['seg_len'] += 1
+        loc = np.flatnonzero(self.segment_token_vocab == token)
+        if len(loc):
+            state['seg_tokens'][loc[0]] += 1.0
+        if self.groups is not None and len(self.segment_group_vocab):
+            g = int(self.groups[token])
+            loc = np.flatnonzero(self.segment_group_vocab == g)
+            if len(loc):
+                state['seg_groups'][loc[0]] += 1.0
+        state['seen'].add(token)
+        if token == self.eos:
+            state['eos_count'] += 1
+        row = self._row(state['tokens'], state['groups'], state['ngrams'], state['segment'],
+                        state['seg_tokens'], state['seg_groups'], state['seg_len'], pos,
+                        len(state['seen']), state['eos_count'])
+        return row, state
+
+    def encode(self, ids):
+        rows = self.features_document(ids)
+        return rows[-1] if len(rows) else np.zeros(self.width, np.float32)
+
+    def encode_frame(self, sequences, labels=None):
+        rows = [self.encode(seq) for seq in sequences]
+        frame = pd.DataFrame(np.vstack(rows) if rows else np.zeros((0, self.width), np.float32),
+                             columns=self.feature_names)
+        if labels is not None:
+            frame['y'] = list(labels)
+        return frame
+
