@@ -52,7 +52,8 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if int(config.get('total_steps') or 0) != 1:       # the tabular model is fitted in one bounded pass
         config['total_steps'] = 1
         store.set_config(identifier, config)
-    limit = int(config.get('tabular_max_tokens') or 0) or None
+    limit = int(config.get('tabular_max_tokens') or 0) or 10_000_000
+    limit = min(limit, len(train))
     docs = _documents(train, eos, max_context, limit)
     if not docs:
         raise ValueError('Nessun documento utilizzabile per il modello tabellare.')
