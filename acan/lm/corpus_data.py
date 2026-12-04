@@ -67,6 +67,14 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
     # Entries beyond the durable byte offset belong to a partial interrupted write.
     seen.execute('DELETE FROM documents WHERE source_offset>=?', (progress['source_offset'],));seen.commit()
     files = {role:(directory/(role+'.bin')).open('r+b' if (directory/(role+'.bin')).exists() else 'w+b') for role in ROLES}
+    last_ui = 0.0
+
+    def tell(event, force=False):
+        nonlocal last_ui
+        now = time.monotonic()
+        if report is not None and (force or now - last_ui >= 1.0):
+            report(event)
+            last_ui = now
 
     def write_text(role, text, read_offset):
         """Encode a document in bounded character chunks and write its tokens without holding them all."""
@@ -82,8 +90,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                     files[role].flush()
                     seen.commit()
                     atomic_json(metadata, progress)
-                    if report is not None:
-                        report(dict(progress, phase='tokens', read_offset=read_offset))
+                    tell(dict(progress, phase='tokens', read_offset=read_offset))
                     last = now
         if tokenizer.eos_token_id is not None:
             files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
@@ -94,8 +101,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
         for role, stream in files.items():
             stream.flush();os.fsync(stream.fileno())
         seen.commit();atomic_json(metadata, progress)
-        if report is not None:
-            report(dict(progress, phase=phase, read_offset=int(progress.get('source_offset') or 0)))
+        tell(dict(progress, phase=phase, read_offset=int(progress.get('source_offset') or 0)), force=True)
     try:
         for role,stream in files.items():
             stream.truncate(progress['tokens'][role]*4);stream.seek(0,os.SEEK_END)
@@ -105,13 +111,13 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                 if should_pause():
                     commit();raise PreparationPaused()
                 if report is not None:
-                    report(dict(progress, phase='reading', read_offset=stream.tell()))
+                    tell(dict(progress, phase='reading', read_offset=stream.tell()))
                 offset=stream.tell();item=document(stream,name.lower().endswith('.jsonl'))
                 if item is None:
                     break
                 text,role=item
                 if report is not None:
-                    report(dict(progress, phase='document', read_offset=stream.tell(), document_bytes=len(text)))
+                    tell(dict(progress, phase='document', read_offset=stream.tell(), document_bytes=len(text)))
                 normalized=' '.join(text.split())
                 if normalized:
                     digest=hashlib.sha256(normalized.encode()).hexdigest()
@@ -120,7 +126,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                         if role is None:
                             bucket=int(digest[:8],16)%100
                             role='train' if bucket<80 else 'validation' if bucket<90 else 'test'
-                        write_text(role, text, offset)
+                        write_text(role, text, stream.tell())
                         progress['documents'][role]+=1
                     else:
                         progress['duplicates']+=1
