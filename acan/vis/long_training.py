@@ -477,8 +477,15 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     before = progress.get('baseline_nll')
     perplexity = math.exp(nll) if nll is not None and nll < 700 else None
     size = (progress.get('network') or {}).get('bytes') or progress.get('statistics_bytes')
+    structure = progress.get('structure') or {}
+    if status == 'completed':
+        advance = 'finito'
+    elif structure:
+        advance = f"{structure.get('phase', 'impara')} {int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,}"
+    else:
+        advance = f'passo {step:,}'
     return html.Div([dbc.Row([
-        _tile('Avanzamento', 'finito' if status == 'completed' else f'passo {step:,}',
+        _tile('Avanzamento', advance,
               f"{progress.get('tokens_trained', 0):,} token letti · il modello è pronto dopo il primo passo"),
         _tile('Errore su testo mai visto', '—' if nll is None else f'{nll:.3f}',
               'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),

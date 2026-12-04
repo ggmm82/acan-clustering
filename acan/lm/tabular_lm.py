@@ -94,7 +94,7 @@ class TabularNextTokenModel:
             labels.append(seq[positions + 1])
         return np.vstack(rows), np.concatenate(labels)
 
-    def fit(self, sequences, max_rows=None):
+    def fit(self, sequences, max_rows=None, progress=None):
         X, y = self._rows(sequences, max_rows=max_rows)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
         if self.semantic:
@@ -103,23 +103,27 @@ class TabularNextTokenModel:
             for j, label in enumerate(self.embed_labels):
                 frame[label] = vectors[:, j]
             self.model = ConceptModel(**self._options())
+            self.model.report = progress
             self.model.fit(frame, self.embed_labels)
             return self
         if not self.factorized or self.encoder.groups is None:
             frame['y'] = [f't{int(t)}' for t in y]
             self.model = ConceptModel(**self._options())
+            self.model.report = progress
             self.model.fit(frame, ['y'])
             return self
         groups = self.encoder.groups[y]
         group_frame = frame.copy()
         group_frame['y'] = [f'g{int(g)}' for g in groups]
         self.group_model = ConceptModel(**self._options())
+        self.group_model.report = progress
         self.group_model.fit(group_frame, ['y'])
         for gid in np.unique(groups):
             index = np.flatnonzero(groups == gid)
             subset = frame.iloc[index].copy()
             subset['y'] = [f't{int(t)}' for t in y[index]]
             model = ConceptModel(**self._options())
+            model.report = progress
             model.fit(subset, ['y'])
             self.token_models[int(gid)] = model
         return self
@@ -211,11 +215,11 @@ class TabularNextTokenModel:
             return pickle.load(stream)
 
 
-def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None, **options):
+def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None, progress=None, **options):
     """Train the pure tabular model locally: PPMI token space, rows per position, semantic target."""
     from .unified_concept_lm import build_token_space
     train_ids = np.concatenate([np.asarray(seq, np.int64) for seq in sequences])
     embeddings = build_token_space(train_ids, vocabulary, embed_dim, eos=0)[0] if semantic else None
     model = TabularNextTokenModel(vocabulary, semantic=semantic, embeddings=embeddings, **options)
-    model.fit(sequences, max_rows=max_rows)
+    model.fit(sequences, max_rows=max_rows, progress=progress)
     return model
