@@ -218,8 +218,8 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Row([
                 dbc.Col([html.H5('1 · Il tuo testo (facoltativo)'), html.Small('Carica i tuoi documenti al passo 1 della pagina, «I tuoi documenti».', className='text-muted d-block'), html.P('Testo (.txt, .md, .py), .jsonl con un campo «text» per riga, documenti e archivi (.docx, .pdf, .epub, .zip), immagini (.png, .jpg, .webp, .bmp), suoni (.wav, .mp3, .ogg, .flac, .m4a) e video (.gif, .mp4, .webm, .mov): tutto diventa token da solo; per audio e video compressi il worker scarica ffmpeg la prima volta che serve. Le immagini diventano 32×32 a 256 colori, i suoni 8 kHz, le animazioni 16×16 a 4 fotogrammi al secondo.', className='small text-muted'), dcc.Dropdown(id='lm-corpus', placeholder='Scegli un testo già caricato')], md=6),
                 dbc.Col([html.H5('2 · Il progetto'),
-                         html.Small('Il modello a concetti: nessuna dimensione da scegliere, cresce con il testo che conta.', className='text-muted d-block mb-2'),
-                         dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello a concetti'),
+                         html.Small('Il modello tabellare puro: una riga per posizione, predice il vettore del prossimo token.', className='text-muted d-block mb-2'),
+                         dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello tabellare'),
                          html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
             dbc.Accordion([dbc.AccordionItem([
@@ -227,7 +227,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo è letto dal modello unificato a concetti: ogni posizione diventa una riga contestuale multi-scala, i livelli apprendono statistiche congiunte contesto+target con EM naturale supervisionato e crescono tramite split/merge selettivo e livelli residui calibrati con categorical_reading.', className='small text-muted'),
+                html.P('Il testo è letto dal modello tabellare puro: ogni posizione diventa una riga contestuale multi-scala; la riga predice il vettore semantico del prossimo token e la decodifica sceglie il token più vicino fra gli embedding. Il contesto e la dimensione si scelgono nella pagina della coda.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -259,11 +259,13 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 
 
 def manual_config(corpus, name, steps, length, save_steps, validation):
-    """A project of the manual form: the concept network."""
+    """A project of the manual form: the pure tabular model."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
-                protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
-                validation_batches=int(validation or 8), device='auto',
-                chat_probes=True)
+                protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
+                validation_batches=int(validation or 8), device='auto', chat_probes=True,
+                tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
+                tabular_max_concepts=4096, tabular_max_tokens=10_000_000, tabular_max_rows=200_000,
+                tabular_decode_temperature=1.0)
 
 
 def media_view(text, small=False):

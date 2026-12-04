@@ -1,4 +1,8 @@
-# ACAN 12 · Modello Algebrico Unificato a Concetti per Dati Tabulari e Linguaggio
+# ACAN 12 · Modello tabellare del testo
+
+Versione **12.2.0**.
+
+> Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): una riga per posizione, predizione del vettore semantico del prossimo token e decodifica con gli embedding. Il modello a concetti descritto sotto resta per i progetti e i checkpoint esistenti.
 
 ## Matematica
 
@@ -104,8 +108,8 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 |---|---|---|---|---|
 | Canali contestuali | 8 (oppure `concept_max_dim // embed_dim` se l'utente imposta un tetto di larghezza) | `_run_receptive_morphogenesis` | No: envelope | la riga contestuale è $D_x = (\text{canali}) \cdot d_e$; 8 canali × 16 = 128 colonne. Il run usa 5 canali = 80 |
 | Lag massimo | $\min(5,\ \text{mediana dei documenti}-1)$ | `_run_receptive_morphogenesis` | No: envelope; i lag effettivi sono scelti | evita righe troppo lunghe; un lag oltre la mediana del documento non ha storia da leggere. Il run usa 0, 1, 2 |
-| Larghezza base $d_e$ | 16 (fino a 32 con `concept_start_dim`) | `for_queue` | No: inizializzazione | è la larghezza dell'embedding dei token; il contesto cresce moltiplicando per i canali |
-| Contesto massimo | 512 token | `concept_context` | No: opzione di coda | limite di lettura del documento, non un parametro del modello |
+| Larghezza base $d_e$ | 16 (fino a 1024 con `tabular_start_dim`) | `for_queue` | No: inizializzazione | è la larghezza dell'embedding dei token; il contesto cresce moltiplicando per i canali |
+| Contesto massimo | 512 token | `tabular_context` | No: opzione di coda | limite di lettura del documento, non un parametro del modello |
 | Memoria lessicale | 524.288 / 1.048.576 / 524.288 contesti su budget 1 GiB | `_ensure_lex_layers` | No: capacità; i contesti sono appresi | il run reale usa 57,7 MB, non 400 MB: il tetto è una capacità, non un obiettivo |
 | Seguaci per contesto | 24 / 12 / 8 | `_ensure_lex_layers` | No: capacità | tabella sparsa; il resto della massa resta nel prior |
 | Seguaci per concetto | 1024 | `ConceptLevel.sparse_cap` | No: capacità | per $V > 4096$; la massa residua è conservata esattamente |
@@ -120,9 +124,55 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 
 **Perché 524.288/1.048.576/524.288.** Sono una frazione del budget dichiarato della coda (1 GiB), non un numero scelto dal modello. Il vecchio `NetText` da 4,89 usava 562 MB di memoria, ma comprendeva contesti di ordine superiore che qui non vengono reintrodotti. Il tetto attuale è una costante di sicurezza; può essere reso una frazione pura del budget (senza ceiling) se si vuole usare più memoria.
 
-**Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i limiti `concept_max_*`, ma non ancora questi valori interni; vanno esposti come diagnostic read-only o come opzioni di coda.
+**Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i parametri `tabular_*`; i limiti interni restano diagnostic read-only.
 
----
+#### 3.5 · Codifica tabellare di una sequenza variabile (prototipo)
+
+Il dominio tabulare riceve righe di feature già pronte; il testo è una sequenza. `acan/lm/tabular_text.py` costruisce una **riga fissa** da una sequenza di lunghezza qualsiasi, così il `ConceptModel` tabulare può imparare $p(y \mid \text{riga})$ senza cambiare la sua algebra:
+
+| Parte della riga | Cosa cattura | Come |
+|---|---|---|
+| conteggi di token e gruppi | contenuto globale | `bincount` o hash deterministico |
+| conteggi di n-grammi **scelti** | ordine locale | vocabolario esplicito o hash |
+| $S$ segmenti, in ordine | ordine strutturato | conteggi dei token scelti, media embedding, media stato locale, responsabilità dei concetti |
+| medie globali | contenuto | embedding, stato locale, concetti |
+| statistiche | forma del documento | lunghezza, unicità, entropia, quota di `eos` |
+
+La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il contenuto dei conteggi e delle medie. Se si passa un modello `UnifiedConceptLM` a `TextFeatureEncoder.from_model`, i suoi embedding, gruppi, stato locale e concetti diventano l'estrattore: ogni segmento riceve lo stato locale e le responsabilità dei concetti, mentre la riga conserva anche le medie globali.
+
+**La selezione delle feature è necessaria.** Con n-grammi espliciti `A B` / `B A` e un token globale `C`, il modello passa da **0,707** (soli conteggi di token) a **1,000**; l'ordine dei segmenti con i token di segmento scelti supera **0,85**. Dare invece tutti gli n-grammi hash in 256 colonne non basta: con 1.000 righe il `ConceptModel` non seleziona le feature rare e resta al livello dei soli conteggi. Per un corpus reale la selezione va fatta con il dominio, i top-$K$ del lessico o i contesti del modello; l'hash resta per le feature non selezionate.
+
+**Limiti.** La riga è una compressione: conserva contenuto globale, ordine locale e ordine dei segmenti, non la posizione arbitraria di ogni token. Una $X$ = una riga: il tabulare impara da molte righe; con una sola coppia $(X,y)$ memorizza, non generalizza. Per una dipendenza su una posizione arbitraria dentro il milione di token serve un encoder sequenziale (attention/SSM/retrieval); per contenuto globale e ordine locale/strutturato questa codifica è la strada. La scansione di 1M token va fatta in streaming; le feature scelte determinano il tetto di ciò che il modello può imparare.
+
+#### 3.6 · Modello tabulare puro per il prossimo token
+
+`acan/lm/tabular_lm.py` realizza la sostituzione pura: per **ogni posizione** `WindowFeatureEncoder` costruisce la riga dal prefisso e il `ConceptModel` tabulare impara $p(\text{prossimo token} \mid \text{riga})$. Non c'è encoder locale, né EMA, né lessico/episodico, né `ConceptLevel`/morfogenesi: solo testo→tabella e learner tabulare. Il target da 32.000 token può essere fattorizzato in **gruppo + token** (`factorized=True`), così il learner resta lo stesso `ConceptModel` ma su due tabelle.
+
+È il modello dei nuovi progetti. Il vecchio `concepts` resta leggibile e generabile dai checkpoint esistenti, ma non è più selezionabile nella GUI.
+
+**Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti: `validate_options` rifiuta una nuova coda `concepts` senza `legacy=True`, che serve solo all’import/archivio e alle code già salvate.
+
+#### 3.7 · Parametri del modello tabellare
+
+| Parametro | Default | Intervallo | Cosa cambia |
+|---|---|---|---|
+| `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
+| `tabular_start_dim` | 32 | 0 (automatico) o 4…4.096 | coordinate dell'embedding e del target semantico |
+| `tabular_feature_segments` | 32 | 2…4.096 | segmenti in cui la riga riassume il passato |
+| `tabular_max_concepts` | 4.096 | 2…1.048.576 | celle del `ConceptModel` per posizione |
+| `tabular_max_tokens` | 10.000.000 | 0…1.000.000.000 | token usati nel fit; 0 = automatico 10M |
+| `tabular_max_rows` | 200.000 | 0…50.000.000 | posizioni campionate per il fit; 0 = tutte |
+| `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
+
+Con un contesto da 1M il trainer non materializza tutte le posizioni: `features_document` accetta le posizioni da calcolare e `tabular_max_rows` campiona le righe (default 200.000), mentre la generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nel numero di righe campionate, non quadratico nel contesto.
+
+**Export.** L'export di un checkpoint tabellare è un pacchetto autonomo: `model.pkl`, i file del tokenizer, i moduli `acan/` che il pickle importa, `generate.py` e `requirements.txt`. `python generate.py "..." --tokens 64` funziona senza installare ACAN e senza una classe `transformers`; non è un modello `pipeline`, è il runtime del modello tabellare.
+
+Questi sono gli unici parametri del modello esposti dalla GUI. I vecchi `concept_*` restano accettati solo per i progetti e i checkpoint creati prima del passaggio e non vengono più mostrati né inviati dai nuovi progetti; `concept_piece` resta interno alla coda come dimensione del pezzo, non è un parametro del modello.
+
+
+
+
 ---
 
 ### 4 · Teorema di unificazione dell'apprendimento: gradiente naturale di Fisher ed EM
