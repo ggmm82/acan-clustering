@@ -2,7 +2,8 @@
 
 ACAN (Algebraic Concept Attention Network) scopre concetti in una tabella, li
 usa per prevedere e completare valori mancanti, e con gli stessi concetti
-costruisce un modello linguistico: la rete a concetti. Backend NumPy, PyTorch
+costruisce il modello del testo: il tabellare puro per i nuovi progetti, il
+vecchio modello a concetti per i checkpoint esistenti. Backend NumPy, PyTorch
 opzionale. Richiede Python 3.12 o successivo, la versione delle immagini del sito.
 
 ## Il modello
@@ -11,11 +12,12 @@ Nel tabulare e nel generativo ACAN 12 usa gli stessi oggetti — concetti descri
 statistiche sufficienti additive, appartenenza a posteriori, lettura gerarchica
 calibrata (`categorical_reading`) e una sola regola di apprendimento (`natural_em_step`):
 il gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$.
-Sul testo `UnifiedConceptLM` (`acan/lm/unified_concept_lm.py`) codifica ogni posizione
-come una riga tabulare continua multi-scala (lag e scale temporali EMA scoperte dai dati,
-non fissate a mano), aggiorna statistiche congiunte contesto+target in NumPy puro senza
-scorciatoie QKV classiche e fa crescere la gerarchia con split/merge selettivo guidato
-dall'errore predittivo. [Guida matematica e informatica](acan/MODEL.md).
+Per i nuovi progetti il modello del testo è il **tabellare puro**
+(`acan/lm/tabular_lm.py`): ogni posizione diventa una riga causale del prefisso e il
+`ConceptModel` impara il vettore semantico del prossimo token, che viene decodificato
+per distanza dagli embedding. Il vecchio `UnifiedConceptLM`
+(`acan/lm/unified_concept_lm.py`) resta leggibile e generabile dai checkpoint esistenti,
+ma non è più il modello dei nuovi progetti. [Guida matematica e informatica](acan/MODEL.md).
 
 I concetti sono disposti in **livelli**: sotto la radice i concetti generali,
 poi i comportamenti particolari. Ogni livello toglie alle osservazioni il
@@ -34,9 +36,8 @@ Stato, in breve:
 - **Tabelle.** Letter 97,9%, Sonar 85,5%, Titanic 81,7% (venti split per gli
   ultimi due), confrontati con KNN, Random Forest e HistGradientBoosting nello
   stesso protocollo.
-- **Linguaggio.** La rete a concetti nasce da zero e cresce con il testo che
-  legge: concetti, strati, punti di vista e larghezza si aggiungono quando una
-  gara sul testo nuovo dice che una rete più grande prevede meglio.
+- **Linguaggio.** Il tabellare puro parte da una tabella per posizione e predice il
+  prossimo token; il vecchio modello a concetti resta per i progetti già salvati.
 
 ## Installazione per lo sviluppo
 
