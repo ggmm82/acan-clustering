@@ -116,8 +116,11 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             continue
 
         def report(event):
-            state['structure'] = dict(phase=event.get('phase', 'learning'), done=int(event.get('rows') or 0),
-                                      piece=int(event.get('total') or len(train)), concepts=event.get('concepts'))
+            phase = event.get('phase', 'learning')
+            state['structure'] = dict(phase=phase,
+                                      done=int(event.get('concepts') if phase == 'levels' else (event.get('rows') or 0)),
+                                      piece=0 if phase == 'levels' else int(event.get('total') or len(train)),
+                                      concepts=event.get('concepts'))
             store.update(identifier, progress=state)
 
         if model is None:

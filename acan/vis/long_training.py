@@ -491,6 +491,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     elif structure:
         if structure.get('phase') == 'tokens':
             advance = f"{int(structure.get('done') or 0):,} token preparati"
+        elif structure.get('phase') == 'levels':
+            advance = f"concetti: {int(structure.get('done') or 0):,}"
         else:
             advance = f"{structure.get('phase', 'impara')} {int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,}"
     else:
@@ -1293,8 +1295,9 @@ def register(app):
         capabilities = (state or {}).get('capabilities') or {}
         memory = int(capabilities.get('memory_mb') or 0) or 4096
         auto_step = max(50_000, memory * 64)             # about 4 kB per row, a quarter of the memory
+        auto_concepts = max(512, auto_step // 128)      # roughly one concept every 128 rows
         presets = {
-            'auto': (max(auto_step, auto_step * 8), 32, 32, max(1024, auto_step // 4), 0, auto_step, 1.0),
+            'auto': (max(auto_step, auto_step * 8), 32, 32, auto_concepts, 0, auto_step, 1.0),
             'full': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
             'quick': (1024, 16, 16, 1024, 100000, 100000, 1.0),
         }
