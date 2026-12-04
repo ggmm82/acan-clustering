@@ -614,9 +614,7 @@ def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
     if progress.get('tabular_next'):
-        return html.Div([html.P('Il modello tabellare non ha un grafo di concetti: ogni posizione è una riga che predice '
-                                'il vettore del prossimo token, e la decodifica sceglie il token più vicino fra gli embedding.',
-                                className='text-muted')])
+        return html.Div([html.P('Il tabellare ha un grafo dei concetti aggregato: la sezione qui sotto mostra i concetti più pesanti e i loro legami, non tutti i 4.096; con 4.000 nodi il disegno completo sarebbe illeggibile.', className='text-muted')])
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
@@ -711,9 +709,12 @@ def concept_footprint_view(item):
 
 def graph_section(item):
     """The inspectable graph of the concept network, or what it is waiting for."""
-    if item['config'].get('architecture') == 'tabular-next':
-        return html.Div()
     progress = item['progress'] or {}
+    if item['config'].get('architecture') == 'tabular-next':
+        graph = network_graph_view(progress.get('network_graph'))
+        if graph is None:
+            return html.Div([html.P('Il grafo dei concetti del tabellare compare al primo passo: mostra i concetti più pesanti e i loro legami, non tutti i 4.096.', className='small text-muted')])
+        return graph
     graph = network_graph_view(progress.get('network_graph'))
     if graph is None:
         waiting = ('Il grafo dei concetti, strato per strato, compare appena i token sono pronti e la rete legge il primo brano.'

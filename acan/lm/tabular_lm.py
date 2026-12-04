@@ -102,6 +102,7 @@ class TabularNextTokenModel:
     def fit(self, sequences, max_rows=None, progress=None):
         X, y = self._rows(sequences, max_rows=max_rows, progress=progress)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
+        self.graph_rows = frame.iloc[:2048].copy()
         if self.semantic:
             vectors = self.embeddings[y]
             self.embed_labels = [f'e{j}' for j in range(vectors.shape[1])]
@@ -165,6 +166,7 @@ class TabularNextTokenModel:
         """One online step on a new block of text: the table learner keeps the concepts learned so far."""
         X, y = self._rows(sequences, max_rows=max_rows, progress=progress)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
+        self.graph_rows = frame.iloc[:2048].copy()
         if self.semantic:
             vectors = self.embeddings[y]
             self.embed_labels = [f'e{j}' for j in range(vectors.shape[1])]
@@ -243,6 +245,39 @@ class TabularNextTokenModel:
     def nbytes(self):
         import pickle
         return len(pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL))
+
+    def graph(self, top=64):
+        """A small graph of the tabular concepts: the heaviest nodes and the edges between them, not all 4000."""
+        if self.model is None or not hasattr(self.model, 'statistics') or not hasattr(self.model, 'assignments'):
+            return {}
+        s = self.model.statistics
+        masses = np.asarray(s['C'], np.float64)
+        if not len(masses):
+            return {}
+        limit = max(2, min(int(top), len(masses)))
+        chosen = np.argsort(-masses)[:limit]
+        rank = {int(index): place for place, index in enumerate(chosen)}
+        names = list(getattr(self, 'graph_rows', None).columns) if getattr(self, 'graph_rows', None) is not None else []
+        usable = [j for j, name in enumerate(names) if name not in self.embed_labels and name != 'y']
+        nodes = []
+        for index in chosen:
+            centres = np.asarray(s['U'][index], np.float64)
+            features = [names[j] for j in sorted(usable, key=lambda j: -abs(centres[j]))[:5]] if names else []
+            nodes.append(dict(id=f'c{int(index)}', group=1, mass=float(masses[index] / max(masses.sum(), 1e-12)),
+                              role='concetto', examples=features, heads=1))
+        edges = []
+        sample = getattr(self, 'graph_rows', None)
+        if sample is not None and len(sample):
+            try:
+                t = self.model.assignments(sample)
+                low, high, weight = self.model._edges(t)
+                for a, b, w in zip(low, high, weight):
+                    a, b = int(a), int(b)
+                    if a in rank and b in rank and a != b:
+                        edges.append(dict(source=f'c{a}', target=f'c{b}', weight=float(w), kind='legge insieme'))
+            except Exception:
+                edges = []
+        return dict(nodes=nodes, edges=edges, shown=len(nodes), total=int(len(masses)))
 
     def concepts(self):
         return []

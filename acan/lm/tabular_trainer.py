@@ -132,6 +132,10 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             model.partial_fit(docs, max_rows=None,
                               step=float(config.get('tabular_update_step', 0.5)), progress=report)
         evaluation = judge if judge else tune
+        graph = model.graph(top=64) if hasattr(model, 'graph') else None
+        if graph and graph.get('nodes'):
+            state['network_graph'] = graph
+            state['has_graph'] = True
         nll = _nll(model, evaluation)
         state.update(step=step, tokens_trained=int(state.get('tokens_trained') or 0) + int(sum(len(doc) - 1 for doc in docs)),
                      validation_nll=nll, best_validation_nll=min(nll, state.get('best_validation_nll') or nll))
@@ -139,7 +143,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             state['baseline_nll'] = nll
         state.pop('structure', None)
         store.update(identifier, progress=state)
-        store.record(identifier, step, {key: value for key, value in state.items() if key != 'structure'}, progress=state)
+        store.record(identifier, step, {key: value for key, value in state.items() if key not in ('structure', 'network_graph')}, progress=state)
         if step % save_steps == 0 or step == steps:
             _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
     state['step'] = steps
