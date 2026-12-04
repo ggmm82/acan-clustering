@@ -1034,38 +1034,35 @@ layout = html.Div([
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
-                 dict(label='Automatico (consigliato): contesto 1M, 4.096 concetti, passi da 200k token', value='auto'),
+                 dict(label='Automatico (consigliato): calcolato dalla RAM del worker', value='auto'),
                  dict(label='Prova rapida: 100k token in tutto, un passo, contesto breve', value='quick'),
                  dict(label='Corpus intero: tutti i token, passi da 200k', value='full'),
                  dict(label='Personalizzato: mostra i parametri', value='custom')]),
-             html.Small('Automatico e Corpus intero usano i valori adatti a una CPU normale; Prova rapida serve solo a verificare che il worker parta. Scegli Personalizzato solo se sai cosa cambiare.', className='text-muted d-block mb-2'),
+             html.Small('Automatico usa la memoria disponibile del worker per scegliere token per passo e concetti. Prova rapida serve solo a verificare che il worker parta. Personalizzato espone tutti i valori, senza tetti artificiali.', className='text-muted d-block mb-2'),
              html.Div([
                  dbc.Row([
                      dbc.Col([dbc.Label('Contesto (token)'),
-                              dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
-                                           options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
+                              dbc.Input(id='lm-long-tabular-context', type='number', value=1_048_576, min=1),
                               html.Small('Ampiezza temporale usata per definire i segmenti del prefisso; non è un taglio rigido del prefisso.', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Dimensione embedding'),
-                              dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
-                                           options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
+                              dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
                               html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Segmenti di contesto'),
-                              dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
-                                           options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
+                              dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
                               html.Small('Numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso.', className='text-muted d-block')], md=4),
                  ], className='mb-2'),
                  dbc.Row([
                      dbc.Col([dbc.Label('Concetti massimi'),
-                              dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
+                              dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2),
                               html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
-                              dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
+                              dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0),
                               html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Token per passo (circa una riga per token)'),
-                              dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1, max=50000000),
+                              dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1),
                               html.Small('Il corpus viene diviso in passi di questa dimensione; ogni passo usa tutte le sue righe, senza campionamento.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Temperatura di decodifica'),
-                              dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
+                              dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, step=0.05),
                               html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
                  ], className='mb-2'),
              ], id='lm-long-tabular-advanced', style={'display': 'none'}),
@@ -1282,10 +1279,13 @@ def register(app):
                   Output('lm-long-tabular-dim', 'value'), Output('lm-long-tabular-segments', 'value'),
                   Output('lm-long-tabular-concepts', 'value'), Output('lm-long-tabular-max-tokens', 'value'),
                   Output('lm-long-tabular-step-rows', 'value'), Output('lm-long-tabular-temperature', 'value'),
-                  Input('lm-long-tabular-profile', 'value'))
-    def tabular_profile(choice):
+                  Input('lm-long-tabular-profile', 'value'), State('lm-state', 'data'))
+    def tabular_profile(choice, state):
+        capabilities = (state or {}).get('capabilities') or {}
+        memory = int(capabilities.get('memory_mb') or 0) or 4096
+        auto_step = max(50_000, memory * 64)             # about 4 kB per row, a quarter of the memory
         presets = {
-            'auto': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
+            'auto': (max(auto_step, auto_step * 8), 32, 32, max(1024, auto_step // 4), 0, auto_step, 1.0),
             'full': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
             'quick': (1024, 16, 16, 1024, 100000, 100000, 1.0),
         }

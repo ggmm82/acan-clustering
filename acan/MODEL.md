@@ -156,14 +156,14 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 | Parametro | Default | Intervallo | Cosa cambia |
 |---|---|---|---|
-| `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | ampiezza temporale usata per definire i segmenti; non è un taglio rigido del prefisso |
-| `tabular_start_dim` | 32 | 0 (automatico) o 4…4.096 | coordinate dell'embedding e del target semantico |
-| `tabular_feature_segments` | 32 | 2…4.096 | numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso |
-| `tabular_max_concepts` | 4.096 | 2…1.048.576 | celle del `ConceptModel` per posizione |
-| `tabular_max_tokens` | 0 | 0…1.000.000.000 | token usati in totale; 0 = tutti, letti a passi |
-| `tabular_step_rows` | 200.000 | 1…50.000.000 | token per passo; ogni passo usa tutte le sue righe, senza campionamento |
-| `tabular_max_rows` | 0 | 0…50.000.000 | riservato: 0 = nessuna riduzione (il trainer usa tutte le righe del passo) |
-| `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
+| `tabular_context` | 1.048.576 | 1 o più (nessun tetto artificiale) | ampiezza temporale usata per definire i segmenti; non è un taglio rigido del prefisso |
+| `tabular_start_dim` | 32 | 0 o 1 o più | coordinate dell'embedding e del target semantico |
+| `tabular_feature_segments` | 32 | 1 o più | numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso |
+| `tabular_max_concepts` | 4.096 | 2 o più | celle del `ConceptModel` per posizione |
+| `tabular_max_tokens` | 0 | 0 o più | token usati in totale; 0 = tutti, letti a passi |
+| `tabular_step_rows` | 200.000 | 1 o più | token per passo; ogni passo usa tutte le sue righe, senza campionamento |
+| `tabular_max_rows` | 0 | 0 o più | riservato: 0 = nessuna riduzione |
+| `tabular_decode_temperature` | 1,0 | numero positivo | temperatura della distanza usata per decodificare il vettore in un token |
 
 Con un contesto da 1M il trainer legge il testo a passi: `features_document` accetta le posizioni da calcolare, `tabular_step_rows` fissa la dimensione del passo (default 200.000 token, circa una riga per token) e ogni passo usa **tutte** le righe del pezzo, senza campionamento; `ConceptModel.partial_fit` aggiorna le statistiche con natural EM online e i checkpoint si salvano ogni `save_steps`. La generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nelle righe del passo, non quadratico nel contesto.
 

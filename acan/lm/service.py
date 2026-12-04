@@ -172,8 +172,9 @@ def create_app(root=None, token=None):
     @app.get('/capabilities')
     def capabilities():
         import torch
-        from .resources import cuda_usable
-        return jsonify(cuda=cuda_usable(), torch=torch.__version__, best_checkpoint=True, model_export=True,
+        from .resources import cuda_usable, memory_mb
+        return jsonify(cuda=cuda_usable(), torch=torch.__version__, memory_mb=memory_mb(), cpu=os.cpu_count(),
+                       best_checkpoint=True, model_export=True,
                        build_revision=os.environ.get('ACAN_BUILD_REVISION','development'))
 
     @app.get('/public-corpora')

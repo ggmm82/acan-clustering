@@ -57,20 +57,19 @@ def validate_options(options, legacy=False):
     if isinstance(extra['vocabulary'], bool) or not isinstance(extra['vocabulary'], int) or not 4000 <= extra['vocabulary'] <= 65536:
         raise ValueError('Vocabolario: da 4.000 a 65.536 token.')
     if architecture == 'tabular-next':
-        if extra['tabular_context'] not in tuple(1 << k for k in range(3, 21)):
-            raise ValueError('Contesto del tabellare: una potenza di 2 da 8 a 1.048.576 token.')
-        for key, lo, hi, label in [('tabular_start_dim', 0, 4096, 'Dimensione embedding'),
-                                   ('tabular_feature_segments', 2, 4096, 'Segmenti di contesto'),
-                                   ('tabular_max_concepts', 2, 1_048_576, 'Concetti massimi'),
-                                   ('tabular_max_tokens', 0, 1_000_000_000, 'Token massimi'),
-                                   ('tabular_step_rows', 1, 50_000_000, 'Righe per passo'),
-                                   ('tabular_max_rows', 0, 50_000_000, 'Righe di addestramento')]:
+        for key, lo, label in [('tabular_context', 1, 'Contesto'),
+                               ('tabular_start_dim', 0, 'Dimensione embedding'),
+                               ('tabular_feature_segments', 1, 'Segmenti di contesto'),
+                               ('tabular_max_concepts', 2, 'Concetti massimi'),
+                               ('tabular_max_tokens', 0, 'Token massimi'),
+                               ('tabular_step_rows', 1, 'Token per passo'),
+                               ('tabular_max_rows', 0, 'Righe di addestramento')]:
             value = extra[key]
-            if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
-                raise ValueError(f'{label}: un intero da {lo} a {hi}.')
+            if isinstance(value, bool) or not isinstance(value, int) or value < lo:
+                raise ValueError(f'{label}: un intero maggiore o uguale a {lo}.')
         temperature = extra['tabular_decode_temperature']
-        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0.01 <= temperature <= 100:
-            raise ValueError('Temperatura di decodifica: da 0,01 a 100.')
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature <= 0:
+            raise ValueError('Temperatura di decodifica: un numero positivo.')
         selected = {**COMMON, **TABULAR}
     else:
 
