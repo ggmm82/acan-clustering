@@ -80,7 +80,7 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(len(cursor.ids), 51)
         self.assertEqual(model.logp(seq, np.array([1, 10, 50])).shape, (3,))
 
-
+    def test_train_save_load_and_generate(self):
         vocabulary = 32000
         fill = np.arange(5, vocabulary)
         rng = np.random.default_rng(5)
@@ -108,3 +108,20 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(loaded.next_token(prompt), expected)
         generated = loaded.generate(prompt, steps=3)
         self.assertEqual(len(generated), len(prompt) + 3)
+    def test_progress_callback_is_not_saved_in_the_checkpoint(self):
+        rng = np.random.default_rng(13)
+        seq = rng.integers(0, self.V, size=120).astype(np.int64)
+        events = []
+        model = TabularNextTokenModel(
+            self.V, token_vocab=list(range(self.V)), segments=4, window=128,
+            eos=0, max_concepts=32, seed=0,
+        ).fit([seq], progress=events.append)
+        self.assertTrue(events)
+        self.assertIsNone(model.model.report)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = TabularNextTokenModel.load(path)
+        self.assertIsNone(loaded.model.report)
+        self.assertTrue(loaded.graph(top=4).get('nodes'))
+

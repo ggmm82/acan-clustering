@@ -111,12 +111,14 @@ class TabularNextTokenModel:
             self.model = ConceptModel(**self._options())
             self.model.report = progress
             self.model.fit(frame, self.embed_labels)
+            self._clear_reports()
             return self
         if not self.factorized or self.encoder.groups is None:
             frame['y'] = [f't{int(t)}' for t in y]
             self.model = ConceptModel(**self._options())
             self.model.report = progress
             self.model.fit(frame, ['y'])
+            self._clear_reports()
             return self
         groups = self.encoder.groups[y]
         group_frame = frame.copy()
@@ -132,6 +134,7 @@ class TabularNextTokenModel:
             model.report = progress
             model.fit(subset, ['y'])
             self.token_models[int(gid)] = model
+        self._clear_reports()
         return self
 
     def probabilities(self, row):
@@ -179,6 +182,7 @@ class TabularNextTokenModel:
             else:
                 self.model.report = progress
                 self.model.partial_fit(frame, self.embed_labels, step)
+            self._clear_reports()
             return self
         if not self.factorized or self.encoder.groups is None:
             frame['y'] = [f't{int(t)}' for t in y]
@@ -189,6 +193,7 @@ class TabularNextTokenModel:
             else:
                 self.model.report = progress
                 self.model.partial_fit(frame, ['y'], step)
+            self._clear_reports()
             return self
         groups = self.encoder.groups[y]
         group_frame = frame.copy()
@@ -213,6 +218,7 @@ class TabularNextTokenModel:
             else:
                 model.report = progress
                 model.partial_fit(subset, ['y'], step)
+        self._clear_reports()
         return self
 
     def predict_proba(self, sequence):
@@ -244,6 +250,7 @@ class TabularNextTokenModel:
 
     def nbytes(self):
         import pickle
+        self._clear_reports()
         return len(pickle.dumps(self, protocol=pickle.HIGHEST_PROTOCOL))
 
     def graph(self, top=64):
@@ -260,10 +267,11 @@ class TabularNextTokenModel:
         names = list(getattr(self, 'graph_rows', None).columns) if getattr(self, 'graph_rows', None) is not None else []
         usable = [j for j, name in enumerate(names) if name not in self.embed_labels and name != 'y']
         nodes = []
-        for index in chosen:
+        for place, index in enumerate(chosen):
             centres = np.asarray(s['U'][index], np.float64)
             features = [names[j] for j in sorted(usable, key=lambda j: -abs(centres[j]))[:5]] if names else []
-            nodes.append(dict(id=f'c{int(index)}', group=1, mass=float(masses[index] / max(masses.sum(), 1e-12)),
+            nodes.append(dict(id=f'c{int(index)}', group=1, layer=int(place // 8), concept=int(index),
+                              mass=float(masses[index] / max(masses.sum(), 1e-12)),
                               role='concetto', examples=features, heads=1))
         edges = []
         sample = getattr(self, 'graph_rows', None)
@@ -294,8 +302,14 @@ class TabularNextTokenModel:
             cursor.observe(token)
         return sequence
 
+    def _clear_reports(self):
+        for model in (self.model, self.group_model, *self.token_models.values()):
+            if model is not None and hasattr(model, 'report'):
+                model.report = None
+
     def save(self, path):
         import pickle
+        self._clear_reports()
         with open(path, 'wb') as stream:
             pickle.dump(self, stream, protocol=pickle.HIGHEST_PROTOCOL)
         return path
