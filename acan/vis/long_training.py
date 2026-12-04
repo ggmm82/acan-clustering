@@ -90,6 +90,10 @@ def queue_table(items):
             done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
             if phase == 'tokens':
                 label = f'tokenizzazione: {done:,} token preparati'
+            elif phase == 'reading':
+                label = f'lettura testo: {int(structure.get("read_offset") or 0)/1048576:,.1f} MB'
+            elif phase == 'document':
+                label = f"documento letto ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
             else:
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
@@ -491,6 +495,10 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     elif structure:
         if structure.get('phase') == 'tokens':
             advance = f"{int(structure.get('done') or 0):,} token preparati"
+        elif structure.get('phase') == 'reading':
+            advance = f"lettura: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
+        elif structure.get('phase') == 'document':
+            advance = f"documento: {int(structure.get('document_bytes') or 0)/1048576:,.1f} MB"
         elif structure.get('phase') == 'levels':
             advance = f"concetti: {int(structure.get('done') or 0):,}"
         else:

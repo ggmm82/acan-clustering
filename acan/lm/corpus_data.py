@@ -80,12 +80,12 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
             files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
             progress['tokens'][role] += 1
 
-    def commit():
+    def commit(phase='tokens'):
         for role, stream in files.items():
             stream.flush();os.fsync(stream.fileno())
         seen.commit();atomic_json(metadata, progress)
         if report is not None:
-            report(dict(progress))
+            report(dict(progress, phase=phase))
     try:
         for role,stream in files.items():
             stream.truncate(progress['tokens'][role]*4);stream.seek(0,os.SEEK_END)
@@ -94,10 +94,14 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
             while True:
                 if should_pause():
                     commit();raise PreparationPaused()
+                if report is not None:
+                    report(dict(progress, phase='reading', read_offset=stream.tell()))
                 offset=stream.tell();item=document(stream,name.lower().endswith('.jsonl'))
                 if item is None:
                     break
                 text,role=item
+                if report is not None:
+                    report(dict(progress, phase='document', read_offset=stream.tell(), document_bytes=len(text)))
                 normalized=' '.join(text.split())
                 if normalized:
                     digest=hashlib.sha256(normalized.encode()).hexdigest()

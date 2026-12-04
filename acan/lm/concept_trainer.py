@@ -238,8 +238,12 @@ def run_training(root, identifier, stop_event=None):
         store.update(identifier, status='preparing', progress=dict(
             step=0, tokens_trained=int(counts.get('train', 0)),
             reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)),
-            structure=dict(phase='tokens', done=int(counts.get('train', 0)),
-                           piece=int(config.get('concept_piece') or 1_000_000)),
+            structure=dict(phase=event.get('phase', 'tokens'), done=int(counts.get('train', 0)),
+                           piece=int(config.get('concept_piece') or 1_000_000),
+                           read_offset=int(event.get('read_offset') or 0),
+                           document_bytes=int(event.get('document_bytes') or 0),
+                           documents=counts),
+            heartbeat=time.time(),
             network=dict(bytes=0, parameters=0, layers=0, groups=[]), tabular_next=True))
     try:
         contract(profile)                                       # an earlier generative model is refused here
