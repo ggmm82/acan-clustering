@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 import numpy as np
 from .checkpoints import fingerprint
 from .store import atomic_json, digest_file
@@ -46,7 +47,7 @@ def document(stream, jsonl):
         lines.append(line.decode('utf-8').rstrip())
 
 
-def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:False):
+def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:False, report=None):
     directory = Path(directory)
     metadata = directory/'document-tokens.json'
     marker = fingerprint(dict(identity=identity, protocol='document-splits-v1'))
@@ -66,10 +67,41 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
     # Entries beyond the durable byte offset belong to a partial interrupted write.
     seen.execute('DELETE FROM documents WHERE source_offset>=?', (progress['source_offset'],));seen.commit()
     files = {role:(directory/(role+'.bin')).open('r+b' if (directory/(role+'.bin')).exists() else 'w+b') for role in ROLES}
-    def commit():
+    last_ui = 0.0
+
+    def tell(event, force=False):
+        nonlocal last_ui
+        now = time.monotonic()
+        if report is not None and (force or now - last_ui >= 1.0):
+            report(event)
+            last_ui = now
+
+    def write_text(role, text, read_offset):
+        """Encode a document in bounded character chunks and write its tokens without holding them all."""
+        chunk = 1_000_000
+        last = time.monotonic()
+        for start in range(0, len(text), chunk):
+            ids = tokenizer.encode(text[start:start+chunk], add_special_tokens=False)
+            if ids:
+                files[role].write(np.asarray(ids, dtype='<u4').tobytes())
+                progress['tokens'][role] += len(ids)
+                now = time.monotonic()
+                if now - last >= 1.0:                         # a light progress update, not a durable commit
+                    files[role].flush()
+                    seen.commit()
+                    atomic_json(metadata, progress)
+                    tell(dict(progress, phase='tokens', read_offset=read_offset))
+                    last = now
+        if tokenizer.eos_token_id is not None:
+            files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
+            progress['tokens'][role] += 1
+        files[role].flush()
+
+    def commit(phase='tokens'):
         for role, stream in files.items():
             stream.flush();os.fsync(stream.fileno())
         seen.commit();atomic_json(metadata, progress)
+        tell(dict(progress, phase=phase, read_offset=int(progress.get('source_offset') or 0)), force=True)
     try:
         for role,stream in files.items():
             stream.truncate(progress['tokens'][role]*4);stream.seek(0,os.SEEK_END)
@@ -78,10 +110,14 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
             while True:
                 if should_pause():
                     commit();raise PreparationPaused()
+                if report is not None:
+                    tell(dict(progress, phase='reading', read_offset=stream.tell()))
                 offset=stream.tell();item=document(stream,name.lower().endswith('.jsonl'))
                 if item is None:
                     break
                 text,role=item
+                if report is not None:
+                    tell(dict(progress, phase='document', read_offset=stream.tell(), document_bytes=len(text)))
                 normalized=' '.join(text.split())
                 if normalized:
                     digest=hashlib.sha256(normalized.encode()).hexdigest()
@@ -90,11 +126,8 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                         if role is None:
                             bucket=int(digest[:8],16)%100
                             role='train' if bucket<80 else 'validation' if bucket<90 else 'test'
-                        ids=tokenizer.encode(text,add_special_tokens=False)
-                        if tokenizer.eos_token_id is not None:
-                            ids.append(tokenizer.eos_token_id)
-                        files[role].write(np.asarray(ids,dtype='<u4').tobytes())
-                        progress['tokens'][role]+=len(ids);progress['documents'][role]+=1
+                        write_text(role, text, stream.tell())
+                        progress['documents'][role]+=1
                     else:
                         progress['duplicates']+=1
                 progress['source_offset']=stream.tell();count+=1
@@ -103,6 +136,8 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
         commit()
         progress['sha256']={role:digest_file(directory/(role+'.bin')) for role in ROLES}
         progress['complete']=True;atomic_json(metadata,progress)
+        if report is not None:
+            report(dict(progress))
         return progress
     finally:
         for stream in files.values():
