@@ -634,6 +634,17 @@ class ConceptModel:
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
 
+    def partial_fit(self, frame, labels=(), step=.5):
+        """One online natural-EM step on a new block, keeping the concepts learned so far."""
+        if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
+            return self.fit(frame, labels)
+        data = self.encoder.transform(frame)
+        t = self._route(self.statistics, data, self._weights(0.))[0]
+        batch = self._statistics(t, data)
+        self.statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
+        self.rows += len(frame)
+        return self
+
     def fit_counted_numeric(self, frame, counts):
         """Fit a table of finite numeric rows with positive integral occurrence counts.
 
