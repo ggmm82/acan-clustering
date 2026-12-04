@@ -75,8 +75,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
             if ids:
                 files[role].write(np.asarray(ids, dtype='<u4').tobytes())
                 progress['tokens'][role] += len(ids)
-                if report is not None:
-                    report(dict(progress))
+                commit()
         if tokenizer.eos_token_id is not None:
             files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
             progress['tokens'][role] += 1
