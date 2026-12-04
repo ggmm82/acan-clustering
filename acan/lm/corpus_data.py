@@ -46,7 +46,7 @@ def document(stream, jsonl):
         lines.append(line.decode('utf-8').rstrip())
 
 
-def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:False):
+def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:False, report=None):
     directory = Path(directory)
     metadata = directory/'document-tokens.json'
     marker = fingerprint(dict(identity=identity, protocol='document-splits-v1'))
@@ -70,6 +70,8 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
         for role, stream in files.items():
             stream.flush();os.fsync(stream.fileno())
         seen.commit();atomic_json(metadata, progress)
+        if report is not None:
+            report(dict(progress))
     try:
         for role,stream in files.items():
             stream.truncate(progress['tokens'][role]*4);stream.seek(0,os.SEEK_END)
@@ -103,6 +105,8 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
         commit()
         progress['sha256']={role:digest_file(directory/(role+'.bin')) for role in ROLES}
         progress['complete']=True;atomic_json(metadata,progress)
+        if report is not None:
+            report(dict(progress))
         return progress
     finally:
         for stream in files.values():
