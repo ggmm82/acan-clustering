@@ -230,6 +230,21 @@ def run_training(root, identifier, stop_event=None):
     def check():
         if should_pause():
             raise PreparationPaused()
+
+    def preparation(event):
+        if config.get('architecture') != 'tabular-next':
+            return
+        counts = event.get('tokens') or {}
+        store.update(identifier, status='preparing', progress=dict(
+            step=0, tokens_trained=int(counts.get('train', 0)),
+            reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)),
+            structure=dict(phase=event.get('phase', 'tokens'), done=int(counts.get('train', 0)),
+                           piece=int(config.get('concept_piece') or 1_000_000),
+                           read_offset=int(event.get('read_offset') or 0),
+                           document_bytes=int(event.get('document_bytes') or 0),
+                           documents=counts),
+            heartbeat=time.time(),
+            network=dict(bytes=0, parameters=0, layers=0, groups=[]), tabular_next=True))
     try:
         contract(profile)                                       # an earlier generative model is refused here
         check()
@@ -239,14 +254,21 @@ def run_training(root, identifier, stop_event=None):
         if requested == 'cuda' and not cuda:
             raise ValueError('CUDA non disponibile nel worker generativo.')
         device = 'cuda' if cuda else 'cpu'
-        store.update(identifier, status='preparing', error=None)
+        initial = dict(step=0, tokens_trained=0, device=device,
+                       reading=dict(profile=config['routing_profile'], vocabulary=config.get('vocabulary', 0)),
+                       structure=dict(phase='tokens', done=0, piece=int(config.get('concept_piece') or 200_000)),
+                       network=dict(bytes=0, parameters=0, layers=0, groups=[])) if config.get('architecture') == 'tabular-next' else None
+        if config.get('architecture') == 'tabular-next':
+            initial['tabular_next'] = True
+        store.update(identifier, status='preparing', progress=initial, error=None) if initial else store.update(identifier, status='preparing', error=None)
         path, base = resolve(store, job, config)
         tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=False, local_files_only=True)
         corpus = store.corpus(config['corpus_id'], job['owner'], ready=True)
         source = store.directory('corpora', corpus['id'])/'corpus'
         if checkpoints.digest_file(source) != corpus['sha256']:
             raise ValueError('Il corpus è stato modificato dopo il caricamento.')
-        tokens = prepare(source, corpus['name'], tokenizer, directory, dict(corpus=corpus['sha256'], base=base), should_pause)
+        tokens = prepare(source, corpus['name'], tokenizer, directory, dict(corpus=corpus['sha256'], base=base), should_pause,
+                         report=preparation)
         check()
         blocks = Blocks(directory, config['sequence_length'], config['seed'], config['validation_batches'])
         train = blocks.tokens['train']
@@ -264,6 +286,10 @@ def run_training(root, identifier, stop_event=None):
         root_checkpoints.mkdir(exist_ok=True)
         previous = checkpoints.for_resume(root_checkpoints, identity, job['checkpoint'], job['progress'].get('step', 0))
         tune, judge = judged_pieces(blocks, config['validation_batches'], disjoint=True)
+        if config.get('architecture') == 'tabular-next':
+            from .tabular_trainer import run_tabular_training
+            return run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks,
+                                        train, tune, judge, piece, budget, identity, previous)
         growth = bool(config.get('concept_network_growth', True))
         limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
                       max_layers=int(config.get('concept_max_layers') or 0),
@@ -464,6 +490,9 @@ def run_training(root, identifier, stop_event=None):
 def generate(store, job, request, directory):
     """Continue a prompt with a checkpoint: the result in the shape the generation page reads."""
     from transformers import AutoTokenizer
+    if job['config'].get('architecture') == 'tabular-next':
+        from .tabular_trainer import generate_tabular
+        return generate_tabular(store, job, request, directory)
     from .concept_lm import load
     from .media import readable
     from .probes import chat_prompt, stop_tokens
@@ -491,7 +520,12 @@ def evaluate(store, job, request, directory, check):
     """The error on the test documents (never counted, never used to choose the weights)."""
     from .concept_lm import load
     from .corpus_data import Blocks
-    model, state = load(directory)
+    tabular = job['config'].get('architecture') == 'tabular-next'
+    if tabular:
+        from .tabular_trainer import load_tabular_checkpoint
+        model, state = load_tabular_checkpoint(directory)
+    else:
+        model, state = load(directory)
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
     limit = int(request.get('test_batches', 32))
@@ -504,7 +538,8 @@ def evaluate(store, job, request, directory, check):
     every = np.concatenate(values)
     nll = float(-every.mean())
     quality = dict(nll=nll, perplexity=math.exp(nll) if nll < 700 else None, tokens=len(every), batches=len(values),
-                   block_indices=blocks.evaluation_indices('test', limit), step=state['step'], concept_model=True)
+                   block_indices=blocks.evaluation_indices('test', limit), step=state['step'], concept_model=not tabular,
+                   tabular_model=tabular)
     tokenizer_path = folder/'tokenizer'
     if tokenizer_path.exists():                                 # the error of text, images and videos, audio apart
         from transformers import AutoTokenizer
@@ -517,11 +552,19 @@ def evaluate(store, job, request, directory, check):
         check()
         prompt = np.resize(tokens, length) if length > len(tokens) else tokens[:length]   # longer than the test text: repeated
         started = time.perf_counter()
-        cursor = model.prediction_cursor(prompt)
+        if tabular:
+            cursor = model.cursor(prompt)
+            cursor.distribution()
+        else:
+            cursor = model.prediction_cursor(prompt)
         reading = time.perf_counter()-started
         new_tokens = int(request.get('new_tokens', 16))
         started = time.perf_counter()
-        model.generate((), new_tokens, temperature=0., cursor=cursor)
+        if tabular:
+            for _ in range(new_tokens):
+                cursor.observe(int(np.argmax(cursor.distribution())), remember=False)
+        else:
+            model.generate((), new_tokens, temperature=0., cursor=cursor)
         writing = time.perf_counter()-started
         memory = model.nbytes()
         performance.append(dict(prompt_tokens=length, new_tokens=new_tokens, prefill_seconds=reading,
