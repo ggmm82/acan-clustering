@@ -41,7 +41,7 @@ def profile(cuda, size=None):
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
-                tabular_max_concepts=4096, tabular_max_tokens=10_000_000, tabular_max_rows=200_000,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_max_rows=200_000,
                 tabular_decode_temperature=1.0)
 
 
@@ -1050,8 +1050,8 @@ layout = html.Div([
                           dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
                           html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
-                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=10000000, min=0, max=1000000000),
-                          html.Small('Token usati nel fit; 0 = automatico (10M). Tutto il corpus da 172M non entra nel worker.', className='text-muted d-block')], md=3),
+                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
+                          html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Righe di addestramento (0 = tutte)'),
                           dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=50000000),
                           html.Small('Posizioni campionate dal contesto: poche centinaia di migliaia bastano per pochi GB.', className='text-muted d-block')], md=3),

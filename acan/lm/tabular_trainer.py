@@ -44,46 +44,7 @@ def _nll(model, docs, limit=2048):
     return float(np.concatenate(losses).mean()) if losses else float(math.log(max(model.encoder.vocabulary, 2)))
 
 
-def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
-                         piece, budget, identity, previous=None):
-    """Fit the pure tabular model on the queue text and write its first checkpoint."""
-    eos = tokenizer.eos_token_id
-    max_context = int(config.get('tabular_context', config.get('concept_context', 1_048_576)) or 1_048_576)
-    if int(config.get('total_steps') or 0) != 1:       # the tabular model is fitted in one bounded pass
-        config['total_steps'] = 1
-        store.set_config(identifier, config)
-    limit = int(config.get('tabular_max_tokens') or 0) or 10_000_000
-    limit = min(limit, len(train))
-    docs = _documents(train, eos, max_context, limit)
-    if not docs:
-        raise ValueError('Nessun documento utilizzabile per il modello tabellare.')
-    state = dict(
-        step=0, tokens_trained=0, device='cpu', identity=identity,
-        model_contract='concept-pairs-v1/1', profile=config['routing_profile'],
-        reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)), dataset={},
-        baseline_nll=None, validation_nll=None, best_validation_nll=None,
-        budget_bytes=int(budget), network=dict(bytes=0, parameters=0, layers=0, groups=[]),
-        concepts_per_level=[], concepts_used=[], layer_gates=[], tabular_next=True,
-    )
-    store.update(identifier, status='running', progress=state, error=None)
-
-    def report(event):
-        state['structure'] = dict(phase=event.get('phase', 'learning'), done=int(event.get('rows') or 0),
-                                  piece=int(event.get('total') or len(train)), concepts=event.get('concepts'))
-        store.update(identifier, progress=state)
-
-    model = train_tabular_next_token(
-        docs, len(tokenizer), embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
-        semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 32)) or 32),
-        window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
-        seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-        max_rows=int(config.get('tabular_max_rows') or 0) or None, progress=report,
-    )
-    evaluation = judge if judge else tune
-    baseline = _nll(model, evaluation)
-    state.pop('structure', None)
-    state.update(step=1, tokens_trained=int(sum(len(doc) - 1 for doc in docs)),
-                 baseline_nll=baseline, validation_nll=baseline, best_validation_nll=baseline)
+def _save_tabular_checkpoint(store, identifier, model, state, directory, identity):
     root = Path(directory) / 'checkpoints'
     root.mkdir(parents=True, exist_ok=True)
     name = f"step-{state['step']:012d}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
@@ -106,8 +67,80 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     state['network']['bytes'] = int(os.path.getsize(final / 'model.pkl'))
-    store.update(identifier, checkpoint=name, progress=state, status='completed', error=None)
+    store.update(identifier, checkpoint=name, progress=state, status='running', error=None)
+    return name
+
+
+def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
+                         piece, budget, identity, previous=None):
+    """Learn the pure tabular model one piece at a time, continuing from the last checkpoint."""
+    eos = tokenizer.eos_token_id
+    max_context = int(config.get('tabular_context', config.get('concept_context', 1_048_576)) or 1_048_576)
+    total = len(train)
+    budget_tokens = int(config.get('tabular_max_tokens') or 0) or total
+    total = min(total, budget_tokens)
+    steps = max(1, math.ceil(total / max(1, int(piece))))
+    if int(config.get('total_steps') or 0) != steps:
+        config['total_steps'] = steps
+        store.set_config(identifier, config)
+    if previous:
+        model, state = load_tabular_checkpoint(previous)
+        start = int(state.get('step') or 0)
+    else:
+        model, state, start = None, dict(
+            step=0, tokens_trained=0, device='cpu', identity=identity,
+            model_contract='concept-pairs-v1/1', profile=config['routing_profile'],
+            reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)), dataset={},
+            baseline_nll=None, validation_nll=None, best_validation_nll=None,
+            budget_bytes=int(budget), network=dict(bytes=0, parameters=0, layers=0, groups=[]),
+            concepts_per_level=[], concepts_used=[], layer_gates=[], tabular_next=True,
+        ), 0
+    state.update(tabular_next=True, total_steps=steps,
+                 reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)))
+    store.update(identifier, status='running', progress=state, error=None)
+    save_steps = max(1, int(config.get('save_steps') or 10))
+
+    for step in range(start + 1, steps + 1):
+        if store.job(identifier)['pause']:
+            if model is not None:
+                _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
+            store.update(identifier, status='paused', progress=state)
+            return model, state
+        start_at, end_at = (step - 1) * int(piece), min(step * int(piece), total)
+        docs = _documents(np.asarray(train[start_at:end_at], np.int64), eos, max_context, None)
+        if not docs:
+            continue
+
+        def report(event):
+            state['structure'] = dict(phase=event.get('phase', 'learning'), done=int(event.get('rows') or 0),
+                                      piece=int(event.get('total') or len(train)), concepts=event.get('concepts'))
+            store.update(identifier, progress=state)
+
+        if model is None:
+            model = train_tabular_next_token(
+                docs, len(tokenizer), embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
+                semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 32)) or 32),
+                window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
+                seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+                max_rows=int(config.get('tabular_max_rows') or 0) or None, progress=report,
+            )
+        else:
+            model.partial_fit(docs, max_rows=int(config.get('tabular_max_rows') or 0) or None,
+                              step=float(config.get('tabular_update_step', 0.5)), progress=report)
+        evaluation = judge if judge else tune
+        nll = _nll(model, evaluation)
+        state.update(step=step, tokens_trained=int(state.get('tokens_trained') or 0) + int(sum(len(doc) - 1 for doc in docs)),
+                     validation_nll=nll, best_validation_nll=min(nll, state.get('best_validation_nll') or nll))
+        if state.get('baseline_nll') is None:
+            state['baseline_nll'] = nll
+        state.pop('structure', None)
+        store.update(identifier, progress=state)
+        if step % save_steps == 0 or step == steps:
+            _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
+    state['step'] = steps
+    store.update(identifier, status='completed', progress=state, error=None)
     return model, state
+
 
 
 def load_tabular_checkpoint(directory):

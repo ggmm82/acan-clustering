@@ -161,6 +161,58 @@ class TabularNextTokenModel:
             probability[np.asarray([int(str(c)[1:]) for c in classes], np.int64)] += group_p[0, j] * p[0]
         return probability, np.arange(self.encoder.vocabulary)
 
+    def partial_fit(self, sequences, max_rows=None, step=.5, progress=None):
+        """One online step on a new block of text: the table learner keeps the concepts learned so far."""
+        X, y = self._rows(sequences, max_rows=max_rows, progress=progress)
+        frame = pd.DataFrame(X, columns=self.encoder.feature_names)
+        if self.semantic:
+            vectors = self.embeddings[y]
+            self.embed_labels = [f'e{j}' for j in range(vectors.shape[1])]
+            for j, label in enumerate(self.embed_labels):
+                frame[label] = vectors[:, j]
+            if self.model is None:
+                self.model = ConceptModel(**self._options())
+                self.model.report = progress
+                self.model.fit(frame, self.embed_labels)
+            else:
+                self.model.report = progress
+                self.model.partial_fit(frame, self.embed_labels, step)
+            return self
+        if not self.factorized or self.encoder.groups is None:
+            frame['y'] = [f't{int(t)}' for t in y]
+            if self.model is None:
+                self.model = ConceptModel(**self._options())
+                self.model.report = progress
+                self.model.fit(frame, ['y'])
+            else:
+                self.model.report = progress
+                self.model.partial_fit(frame, ['y'], step)
+            return self
+        groups = self.encoder.groups[y]
+        group_frame = frame.copy()
+        group_frame['y'] = [f'g{int(g)}' for g in groups]
+        if self.group_model is None:
+            self.group_model = ConceptModel(**self._options())
+            self.group_model.report = progress
+            self.group_model.fit(group_frame, ['y'])
+        else:
+            self.group_model.report = progress
+            self.group_model.partial_fit(group_frame, ['y'], step)
+        for gid in np.unique(groups):
+            index = np.flatnonzero(groups == gid)
+            subset = frame.iloc[index].copy()
+            subset['y'] = [f't{int(t)}' for t in y[index]]
+            model = self.token_models.get(int(gid))
+            if model is None:
+                model = ConceptModel(**self._options())
+                model.report = progress
+                model.fit(subset, ['y'])
+                self.token_models[int(gid)] = model
+            else:
+                model.report = progress
+                model.partial_fit(subset, ['y'], step)
+        return self
+
     def predict_proba(self, sequence):
         """The next-token distribution from the row of the last token of ``sequence``."""
         if not len(sequence):
