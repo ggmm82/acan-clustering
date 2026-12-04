@@ -231,16 +231,19 @@ def run_training(root, identifier, stop_event=None):
         if should_pause():
             raise PreparationPaused()
 
+    last_read = 0
     def preparation(event):
+        nonlocal last_read
         if config.get('architecture') != 'tabular-next':
             return
         counts = event.get('tokens') or {}
+        last_read = int(event.get('read_offset') or last_read)
         store.update(identifier, status='preparing', progress=dict(
             step=0, tokens_trained=int(counts.get('train', 0)),
             reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)),
             structure=dict(phase=event.get('phase', 'tokens'), done=int(counts.get('train', 0)),
                            piece=int(config.get('concept_piece') or 1_000_000),
-                           read_offset=int(event.get('read_offset') or 0),
+                           read_offset=last_read,
                            document_bytes=int(event.get('document_bytes') or 0),
                            documents=counts),
             heartbeat=time.time(),

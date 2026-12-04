@@ -89,7 +89,7 @@ def queue_table(items):
             phase = structure.get('phase')
             done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
             if phase == 'tokens':
-                label = f'tokenizzazione: {done:,} token preparati'
+                label = f"tokenizzazione: {done:,} token · letti {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
             elif phase == 'reading':
                 label = f'lettura testo: {int(structure.get("read_offset") or 0)/1048576:,.1f} MB'
             elif phase == 'document':
@@ -494,7 +494,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         advance = 'finito'
     elif structure:
         if structure.get('phase') == 'tokens':
-            advance = f"{int(structure.get('done') or 0):,} token preparati"
+            advance = f"{int(structure.get('done') or 0):,} token preparati · {int(structure.get('read_offset') or 0)/1048576:,.1f} MB letti"
         elif structure.get('phase') == 'reading':
             advance = f"lettura: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
         elif structure.get('phase') == 'document':

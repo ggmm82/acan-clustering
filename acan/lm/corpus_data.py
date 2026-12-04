@@ -68,7 +68,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
     seen.execute('DELETE FROM documents WHERE source_offset>=?', (progress['source_offset'],));seen.commit()
     files = {role:(directory/(role+'.bin')).open('r+b' if (directory/(role+'.bin')).exists() else 'w+b') for role in ROLES}
 
-    def write_text(role, text):
+    def write_text(role, text, read_offset):
         """Encode a document in bounded character chunks and write its tokens without holding them all."""
         chunk = 1_000_000
         last = time.monotonic()
@@ -83,7 +83,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                     seen.commit()
                     atomic_json(metadata, progress)
                     if report is not None:
-                        report(dict(progress, phase='tokens'))
+                        report(dict(progress, phase='tokens', read_offset=read_offset))
                     last = now
         if tokenizer.eos_token_id is not None:
             files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
@@ -95,7 +95,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
             stream.flush();os.fsync(stream.fileno())
         seen.commit();atomic_json(metadata, progress)
         if report is not None:
-            report(dict(progress, phase=phase))
+            report(dict(progress, phase=phase, read_offset=int(progress.get('source_offset') or 0)))
     try:
         for role,stream in files.items():
             stream.truncate(progress['tokens'][role]*4);stream.seek(0,os.SEEK_END)
@@ -120,7 +120,7 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
                         if role is None:
                             bucket=int(digest[:8],16)%100
                             role='train' if bucket<80 else 'validation' if bucket<90 else 'test'
-                        write_text(role, text)
+                        write_text(role, text, offset)
                         progress['documents'][role]+=1
                     else:
                         progress['duplicates']+=1
