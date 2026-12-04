@@ -230,6 +230,17 @@ def run_training(root, identifier, stop_event=None):
     def check():
         if should_pause():
             raise PreparationPaused()
+
+    def preparation(event):
+        if config.get('architecture') != 'tabular-next':
+            return
+        counts = event.get('tokens') or {}
+        store.update(identifier, status='preparing', progress=dict(
+            step=0, tokens_trained=int(counts.get('train', 0)),
+            reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)),
+            structure=dict(phase='tokens', done=int(counts.get('train', 0)),
+                           piece=int(config.get('concept_piece') or 1_000_000)),
+            network=dict(bytes=0, parameters=0, layers=0, groups=[]), tabular_next=True))
     try:
         contract(profile)                                       # an earlier generative model is refused here
         check()
@@ -246,7 +257,8 @@ def run_training(root, identifier, stop_event=None):
         source = store.directory('corpora', corpus['id'])/'corpus'
         if checkpoints.digest_file(source) != corpus['sha256']:
             raise ValueError('Il corpus è stato modificato dopo il caricamento.')
-        tokens = prepare(source, corpus['name'], tokenizer, directory, dict(corpus=corpus['sha256'], base=base), should_pause)
+        tokens = prepare(source, corpus['name'], tokenizer, directory, dict(corpus=corpus['sha256'], base=base), should_pause,
+                         report=preparation)
         check()
         blocks = Blocks(directory, config['sequence_length'], config['seed'], config['validation_batches'])
         train = blocks.tokens['train']
