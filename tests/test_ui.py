@@ -315,7 +315,7 @@ b,?,no
             dict(checkpoint='best-saved',max_batches=1,context_lengths=[128,1024],new_tokens=4))
         self.assertEqual(result['lm-evaluation-id']['data'],'evaluation')
 
-    def test_manual_lm_creation_makes_the_concept_network(self):
+    def test_manual_lm_creation_makes_the_tabular_model(self):
         from unittest.mock import patch
         states=[('lm-workspace','data','a'*64),('lm-job','value',None),('lm-corpus','value','corpus'),
             ('lm-name','value','experiment'),('lm-steps','value',20),('lm-length','value',64),('lm-save','value',5),
@@ -324,7 +324,8 @@ b,?,no
             result=self.invoke('..lm-active-job.data',[('lm-start','n_clicks',1),('lm-pause','n_clicks',0),('lm-resume','n_clicks',0)],states)
         options=backend.call_args_list[0].args[3]
         self.assertEqual(options['protocol'],'controlled-v1')
-        self.assertEqual((options['architecture'],options['routing_profile']),('concepts','concept-pairs-v1'))
+        self.assertEqual((options['architecture'],options['routing_profile']),('tabular-next','concept-pairs-v1'))
+        self.assertEqual((options['tabular_context'], options['tabular_start_dim'], options['tabular_feature_segments']), (1_048_576, 32, 32))
         self.assertEqual((options['sequence_length'],options['save_steps'],options['validation_batches']),(64,5,32))
         self.assertEqual(result['lm-active-job']['data'],'new-job')
 
