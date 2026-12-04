@@ -161,10 +161,11 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 | `tabular_feature_segments` | 32 | 2…4.096 | segmenti in cui la riga riassume il passato |
 | `tabular_max_concepts` | 4.096 | 2…1.048.576 | celle del `ConceptModel` per posizione |
 | `tabular_max_tokens` | 0 | 0…1.000.000.000 | token usati in totale; 0 = tutti, letti a passi |
-| `tabular_max_rows` | 200.000 | 0…50.000.000 | posizioni campionate per il fit; 0 = tutte |
+| `tabular_step_rows` | 200.000 | 1…50.000.000 | token per passo; ogni passo usa tutte le sue righe, senza campionamento |
+| `tabular_max_rows` | 0 | 0…50.000.000 | riservato: 0 = nessuna riduzione (il trainer usa tutte le righe del passo) |
 | `tabular_decode_temperature` | 1,0 | 0,01…100 | temperatura della distanza usata per decodificare il vettore in un token |
 
-Con un contesto da 1M il trainer legge il testo a pezzi: `features_document` accetta le posizioni da calcolare, `tabular_max_rows` campiona le righe di ogni pezzo e `ConceptModel.partial_fit` aggiorna le statistiche con natural EM online; i checkpoint si salvano ogni `save_steps` e il job riprende da lì. La generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nel numero di righe campionate per passo, non quadratico nel contesto.
+Con un contesto da 1M il trainer legge il testo a passi: `features_document` accetta le posizioni da calcolare, `tabular_step_rows` fissa la dimensione del passo (default 200.000 token, circa una riga per token) e ogni passo usa **tutte** le righe del pezzo, senza campionamento; `ConceptModel.partial_fit` aggiorna le statistiche con natural EM online e i checkpoint si salvano ogni `save_steps`. La generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nelle righe del passo, non quadratico nel contesto.
 
 **Export.** L'export di un checkpoint tabellare è un pacchetto autonomo: `model.pkl`, i file del tokenizer, i moduli `acan/` che il pickle importa, `generate.py` e `requirements.txt`. `python generate.py "..." --tokens 64` funziona senza installare ACAN e senza una classe `transformers`; non è un modello `pipeline`, è il runtime del modello tabellare.
 

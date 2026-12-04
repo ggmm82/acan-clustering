@@ -41,7 +41,7 @@ def profile(cuda, size=None):
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
-                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_max_rows=200_000,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
                 tabular_decode_temperature=1.0)
 
 
@@ -1052,9 +1052,9 @@ layout = html.Div([
                  dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
                           dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
                           html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
-                 dbc.Col([dbc.Label('Righe di addestramento (0 = tutte)'),
-                          dbc.Input(id='lm-long-tabular-max-rows', type='number', value=200000, min=0, max=50000000),
-                          html.Small('Posizioni campionate dal contesto: poche centinaia di migliaia bastano per pochi GB.', className='text-muted d-block')], md=3),
+                 dbc.Col([dbc.Label('Token per passo (circa una riga per token)'),
+                          dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1, max=50000000),
+                          html.Small('Il corpus viene diviso in passi di questa dimensione; ogni passo usa tutte le sue righe, senza campionamento.', className='text-muted d-block')], md=3),
                  dbc.Col([dbc.Label('Temperatura di decodifica'),
                           dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
                           html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
@@ -1274,11 +1274,11 @@ def register(app):
                   State('lm-long-save', 'value'), State('lm-long-milestone', 'value'), State('lm-long-questions', 'value'),
                   State('lm-state', 'data'), State('lm-long-tabular-context', 'value'), State('lm-long-tabular-dim', 'value'),
                   State('lm-long-tabular-segments', 'value'), State('lm-long-tabular-concepts', 'value'),
-                  State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-max-rows', 'value'),
+                  State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-step-rows', 'value'),
                   State('lm-long-tabular-temperature', 'value'),
                   State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, save, milestone, questions, state, context=1_048_576, start_dim=32, segments=32,
-              max_concepts=4096, max_tokens=0, max_rows=200000, temperature=1.0, architecture='tabular-next'):
+              max_concepts=4096, max_tokens=0, step_rows=200000, temperature=1.0, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
@@ -1287,7 +1287,7 @@ def register(app):
                         architecture=architecture or 'tabular-next', milestone_steps=int(milestone or 0),
                         tabular_context=int(context or 1_048_576), tabular_start_dim=int(start_dim or 32),
                         tabular_feature_segments=int(segments or 32), tabular_max_concepts=int(max_concepts or 4096),
-                        tabular_max_tokens=int(max_tokens or 0), tabular_max_rows=int(max_rows or 0),
+                        tabular_max_tokens=int(max_tokens or 0), tabular_step_rows=int(step_rows or 200000),
                         tabular_decode_temperature=float(temperature or 1.0),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)

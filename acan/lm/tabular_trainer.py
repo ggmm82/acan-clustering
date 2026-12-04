@@ -79,7 +79,9 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     total = len(train)
     budget_tokens = int(config.get('tabular_max_tokens') or 0) or total
     total = min(total, budget_tokens)
-    steps = max(1, math.ceil(total / max(1, int(piece))))
+    step_tokens = min(int(piece), int(config.get('tabular_step_rows') or 200_000))
+    step_tokens = max(1, step_tokens)
+    steps = max(1, math.ceil(total / step_tokens))
     if int(config.get('total_steps') or 0) != steps:
         config['total_steps'] = steps
         store.set_config(identifier, config)
@@ -106,7 +108,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                 _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
             store.update(identifier, status='paused', progress=state)
             return model, state
-        start_at, end_at = (step - 1) * int(piece), min(step * int(piece), total)
+        start_at, end_at = (step - 1) * step_tokens, min(step * step_tokens, total)
         docs = _documents(np.asarray(train[start_at:end_at], np.int64), eos, max_context, None)
         if not docs:
             continue
@@ -122,10 +124,10 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                 semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 32)) or 32),
                 window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
                 seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-                max_rows=int(config.get('tabular_max_rows') or 0) or None, progress=report,
+                max_rows=None, progress=report,
             )
         else:
-            model.partial_fit(docs, max_rows=int(config.get('tabular_max_rows') or 0) or None,
+            model.partial_fit(docs, max_rows=None,
                               step=float(config.get('tabular_update_step', 0.5)), progress=report)
         evaluation = judge if judge else tune
         nll = _nll(model, evaluation)
