@@ -159,11 +159,11 @@ class UnifiedConceptLMTests(unittest.TestCase):
     def test_queue_incremental_add_warm_start_and_introspection(self):
         """Verify full queue lifecycle: for_queue, incremental add(), warm_start, graph(), explain(), options."""
         from acan.lm.queue_options import validate_options
-        opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'))
+        opts = validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1'), legacy=True)
         self.assertEqual(opts['concept_growth_kinds'], ['concetti', 'strato'])
         self.assertTrue(opts['concept_receptive_growth'])
         self.assertFalse(validate_options(dict(architecture='concepts', routing_profile='concept-pairs-v1',
-                                               concept_receptive_growth=False))['concept_receptive_growth'])
+                                               concept_receptive_growth=False), legacy=True)['concept_receptive_growth'])
 
         stream = _make_contextual_corpus(n_docs=180, seed=21)
         val = _make_contextual_corpus(n_docs=40, seed=22)
