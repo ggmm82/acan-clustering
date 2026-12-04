@@ -74,7 +74,7 @@ class ConceptLongLearningTests(unittest.TestCase):
                         # test_unified_learning); here the queue, its pause, transfer, answers and export
                         concept_network_growth=False, concept_max_dim=16, concept_max_layers=2, concept_max_heads=2,
                         concept_max_concepts=8)
-            job = store.create_job(owner, validate_options(dict(base, corpus_id=first['id'], name='Coda · 1')))
+            job = store.create_job(owner, validate_options(dict(base, corpus_id=first['id'], name='Coda · 1'), legacy=True))
             store.update(job['id'], status='queued')
             stop = threading.Event()
 
@@ -187,7 +187,7 @@ class ConceptLongLearningTests(unittest.TestCase):
                                          env=env)
                 self.assertEqual(written.returncode, 0, written.stderr[-3000:])
             # The next text of the queue starts from the network of the first and goes on learning.
-            config = validate_options(dict(base, corpus_id=second['id'], name='Coda · 2', warm_start=True))
+            config = validate_options(dict(base, corpus_id=second['id'], name='Coda · 2', warm_start=True), legacy=True)
             config['series'] = dict(id='q', order=1, variant='queue', label='due')
             store.set_config(job['id'], dict(done['config'], series=dict(id='q', order=0, variant='queue', label='uno')))
             following = store.create_job(owner, config)
