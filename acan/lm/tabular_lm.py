@@ -99,6 +99,17 @@ class TabularNextTokenModel:
                 progress(dict(phase='rows', rows=done, total=wanted))
         return np.vstack(rows), np.concatenate(labels)
 
+    def _fit_incremental(self, model, frame, labels, progress, bootstrap=20_000, chunk=20_000):
+        """Fit a small first table, then update the same concepts on the remaining rows."""
+        model.report = progress
+        first = min(len(frame), bootstrap)
+        model.fit(frame.iloc[:first], labels)
+        for start in range(first, len(frame), chunk):
+            model.partial_fit(frame.iloc[start:start+chunk], labels, .5)
+            if progress is not None:
+                progress(dict(phase='update', rows=start, total=len(frame)))
+        return model
+
     def fit(self, sequences, max_rows=None, progress=None):
         X, y = self._rows(sequences, max_rows=max_rows, progress=progress)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
@@ -108,16 +119,12 @@ class TabularNextTokenModel:
             self.embed_labels = [f'e{j}' for j in range(vectors.shape[1])]
             for j, label in enumerate(self.embed_labels):
                 frame[label] = vectors[:, j]
-            self.model = ConceptModel(**self._options())
-            self.model.report = progress
-            self.model.fit(frame, self.embed_labels)
+            self.model = self._fit_incremental(ConceptModel(**self._options()), frame, self.embed_labels, progress)
             self._clear_reports()
             return self
         if not self.factorized or self.encoder.groups is None:
             frame['y'] = [f't{int(t)}' for t in y]
-            self.model = ConceptModel(**self._options())
-            self.model.report = progress
-            self.model.fit(frame, ['y'])
+            self.model = self._fit_incremental(ConceptModel(**self._options()), frame, ['y'], progress)
             self._clear_reports()
             return self
         groups = self.encoder.groups[y]
