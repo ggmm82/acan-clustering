@@ -250,7 +250,13 @@ def run_training(root, identifier, stop_event=None):
         if requested == 'cuda' and not cuda:
             raise ValueError('CUDA non disponibile nel worker generativo.')
         device = 'cuda' if cuda else 'cpu'
-        store.update(identifier, status='preparing', error=None)
+        initial = dict(step=0, tokens_trained=0, device=device,
+                       reading=dict(profile=config['routing_profile'], vocabulary=config.get('vocabulary', 0)),
+                       structure=dict(phase='tokens', done=0, piece=int(config.get('concept_piece') or 200_000)),
+                       network=dict(bytes=0, parameters=0, layers=0, groups=[])) if config.get('architecture') == 'tabular-next' else None
+        if config.get('architecture') == 'tabular-next':
+            initial['tabular_next'] = True
+        store.update(identifier, status='preparing', progress=initial, error=None) if initial else store.update(identifier, status='preparing', error=None)
         path, base = resolve(store, job, config)
         tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=False, local_files_only=True)
         corpus = store.corpus(config['corpus_id'], job['owner'], ready=True)

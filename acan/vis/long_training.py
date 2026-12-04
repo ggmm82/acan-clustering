@@ -84,6 +84,14 @@ def queue_table(items):
         else:
             share = 100*step/max(job['config']['total_steps'], 1)
         label = '—' if job['status'] == 'created' else f"passo {step:,} di {job['config']['total_steps']:,}" if total else f'passo {step:,}'
+        structure = progress.get('structure') or {}
+        if progress.get('tabular_next') and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
+            phase = structure.get('phase')
+            done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
+            if phase == 'tokens':
+                label = f'tokenizzazione: {done:,} token preparati'
+            else:
+                label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
         error = progress.get('validation_nll')
         rows.append(html.Tr([
@@ -614,7 +622,8 @@ def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
     if progress.get('tabular_next'):
-        return html.Div([html.P('Il tabellare ha un grafo dei concetti aggregato: la sezione qui sotto mostra i concetti più pesanti e i loro legami, non tutti i 4.096; con 4.000 nodi il disegno completo sarebbe illeggibile.', className='text-muted')])
+        return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')),
+                         html.P('Il tabellare ha un grafo dei concetti aggregato: la sezione qui sotto mostra i concetti più pesanti e i loro legami, non tutti i 4.096; con 4.000 nodi il disegno completo sarebbe illeggibile.', className='text-muted')])
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
