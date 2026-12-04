@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 import numpy as np
 from .checkpoints import fingerprint
 from .store import atomic_json, digest_file
@@ -70,15 +71,24 @@ def prepare(source, name, tokenizer, directory, identity, should_pause=lambda:Fa
     def write_text(role, text):
         """Encode a document in bounded character chunks and write its tokens without holding them all."""
         chunk = 1_000_000
+        last = time.monotonic()
         for start in range(0, len(text), chunk):
             ids = tokenizer.encode(text[start:start+chunk], add_special_tokens=False)
             if ids:
                 files[role].write(np.asarray(ids, dtype='<u4').tobytes())
                 progress['tokens'][role] += len(ids)
-                commit()
+                now = time.monotonic()
+                if now - last >= 1.0:                         # a light progress update, not a durable commit
+                    files[role].flush()
+                    seen.commit()
+                    atomic_json(metadata, progress)
+                    if report is not None:
+                        report(dict(progress, phase='tokens'))
+                    last = now
         if tokenizer.eos_token_id is not None:
             files[role].write(np.asarray([tokenizer.eos_token_id], dtype='<u4').tobytes())
             progress['tokens'][role] += 1
+        files[role].flush()
 
     def commit(phase='tokens'):
         for role, stream in files.items():
