@@ -1032,34 +1032,43 @@ layout = html.Div([
                      className='mb-1'),
              html.Small("Un passo elabora un pezzo di testo suddiviso in blocchi sequenziali bilanciati, accumulando statistiche sufficienti estensive senza rileggere daccapo i testi già visti. "
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
-             dbc.Row([
-                 dbc.Col([dbc.Label('Contesto (token)'),
-                          dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
-                                       options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
-                          html.Small('Ampiezza temporale usata per definire i segmenti del prefisso; non è un taglio rigido del prefisso.', className='text-muted d-block')], md=4),
-                 dbc.Col([dbc.Label('Dimensione embedding'),
-                          dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
-                                       options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
-                          html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
-                 dbc.Col([dbc.Label('Segmenti di contesto'),
-                          dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
-                                       options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
-                          html.Small('Numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso.', className='text-muted d-block')], md=4),
-             ], className='mb-2'),
-             dbc.Row([
-                 dbc.Col([dbc.Label('Concetti massimi'),
-                          dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
-                          html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
-                 dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
-                          dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
-                          html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
-                 dbc.Col([dbc.Label('Token per passo (circa una riga per token)'),
-                          dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1, max=50000000),
-                          html.Small('Il corpus viene diviso in passi di questa dimensione; ogni passo usa tutte le sue righe, senza campionamento.', className='text-muted d-block')], md=3),
-                 dbc.Col([dbc.Label('Temperatura di decodifica'),
-                          dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
-                          html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
-             ], className='mb-2'),
+             dbc.Label('Profilo del modello'),
+             dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
+                 dict(label='Automatico (consigliato): contesto 1M, 4.096 concetti, passi da 200k token', value='auto'),
+                 dict(label='Prova rapida: 100k token in tutto, un passo, contesto breve', value='quick'),
+                 dict(label='Corpus intero: tutti i token, passi da 200k', value='full'),
+                 dict(label='Personalizzato: mostra i parametri', value='custom')]),
+             html.Small('Automatico e Corpus intero usano i valori adatti a una CPU normale; Prova rapida serve solo a verificare che il worker parta. Scegli Personalizzato solo se sai cosa cambiare.', className='text-muted d-block mb-2'),
+             html.Div([
+                 dbc.Row([
+                     dbc.Col([dbc.Label('Contesto (token)'),
+                              dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
+                                           options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
+                              html.Small('Ampiezza temporale usata per definire i segmenti del prefisso; non è un taglio rigido del prefisso.', className='text-muted d-block')], md=4),
+                     dbc.Col([dbc.Label('Dimensione embedding'),
+                              dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
+                                           options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
+                              html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
+                     dbc.Col([dbc.Label('Segmenti di contesto'),
+                              dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
+                                           options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
+                              html.Small('Numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso.', className='text-muted d-block')], md=4),
+                 ], className='mb-2'),
+                 dbc.Row([
+                     dbc.Col([dbc.Label('Concetti massimi'),
+                              dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2, max=1048576),
+                              html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
+                              dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0, max=1000000000),
+                              html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Token per passo (circa una riga per token)'),
+                              dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1, max=50000000),
+                              html.Small('Il corpus viene diviso in passi di questa dimensione; ogni passo usa tutte le sue righe, senza campionamento.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Temperatura di decodifica'),
+                              dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, max=100, step=0.05),
+                              html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
+                 ], className='mb-2'),
+             ], id='lm-long-tabular-advanced', style={'display': 'none'}),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
          dbc.Button('Crea la coda e avvia', id='lm-long-start', color='primary', className='mt-2'),
          html.Div(id='lm-long-start-status', role='status', className='small mt-1'), folding=True),
@@ -1268,6 +1277,22 @@ def register(app):
         if job and job.get('error'):
             note = dbc.Alert(f"Testo {job['config']['series']['order']+1}: {job['error']}", color='danger')
         return html.Div([queue_table(items), note])
+
+    @app.callback(Output('lm-long-tabular-advanced', 'style'), Output('lm-long-tabular-context', 'value'),
+                  Output('lm-long-tabular-dim', 'value'), Output('lm-long-tabular-segments', 'value'),
+                  Output('lm-long-tabular-concepts', 'value'), Output('lm-long-tabular-max-tokens', 'value'),
+                  Output('lm-long-tabular-step-rows', 'value'), Output('lm-long-tabular-temperature', 'value'),
+                  Input('lm-long-tabular-profile', 'value'))
+    def tabular_profile(choice):
+        presets = {
+            'auto': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
+            'full': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
+            'quick': (1024, 16, 16, 1024, 100000, 100000, 1.0),
+        }
+        if choice == 'custom' or choice not in presets:
+            return {'display': 'block'}, *(dash.no_update,) * 7
+        values = presets[choice]
+        return {'display': 'none'}, *values
 
     @app.callback(Output('lm-long-start-status', 'children'), Output('lm-long-queue', 'value', allow_duplicate=True),
                   Output('lm-active-job', 'data', allow_duplicate=True),
