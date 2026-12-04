@@ -71,7 +71,7 @@ class TabularNextTokenModel:
         base.update(self.concept_options)
         return base
 
-    def _rows(self, sequences, max_rows=None):
+    def _rows(self, sequences, max_rows=None, progress=None):
         counts = [max(len(seq) - 1, 0) for seq in sequences]
         total = sum(counts)
         if max_rows and total > int(max_rows):
@@ -85,6 +85,8 @@ class TabularNextTokenModel:
                 chosen.append(np.unique(np.linspace(0, count - 1, take).round().astype(np.int64)))
         else:
             chosen = [np.arange(count, dtype=np.int64) for count in counts]
+        wanted = sum(len(positions) for positions in chosen)
+        done = 0
         rows, labels = [], []
         for seq, positions in zip(sequences, chosen):
             seq = np.asarray(seq, np.int64)
@@ -92,10 +94,13 @@ class TabularNextTokenModel:
                 continue
             rows.append(self.encoder.features_document(seq, positions=positions))
             labels.append(seq[positions + 1])
+            done += len(positions)
+            if progress is not None:
+                progress(dict(phase='rows', rows=done, total=wanted))
         return np.vstack(rows), np.concatenate(labels)
 
     def fit(self, sequences, max_rows=None, progress=None):
-        X, y = self._rows(sequences, max_rows=max_rows)
+        X, y = self._rows(sequences, max_rows=max_rows, progress=progress)
         frame = pd.DataFrame(X, columns=self.encoder.feature_names)
         if self.semantic:
             vectors = self.embeddings[y]
