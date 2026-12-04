@@ -101,6 +101,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     state.update(tabular_next=True, total_steps=steps,
                  reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)))
     store.update(identifier, status='running', progress=state, error=None)
+    store.record(identifier, 0, {key: value for key, value in state.items() if key != 'structure'}, progress=state)
     save_steps = max(1, int(config.get('save_steps') or 10))
 
     for step in range(start + 1, steps + 1):
@@ -138,6 +139,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             state['baseline_nll'] = nll
         state.pop('structure', None)
         store.update(identifier, progress=state)
+        store.record(identifier, step, {key: value for key, value in state.items() if key != 'structure'}, progress=state)
         if step % save_steps == 0 or step == steps:
             _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
     state['step'] = steps
