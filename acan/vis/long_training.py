@@ -1036,7 +1036,7 @@ layout = html.Div([
                  dbc.Col([dbc.Label('Contesto (token)'),
                           dcc.Dropdown(id='lm-long-tabular-context', clearable=False, value=1_048_576,
                                        options=[dict(label=f'{n:,} token', value=n) for n in TABULAR_CONTEXTS]),
-                          html.Small('Quanti token a sinistra entrano nella riga: fino a 1M, con costo proporzionale.', className='text-muted d-block')], md=4),
+                          html.Small('Ampiezza temporale usata per definire i segmenti del prefisso; non è un taglio rigido del prefisso.', className='text-muted d-block')], md=4),
                  dbc.Col([dbc.Label('Dimensione embedding'),
                           dcc.Dropdown(id='lm-long-tabular-dim', clearable=False, value=32,
                                        options=[dict(label=f'{n} coordinate', value=n) for n in TABULAR_DIMS]),
@@ -1044,7 +1044,7 @@ layout = html.Div([
                  dbc.Col([dbc.Label('Segmenti di contesto'),
                           dcc.Dropdown(id='lm-long-tabular-segments', clearable=False, value=32,
                                        options=[dict(label=f'{n} segmenti', value=n) for n in TABULAR_SEGMENTS]),
-                          html.Small('Quante scale del passato la riga riassume.', className='text-muted d-block')], md=4),
+                          html.Small('Numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso.', className='text-muted d-block')], md=4),
              ], className='mb-2'),
              dbc.Row([
                  dbc.Col([dbc.Label('Concetti massimi'),

@@ -156,9 +156,9 @@ La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il
 
 | Parametro | Default | Intervallo | Cosa cambia |
 |---|---|---|---|
-| `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | token a sinistra che entrano nella riga; più contesto = più costo |
+| `tabular_context` | 1.048.576 | potenza di 2, 8…1.048.576 | ampiezza temporale usata per definire i segmenti; non è un taglio rigido del prefisso |
 | `tabular_start_dim` | 32 | 0 (automatico) o 4…4.096 | coordinate dell'embedding e del target semantico |
-| `tabular_feature_segments` | 32 | 2…4.096 | segmenti in cui la riga riassume il passato |
+| `tabular_feature_segments` | 32 | 2…4.096 | numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso |
 | `tabular_max_concepts` | 4.096 | 2…1.048.576 | celle del `ConceptModel` per posizione |
 | `tabular_max_tokens` | 0 | 0…1.000.000.000 | token usati in totale; 0 = tutti, letti a passi |
 | `tabular_step_rows` | 200.000 | 1…50.000.000 | token per passo; ogni passo usa tutte le sue righe, senza campionamento |
