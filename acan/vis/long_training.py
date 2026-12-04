@@ -42,7 +42,7 @@ def profile(cuda, size=None):
                 chat_probes=True, auto_resume=True, sequence_length=256,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                 tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
-                tabular_decode_temperature=1.0)
+                tabular_decode_temperature=1.0, concept_piece=200_000)
 
 
 def reading(progress):

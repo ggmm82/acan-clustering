@@ -265,7 +265,7 @@ def manual_config(corpus, name, steps, length, save_steps, validation):
                 validation_batches=int(validation or 8), device='auto', chat_probes=True,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                 tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
-                tabular_decode_temperature=1.0)
+                tabular_decode_temperature=1.0, concept_piece=200_000)
 
 
 def media_view(text, small=False):

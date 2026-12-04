@@ -82,8 +82,9 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     step_tokens = min(int(piece), int(config.get('tabular_step_rows') or 200_000))
     step_tokens = max(1, step_tokens)
     steps = max(1, math.ceil(total / step_tokens))
-    if int(config.get('total_steps') or 0) != steps:
+    if int(config.get('total_steps') or 0) != steps or int(config.get('concept_piece') or 0) != step_tokens:
         config['total_steps'] = steps
+        config['concept_piece'] = step_tokens
         store.set_config(identifier, config)
     if previous:
         model, state = load_tabular_checkpoint(previous)
