@@ -159,6 +159,62 @@ class TextTabularEncodingTest(unittest.TestCase):
         self.assertTrue(np.isfinite(row).all())
         self.assertGreater(encoder.width, 16 + 4 * 8 + 4)        # global and segment state added
 
+    def test_canonical_semantic_space_is_pi_orthonormal_and_multiview_table_matches_step(self):
+        from acan.lm.tabular_text import MultiViewTabularEncoder, build_canonical_semantic_space
+
+        rng = np.random.default_rng(29)
+        vocab = 64
+        corpus = rng.integers(1, vocab, size=4000, dtype=np.int64)
+        corpus[199::200] = 0
+        L = 20
+        space = build_canonical_semantic_space(corpus, vocab, embed_dim=L, eos=0, seed=11)
+        e_y = space['target_embeddings'].astype(np.float64)
+        pi = space['pi']
+
+        # Exact L^2(pi) zero mean and identity covariance
+        np.testing.assert_allclose((pi[:, None] * e_y).sum(0), np.zeros(L), atol=1e-5)
+        np.testing.assert_allclose((e_y * pi[:, None]).T @ e_y, np.eye(L), atol=1e-5)
+
+        enc = MultiViewTabularEncoder(
+            vocab,
+            target_embeddings=space['target_embeddings'],
+            context_embeddings=space['context_embeddings'],
+            salience=space['salience'],
+            ema_horizons=(8, 64),
+            max_local_order=3,
+            eos=0,
+            episodic=True,
+        )
+        # Arbitrary lengths (short 12-token and long 1500-token crossing EOS boundaries + repeated episodic cues)
+        for length in (12, 1500):
+            seq = rng.integers(1, vocab, size=length, dtype=np.int64)
+            if length > 100:
+                seq[10:13] = [5, 9, 17]
+                seq[600:602] = [5, 9]
+                seq[900] = 0
+                seq[950:953] = [8, 12, 21]
+                seq[1300:1302] = [8, 12]
+            table = enc.encode_table(seq, include_target=True)
+            self.assertEqual(table.shape, (length - 1, enc.width + L))
+            # Last L columns of row t MUST equal the semantic vector of next token w_{t+1}
+            np.testing.assert_allclose(table[:, -L:], space['target_embeddings'][seq[1:]], atol=1e-6)
+
+            bulk_x = enc.features_document(seq)
+            st = enc.initial_state()
+            step_rows = []
+            for tok in seq:
+                r, st = enc.step(st, int(tok))
+                step_rows.append(r)
+            step_x = np.vstack(step_rows)
+            np.testing.assert_allclose(bulk_x, step_x, atol=1e-5)
+
+            # Strict causality: mutating future tokens never changes past rows
+            mutated = seq.copy()
+            cut = length // 2
+            mutated[cut:] = (mutated[cut:] % (vocab - 2)) + 1
+            np.testing.assert_allclose(enc.features_document(mutated)[:cut], bulk_x[:cut], atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()
+

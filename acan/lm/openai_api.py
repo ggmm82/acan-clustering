@@ -222,7 +222,7 @@ def write(model, tokenizer, prompt, settings):
     rng = np.random.default_rng(settings['seed'])
     hold = max([len(item) for item in settings['stop']]+[1])-1
     produced, sent, reason, text = [], 0, 'length', ''
-    cursor = model.cursor(ids) if hasattr(model, 'cursor') and model.model is not None else None
+    cursor = model.cursor(ids) if hasattr(model, 'cursor') and (getattr(model, 'multiview', False) or getattr(model, 'model', None) is not None) else None
     if hasattr(model, 'prediction_cursor'):
         cursor = model.prediction_cursor(ids)
     for _ in range(settings['max_tokens']):

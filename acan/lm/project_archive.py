@@ -162,8 +162,9 @@ def _extract(store, archive, folder):
         latest, best = data['latest'], data['best']
         if not latest.startswith('step-') or any(not SNAPSHOT.fullmatch(n) for n in [latest] + ([best] if best else [])):
             raise ValueError('Nome checkpoint non valido.')
+        cp_parts = TABULAR_CHECKPOINT_FILES if (data.get('config') or {}).get('architecture') == 'tabular-next' else CHECKPOINT_FILES
         required = {'project.json', 'history.jsonl', 'corpus', *(f'job/{name}' for name in JOB_FILES)}
-        required.update(f'job/checkpoints/{name}/{part}' for name in {latest,best} if name for part in CHECKPOINT_FILES)
+        required.update(f'job/checkpoints/{name}/{part}' for name in {latest,best} if name for part in cp_parts)
         if not required.issubset(names):
             raise ValueError('Archivio progetto incompleto.')
         for name in names - required:
@@ -185,8 +186,9 @@ def _register(store, owner, folder, data):
     from .queue_options import validate_options
 
     source_config = data['config']
-    if source_config.get('routing_profile') != PROFILE or source_config.get('architecture') != 'concepts':
-        raise ValueError('Il progetto deve usare la rete a concetti.')
+    arch = source_config.get('architecture')
+    if source_config.get('routing_profile') != PROFILE or arch not in ('concepts', 'tabular-next'):
+        raise ValueError('Il progetto deve usare il modello tabellare o la rete a concetti.')
     config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')}, legacy=True)
     root = folder/'job'
     base = json.loads((root/'base.json').read_text())
@@ -221,10 +223,15 @@ def _register(store, owner, folder, data):
         state = json.loads((directory/'state.json').read_text())
         if state['step'] != manifest['step'] or not 0 <= state['step'] <= config['total_steps']:
             raise ValueError('Passo del checkpoint non valido.')
-        with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
-            # the concept network of text, or the unified concept LM that took its place
-            if not {'net_text', 'unified_lm.config'} & set(model.keys()):
-                raise ValueError('Checkpoint della rete a concetti non valido.')
+        if arch == 'tabular-next':
+            with safe_open(str(directory/'model.pkl'), framework='np') as model:
+                if 'tabular_multiview.meta' not in set(model.keys()):
+                    raise ValueError('Checkpoint del modello tabellare non valido.')
+        else:
+            with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
+                # the concept network of text, or the unified concept LM that took its place
+                if not {'net_text', 'unified_lm.config'} & set(model.keys()):
+                    raise ValueError('Checkpoint della rete a concetti non valido.')
         state['identity'] = new_identity
         state.pop('structure', None)
         atomic_json(directory/'state.json', state)

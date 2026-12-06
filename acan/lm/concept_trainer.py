@@ -185,9 +185,10 @@ def apply_growth_options(model, config):
 
 
 def answer_path(model, ids, produced, tokenizer, state):
-    """How the network wrote an answer, token after token (NetText.explain), with the names of its concepts; None
-    for a model without a concept network or if reading it fails (the answers are saved all the same)."""
-    if not produced or not hasattr(model, 'explain') or getattr(getattr(model, 'model', None), 'net', None) is None:
+    """How the network wrote an answer, token after token (explain), with the names of its concepts; None
+    for a model without an explainable graph or if reading it fails (the answers are saved all the same)."""
+    has_net = getattr(getattr(model, 'model', None), 'net', None) is not None or bool(getattr(model, 'multiview', False))
+    if not produced or not hasattr(model, 'explain') or not has_net:
         return None
     try:
         path = model.explain(ids, produced, tokenizer.decode)
@@ -292,7 +293,8 @@ def run_training(root, identifier, stop_event=None):
         if config.get('architecture') == 'tabular-next':
             from .tabular_trainer import run_tabular_training
             return run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks,
-                                        train, tune, judge, piece, budget, identity, previous)
+                                        train, tune, judge, piece, budget, identity, previous,
+                                        should_pause=should_pause)
         growth = bool(config.get('concept_network_growth', True))
         limits = dict(max_dim=int(config.get('concept_max_dim') or 0),
                       max_layers=int(config.get('concept_max_layers') or 0),

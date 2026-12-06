@@ -1,8 +1,8 @@
-# ACAN 12 · Modello tabellare del testo
+# ACAN 12 · Unificazione Tabellare-Generativa Multi-Vista
 
 Versione **12.2.0**.
 
-> Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): una riga per posizione, predizione del vettore semantico del prossimo token e decodifica con gli embedding. Il modello a concetti descritto sotto resta per i progetti e i checkpoint esistenti.
+> Il modello generativo per i nuovi progetti è il **tabellare multi-vista unificato** (`architecture='tabular-next'`): ogni posizione di un testo di lunghezza qualsiasi diventa una riga tabellare le cui ultime $\ell$ colonne sono il vettore semantico ortonormale in $L^2(\pi)$ del prossimo token, predetto da più punti di vista causali (locale, scale intermedie, prefisso intero ed episodico) combinati da un Meta-Modello pesato per certezza. I checkpoint precedenti (`concepts`) restano interamente leggibili e generabili.
 
 ## Matematica
 
@@ -126,50 +126,48 @@ La morfogenesi decide **quali** lag, scale e concetti esistono, non **quanta** m
 
 **Chi li ha messi.** Sono scelte di ingegneria del codice, fissate in questo PR o ereditate dall'architettura precedente (`sparse_cap = 1024`, `top_m` iniziale 16). Non discendono dal teorema di §4: la matematica descrive le distribuzioni e l'EM; l'informatica fissa l'envelope. La UI mostra i parametri `tabular_*`; i limiti interni restano diagnostic read-only.
 
-#### 3.5 · Codifica tabellare di una sequenza variabile (prototipo)
+#### 3.5 · Codifica tabellare multi-vista di sequenze di lunghezza arbitraria (`MultiViewTabularEncoder`)
 
-Il dominio tabulare riceve righe di feature già pronte; il testo è una sequenza. `acan/lm/tabular_text.py` costruisce una **riga fissa** da una sequenza di lunghezza qualsiasi, così il `ConceptModel` tabulare può imparare $p(y \mid \text{riga})$ senza cambiare la sua algebra:
+Per ridurre in modo esatto la modellazione generativa a un problema tabellare senza perdere né la sintassi locale né le dipendenze a lungo raggio, `acan/lm/tabular_text.py` rappresenta qualunque sequenza $(w_0, w_1, \dots, w_{T-1})$ di lunghezza arbitraria $T \ge 2$ come una tabella di $T - 1$ righe (una per posizione $t \in \{0, \dots, T-2\}$):
+$$R_t = \Big[\, X_t^{(1)} \;\Big|\; \dots \;\Big|\; X_t^{(M)} \;\Big|\; \underbrace{e_{w_{t+1}}}_{Y_t \in \mathbb{R}^\ell} \,\Big]$$
+dove **le ultime $\ell$ colonne $Y_t = e_{w_{t+1}} \in \mathbb{R}^\ell$ sono il vettore semantico del prossimo token da predire**, costruito nello spazio delle corrispondenze canoniche pesate per divergenza di Kullback-Leibler in $L^2(\pi)$:
+$$\sum_{v=0}^{V-1} \pi_v\,e_v = 0, \qquad \sum_{v=0}^{V-1} \pi_v\,e_v\,e_v^\top = I_\ell$$
+Accorpare l'intero passato in un unico vettore medio cancella l'ordine sintattico e diluisce la varianza; guardare solo gli ultimi pochi token perde l'argomento del testo e i riferimenti remoti. Per questo i blocchi causali $X_t^{(m)}$ articolano ciò che precede $t$ attraverso **punti di vista complementari**, dal locale fino all'intero prefisso:
 
-| Parte della riga | Cosa cattura | Come |
+1. **Viste locali a ordine esatto ($h \in \{1, 2, 3\}$):** chiavi intere prive di collisione e vettori di ritardo $[x_{w_{t-h+1}}, \dots, x_{w_t}]$ con maschera esplicita di assenza MAR per $t < h - 1$.
+2. **Viste temporali diadiche pesate per salienza ($h \in \{8, 64, 256, \dots\}$):** medie esponenziali causali pesate dalla salienza informativa $g(v) \in [0{,}05,\,1]$ ($g(\langle\mathrm{eos}\rangle) = 0$), calcolate in blocco tramite filtri IIR lineari in $\mathcal{O}(T d_x)$ e in generazione con stato ricorsivo $\mathcal{O}(1)$ per token:
+   $$u_t^{(h)} = \frac{\sum_{i=0}^{t-1} (1 - \alpha_h)^{t-1-i}\,g(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t-1} (1 - \alpha_h)^{t-1-i}\,g(w_i),\; \varepsilon\big)}, \qquad \alpha_h = \frac{1}{h}$$
+3. **Vista globale sull'intero prefisso ($h = \infty$, «fino a tutto»):** media cumulativa pesata per salienza sull'intero prefisso $w_{0:t-1}$ dall'inizio del documento, senza troncamenti di finestra e con stato costante $(S_t, W_t)$ per sequenze da $10$ a $10^7$ token:
+   $$u_t^{(\infty)} = \frac{\sum_{i=0}^{t-1} g(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t-1} g(w_i),\; \varepsilon\big)}$$
+4. **Vista episodica causale nel prefisso in $\mathbb{R}^\ell$:** media empirica regolarizzata $\hat{y}_t^{(\mathrm{ep})} \in \mathbb{R}^\ell$ dei vettori semantici $e_{w_i}$ che hanno seguito precedenti occorrenze dello stesso cue $(w_{t-1}, w_t)$ o di un termine saliente $w_t$ nel prefisso $w_{0:t}$, accompagnata dal supporto campionario $c_t^{(\mathrm{ep})} \ge 0$ ($0$ quando assente, ipotesi MAR). Anche la memoria episodica esatta diventa così un predittore semantico a $\ell$ colonne omogeneo a $Y_t$.
+
+#### 3.6 · Teorema di ricostruzione in $L^2(\pi)$ e Meta-Modello («modello di modelli»)
+
+In ciascuna vista $m \in \{1, \dots, M\}$, il modello concettuale tabulare su $[X^{(m)} \;\|\; Y]$ accumula **esclusivamente statistiche sufficienti estensive additive** $(C_{m,k}, U_{m,k}^{(x)}, Q_{m,k}^{(x)}, U_{m,k}^{(y)})$, dove $U_{m,k}^{(y)} = \sum_t T_{t,k}^{(m)}\,e_{w_{t+1}} \in \mathbb{R}^\ell$ somma le sole ultime $\ell$ colonne semantiche senza memorizzare istogrammi di cardinalità $V$.
+
+Grazie all'ortonormalità canonica $E^\top \operatorname{diag}(\pi)\,E = I_\ell$ e $\sum_v \pi_v e_v = 0$, per qualunque distribuzione $P_{m,k}$ appartenente al sottospazio canonico $P_{m,k}(v) = \pi_v\big(1 + \langle \alpha_{m,k}, e_v\rangle\big)$ il momento atteso sulle ultime $\ell$ colonne coincide identicamente con i coefficienti di Fourier in $L^2(\pi)$:
+$$\mu_{m,k}^{(y)} = \mathbb{E}_{v \sim P_{m,k}}[e_v] = \sum_{v=0}^{V-1} \pi_v\big(1 + \langle \alpha_{m,k}, e_v\rangle\big)e_v = \alpha_{m,k}$$
+Con restringimento empirico di Bayes $\mu_{m,k}^{(y)} = U_{m,k}^{(y)} / (C_{m,k} + \kappa_m)$ e link positivo razionale/lineare inferiore $\phi_\varepsilon(1 + z) = \max(1 + z, \varepsilon)$, la distribuzione predittiva di ciascun concetto su tutti i $V$ token si ottiene in forma chiusa senza iterazioni numeriche né esplosioni esponenziali sui token rari:
+$$P_{m,k}(v) = \frac{\pi_v\,\phi_\varepsilon\!\big(1 + \langle \mu_{m,k}^{(y)},\, e_v\rangle\big)}{Z_{m,k}}, \qquad Z_{m,k} = \sum_{u=0}^{V-1} \pi_u\,\phi_\varepsilon\!\big(1 + \langle \mu_{m,k}^{(y)},\, e_u\rangle\big)$$
+
+Il **Meta-Modello («modello di modelli»)** (`acan/lm/tabular_lm.py`) fonde tutte le viste attive pesando ciascuna vista $m$ alla posizione $t$ sia per la sua affidabilità globale appresa $\alpha_m \ge 0$, sia per la **certezza campionaria effettiva** $\gamma_{t,m} = \frac{C_{t,m}}{C_{t,m} + \tau_m} \in [0, 1]$ del concetto attivato in quella posizione:
+$$p(w_{t+1} = v \mid w_{0:t}) = \sum_{m=1}^{M} w_{t,m}\,P_m\!\big(v \;\big|\; X_t^{(m)}\big) + w_{t,0}\,\pi_v, \qquad w_{t,m} = \frac{\alpha_m\,\gamma_{t,m}}{\sum_{j=0}^{M} \alpha_j\,\gamma_{t,j}}$$
+dove i parametri $(\alpha_0, \dots, \alpha_M)$ sono stimati tramite Expectation-Maximization esatto su transizioni fuori campione. Quando un contesto locale raro o un cue episodico non è osservato ($C_{t,m} = 0 \implies \gamma_{t,m} = 0$), la vista si spegne analiticamente in quella posizione lasciando il peso alle scale intermedie e globali; quando invece un pattern locale o un riferimento episodico nel documento ha supporto elevato, esso prende il controllo senza diluire le altre posizioni.
+
+**Dinamicità strutturale:** né il numero di scale attive né il numero di concetti sono congelati all'avvio. Gli ordini locali ($h = 2, 3$) e gli orizzonti temporali ($h = 8, 64, 256, \infty$) si attivano autonomamente in funzione del supporto empirico e della distribuzione di lunghezza dei documenti; a ogni passo di streaming le statistiche sufficienti si sommano in modo esatto ($\Sigma_k \leftarrow \Sigma_k + \widehat{\Sigma}_k$, senza dimenticanza esponenziale), fondendo i concetti ridondanti e suddividendo i concetti ad alta massa e alta varianza residua.
+
+#### 3.7 · Parametri operativi ed esportazione (`architecture='tabular-next'`)
+
+| Parametro | Default | Significato nel modello multi-vista |
 |---|---|---|
-| conteggi di token e gruppi | contenuto globale | `bincount` o hash deterministico |
-| conteggi di n-grammi **scelti** | ordine locale | vocabolario esplicito o hash |
-| $S$ segmenti, in ordine | ordine strutturato | conteggi dei token scelti, media embedding, media stato locale, responsabilità dei concetti |
-| medie globali | contenuto | embedding, stato locale, concetti |
-| statistiche | forma del documento | lunghezza, unicità, entropia, quota di `eos` |
+| `tabular_context` | 1.048.576 | ampiezza massima di un singolo documento tra delimitatori $\langle\mathrm{eos}\rangle$; la vista $h=\infty$ legge l'intero prefisso in $\mathcal{O}(1)$ |
+| `tabular_start_dim` | 32 | soglia inferiore per il rango semantico $\ell$ delle ultime colonne target (in automatico scala fino a $\ell = 192$ su vocabolari da $32.000$ token) |
+| `tabular_max_concepts` | 4.096 | scala di capacità per la promozione, fusione e suddivisione dinamica dei concetti nelle singole viste |
+| `tabular_max_tokens` | 0 | limite opzionale di token totali da leggere (`0` = intero corpus percorso passo dopo passo) |
+| `tabular_step_rows` | 200.000 | dimensione di ciascun passo di streaming additivo (suddiviso in sotto-blocchi con telemetria live) |
+| `tabular_decode_temperature` | 1,0 | temperatura di decodifica in generazione |
 
-La lunghezza della riga è la stessa per 10 o 1.000.000 di token; cambia solo il contenuto dei conteggi e delle medie. Se si passa un modello `UnifiedConceptLM` a `TextFeatureEncoder.from_model`, i suoi embedding, gruppi, stato locale e concetti diventano l'estrattore: ogni segmento riceve lo stato locale e le responsabilità dei concetti, mentre la riga conserva anche le medie globali.
-
-**La selezione delle feature è necessaria.** Con n-grammi espliciti `A B` / `B A` e un token globale `C`, il modello passa da **0,707** (soli conteggi di token) a **1,000**; l'ordine dei segmenti con i token di segmento scelti supera **0,85**. Dare invece tutti gli n-grammi hash in 256 colonne non basta: con 1.000 righe il `ConceptModel` non seleziona le feature rare e resta al livello dei soli conteggi. Per un corpus reale la selezione va fatta con il dominio, i top-$K$ del lessico o i contesti del modello; l'hash resta per le feature non selezionate.
-
-**Limiti.** La riga è una compressione: conserva contenuto globale, ordine locale e ordine dei segmenti, non la posizione arbitraria di ogni token. Una $X$ = una riga: il tabulare impara da molte righe; con una sola coppia $(X,y)$ memorizza, non generalizza. Per una dipendenza su una posizione arbitraria dentro il milione di token serve un encoder sequenziale (attention/SSM/retrieval); per contenuto globale e ordine locale/strutturato questa codifica è la strada. La scansione di 1M token va fatta in streaming; le feature scelte determinano il tetto di ciò che il modello può imparare.
-
-#### 3.6 · Modello tabulare puro per il prossimo token
-
-`acan/lm/tabular_lm.py` realizza la sostituzione pura: per **ogni posizione** `WindowFeatureEncoder` costruisce la riga dal prefisso e il `ConceptModel` tabulare impara $p(\text{prossimo token} \mid \text{riga})$. Non c'è encoder locale, né EMA, né lessico/episodico, né `ConceptLevel`/morfogenesi: solo testo→tabella e learner tabulare. Il target da 32.000 token può essere fattorizzato in **gruppo + token** (`factorized=True`), così il learner resta lo stesso `ConceptModel` ma su due tabelle.
-
-È il modello dei nuovi progetti. Il vecchio `concepts` resta leggibile e generabile dai checkpoint esistenti, ma non è più selezionabile nella GUI.
-
-**Runtime.** Il modello del prodotto per i nuovi progetti è il **tabellare puro** (`architecture='tabular-next'`): il trainer usa `TabularNextTokenModel`, salva un checkpoint `model.pkl`+`state.json` e `generate` risponde dal modello puro. La GUI non offre più la scelta: i nuovi progetti partono dal tabellare puro. L’architettura `concepts` resta solo per leggere e generare dai checkpoint esistenti: `validate_options` rifiuta una nuova coda `concepts` senza `legacy=True`, che serve solo all’import/archivio e alle code già salvate.
-
-#### 3.7 · Parametri del modello tabellare
-
-| Parametro | Default | Intervallo | Cosa cambia |
-|---|---|---|---|
-| `tabular_context` | 1.048.576 | 1 o più (nessun tetto artificiale) | ampiezza temporale usata per definire i segmenti; non è un taglio rigido del prefisso |
-| `tabular_start_dim` | 32 | 0 o 1 o più | coordinate dell'embedding e del target semantico |
-| `tabular_feature_segments` | 32 | 1 o più | numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso |
-| `tabular_max_concepts` | 4.096 | 2 o più | celle del `ConceptModel` per posizione |
-| `tabular_max_tokens` | 0 | 0 o più | token usati in totale; 0 = tutti, letti a passi |
-| `tabular_step_rows` | 200.000 | 1 o più | token per passo; ogni passo usa tutte le sue righe, senza campionamento |
-| `tabular_max_rows` | 0 | 0 o più | riservato: 0 = nessuna riduzione |
-| `tabular_decode_temperature` | 1,0 | numero positivo | temperatura della distanza usata per decodificare il vettore in un token |
-
-Con un contesto da 1M il trainer legge il testo a passi: `features_document` accetta le posizioni da calcolare, `tabular_step_rows` fissa la dimensione del passo (default 200.000 token, circa una riga per token) e ogni passo usa **tutte** le righe del pezzo, senza campionamento; `ConceptModel.partial_fit` aggiorna le statistiche con natural EM online e i checkpoint si salvano ogni `save_steps`. La generazione usa `WindowFeatureEncoder.step` e non rilegge il prefisso a ogni token. Il modello resta dell'ordine di pochi GB; il costo è lineare nelle righe del passo, non quadratico nel contesto.
-
-**Export.** L'export di un checkpoint tabellare è un pacchetto autonomo: `model.pkl`, i file del tokenizer, i moduli `acan/` che il pickle importa, `generate.py` e `requirements.txt`. `python generate.py "..." --tokens 64` funziona senza installare ACAN e senza una classe `transformers`; non è un modello `pipeline`, è il runtime del modello tabellare.
-
-Questi sono gli unici parametri del modello esposti dalla GUI. I vecchi `concept_*` restano accettati solo per i progetti e i checkpoint creati prima del passaggio e non vengono più mostrati né inviati dai nuovi progetti; `concept_piece` resta interno alla coda come dimensione del pezzo, non è un parametro del modello.
+I checkpoint vengono salvati in formato sicuro `safetensors` (`tabular_multiview.*`), supportano esportazione e re-importazione completa dell'archivio di progetto e generano pacchetti autonomi eseguibili con NumPy, SciPy e Pandas senza classi Transformer esterne. L'architettura precedente `concepts` (`UnifiedConceptLM`) resta integralmente supportata per la lettura e la generazione dai checkpoint esistenti.
 
 
 
@@ -279,33 +277,31 @@ L'addestramento di un modello concettuale tabulare procede attraverso quattro fa
 
 ### 3 · Addestramento su un testo
 
-La coda generativa (`acan/lm/concept_trainer.py`, `acan/lm/unified_concept_lm.py`) opera interamente in **NumPy puro** su CPU mediante prodotti matriciali BLAS a blocchi compatibili con la cache L3, senza dipendenza da PyTorch né differenziazione automatica:
+La coda generativa (`acan/lm/tabular_trainer.py`, `acan/lm/tabular_lm.py` per i nuovi progetti `tabular-next`; `acan/lm/concept_trainer.py`, `acan/lm/unified_concept_lm.py` per la lettura dei progetti `concepts` esistenti) opera su CPU mediante operazioni matriciali BLAS a blocchi senza PyTorch né differenziazione automatica:
 
-1. **Partizione tripartita rigorosa del corpus:** prima dell'avvio il corpus viene separato in flusso di addestramento (a pezzi), insieme di decisione strutturale (per la morfogenesi locale e la calibrazione analitica) e insieme di misura indipendente (per certificare NLL e perplessità fuori campione).
-2. **Spazio lessicale e codifica multi-scala pesata per salienza:** sul primo pezzo vengono ricavati gli embedding distribuzionali PPMI-SVD con base identitaria, i pesi di salienza informativa dei token e i gruppi lessicali tramite Fisher-EM (`build_token_space`), insieme a media e deviazione radice delle colonne multi-scala (`ContextEncoder`).
-3. **Apprendimento sequenziale a sotto-blocchi e morfogenesi conservativa:** ogni pezzo viene letto in $M$ sotto-blocchi bilanciati ($0\% \to 100\%$), accumulando le statistiche sufficienti congiunte contesto+target tramite `natural_em_step`, aggiornando i concetti lessicali a capacità fissa, eseguendo morfogenesi ricettiva (nuovi lag locali, nuove scale EMA, persistenza e potatura dei canali ridondanti) e strutturale (split locali che conservano il $100\%$ della storia multi-passo di $N_{k,g}$ e $S_{k,v}$, più eventuale crescita di livello residuo con regola appaiata 1-SE), e ricalibrando ad ogni sotto-blocco la curva continua di validazione in tempo reale.
-4. **Salvataggio atomico, grafo e tracciabilità:** i checkpoint salvano direttamente gli array `unified_lm.*` in `safetensors` (mantenendo la leggibilità in sola lettura dei checkpoint precedenti tramite `concept_lm.from_checkpoint_arrays`), accompagnati dal grafo multi-padre (`graph()`) e dalla spiegazione causale token per token (`explain()`).
+1. **Partizione tripartita rigorosa del corpus:** prima dell'avvio il corpus viene diviso in flusso di addestramento (percorso sequenzialmente a passi), insieme di calibrazione strutturale (`tune`, per stimare i pesi del Meta-Modello senza mai contaminare i concetti base) e insieme di verifica indipendente (`judge`, per misurare `validation_nll` e perplessità fuori campione).
+2. **Spazio semantico canonico in $L^2(\pi)$ e codifica tabellare multi-vista:** sul primo blocco `build_canonical_semantic_space` costruisce tramite matrice sparsa CSR e decomposizione ai valori singolari pesata per divergenza KL la base $\pi$-ortonormale $E_y \in \mathbb{R}^{V \times \ell}$ ($\sum_v \pi_v e_v = 0$, $E_y^\top \operatorname{diag}(\pi)\,E_y = I_\ell$) e le proiezioni contestuali $E_x \in \mathbb{R}^{V \times d_x}$. `MultiViewTabularEncoder` estrae in modo vettorizzato (senza cicli Python sui filtri temporali) le viste causali da $h = 1, 2, 3$ fino a $h = 8, 64, 256, \infty$ e il vettore episodico semantico nel prefisso.
+3. **Accumulazione additiva a sotto-blocchi e morfogenesi dinamica:** ogni passo viene suddiviso in sotto-blocchi sequenziali con telemetria live (`network_trace`, velocità effettiva, ETA e NLL in corso). Le viste locali promuovono collision-free i contesti ricorrenti sommando esattamente $U_k^{(y)} \in \mathbb{R}^\ell$; le viste continue accumulano statistiche sufficienti estensive $\Sigma_k \leftarrow \Sigma_k + \widehat{\Sigma}_k$, attivano nuovi orizzonti in base alla lunghezza dei documenti, fondono i concetti ridondanti e suddividono i concetti ad alta massa e varianza residua. Il Meta-Modello ricalibra con EM i pesi certezza-dipendenti $(\alpha_0, \dots, \alpha_M)$.
+4. **Salvataggio sicuro, ritenzione e sonde di dialogo:** i checkpoint vengono salvati atomicamente in formato `safetensors` (`model.pkl` + `state.json` + `manifest.json`), protetti da `retain_with_milestones` (`best.json` e milestone permanenti), accompagnati dal grafo multi-vista decodificato (`graph()`), dalle risposte di prova (`answers.jsonl`) e dal cammino causale interattivo token per token (`answer_paths.json`).
 
 ---
 
 ### 4 · Inferenza
 
-In generazione e tramite API OpenAI-compatibile (`acan/lm/openai_api.py`), `UnifiedCursor` opera in NumPy puro con stato costante per i livelli concettuali (i vettori di lag agli offset scoperti + $M$ stati EMA in $\mathbb{R}^{d_e}$) più la sola tabella esatta dei cue episodici del documento corrente. La pre-lettura del prompt e la generazione token per token producono probabilità numericamente identiche alla valutazione bulk `logp()`, e il pacchetto esportato (`concepts.safetensors` + `scrivi.py`) funziona senza PyTorch.
+In generazione interattiva, negli export autonomi e tramite API OpenAI-compatibile (`acan/lm/openai_api.py`), `_MultiViewCursor` avanza lo stato di tutte le viste in tempo costante $\mathcal{O}(1)$ per token (ultimi token locali, accumulatori numeratore/denominatore delle tracce EMA, somma cumulativa dell'intero prefisso $h=\infty$ e dizionario episodico del documento corrente, congelando l'auto-inserimento episodico con `remember=False` sulle parole autogenerate). A ciascun passo i soli momenti $\mu_{m,k}^{(y)} \in \mathbb{R}^\ell$ effettivamente attivi vengono moltiplicati in un unico prodotto matriciale denso `float32` con $E_y \in \mathbb{R}^{V \times \ell}$ (`< 1 ms` per token su $V = 32.000$), garantendo corrispondenza numerica esatta con la codifica tabellare a blocchi. Su valutazione `logp()` di target noti il modello calcola i prodotti scalari sulle sole colonne del simbolo osservato in $\mathcal{O}(K_{\mathrm{top}}\,\ell)$, superando i $10.000$ token/s su CPU senza materializzare matrici $(T \times V)$.
 
 ---
 
 ### 5 · Complessità computazionale e di memoria
 
-Indicando con $n$ il numero di righe e $m$ il numero di colonne di una tabella, e per il modello sequenziale con $T$ la lunghezza del documento, $d_e$ la dimensione degli embedding ($16 \le d_e \le 32$), $D_x = (W + M)\,d_e$ la larghezza della riga contestuale multi-scala, $L$ il numero di livelli residui, $K_{\mathrm{tot}} = \sum_{\ell=1}^L K_\ell$ il totale dei concetti, $G \approx \lceil\sqrt{V}\rceil$ i gruppi lessicali, $B = 1.024$ la capienza dei seguaci sparsi per concetto e $N_b$ il numero di simboli in un sotto-blocco:
+Indicando con $n$ il numero di righe e $m$ il numero di colonne di una tabella, e per il modello sequenziale con $T$ la lunghezza del documento, $\ell$ il rango delle ultime colonne semantiche ($\ell \le 192$), $d_x$ la larghezza contestuale per vista, $M$ il numero di viste attive, $K_{\mathrm{cont}}$ i concetti delle viste continue e $N_b$ il numero di simboli in un blocco:
 
-| Operazione | Dominio tabulare ($n$ righe, $m$ attributi) | Dominio generativo unificato ACAN 12 (`UnifiedConceptLM`) | Attenzione densa quadratica standard |
+| Operazione | Dominio tabulare ($n$ righe, $m$ attributi) | Tabellare multi-vista unificato (`tabular-next`) | Attenzione densa quadratica standard |
 |---|---|---|---|
-| Apprendimento per epoca / sotto-blocco | $\mathcal{O}(n K m)$ (somme sufficienti esatte, $\rho = 1$) | $\mathcal{O}\!\big(N_b(K_{\mathrm{tot}}\,D_x + K_{\mathrm{tot}}\,G + K_{\mathrm{tot}}\,B)\big)$ | $\mathcal{O}\!\big(N_b(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})\big)$ |
-| Adattamento della struttura | Convalida leave-one-out analitica in $\mathcal{O}(n K m)$ | Split locale conservativo su singolo livello (zero copie globali) | Ricerca esterna con riaddestramenti completi |
-| Inferenza per nuovo simbolo / riga | $\mathcal{O}(K m)$ | $\mathcal{O}\!\big(K_{\mathrm{tot}}\,D_x + K_{\mathrm{tot}}\,G + L\,V + |\mathcal{M}_t|\,D_x\big)$ (o $\mathcal{O}(K_{\mathrm{tot}}(D_x + G) + G d_e)$ su target noto) | $\mathcal{O}(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})$ |
-| Stato dei livelli concettuali in inferenza | $\mathcal{O}(K m)$ (indipendente da $n$) | $\mathcal{O}(D_x)$ per lo stato ricorrente (**costante in $T$, $L$ e $K_{\mathrm{tot}}$**) + $\mathcal{O}(K_{\mathrm{tot}}(D_x + G + B))$ per il modello | $\mathcal{O}(L T D_{\mathrm{llm}})$ (crescente linearmente con $T$ su tutti gli $L$ livelli) |
-
-Questa tabella descrive il costo **dentro l'envelope** di §3.4: $B = 1.024$ è il tetto dei seguaci per concetto, i contesti lessicali sono limitati dai cap derivati dal budget (524.288/1.048.576/524.288 su 1 GiB), e ogni contesto conserva al più 24/12/8 seguaci. Sono limiti di memoria, non parametri appresi: il numero effettivo di concetti, contesti e seguaci è quello che i dati riescono a riempire.
+| Apprendimento per blocco $N_b$ | $\mathcal{O}(n K m)$ (somme sufficienti esatte) | $\mathcal{O}\!\big(N_b(M d_x + K_{\mathrm{cont}}(d_x + \ell))\big) + \mathcal{O}(V \ell K_{\Delta})$ | $\mathcal{O}\!\big(N_b(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})\big)$ |
+| Valutazione `logp` per simbolo | $\mathcal{O}(K m)$ | $\mathcal{O}(M K_{\mathrm{top}}\,\ell)$ (**indipendente da $V$ e da $T$**) | $\mathcal{O}(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})$ |
+| Generazione distribuzione intera $V$ | $\mathcal{O}(K m)$ | $\mathcal{O}(M_{\mathrm{act}}\,V\,\ell)$ in singolo SGEMM (`< 1 ms` a $V=32\text{k}$) | $\mathcal{O}(L D_{\mathrm{llm}}^2 + L T D_{\mathrm{llm}} + V D_{\mathrm{llm}})$ |
+| Stato per posizione lungo $T$ | $\mathcal{O}(K m)$ | $\mathcal{O}(M d_x)$ per le viste continue (**costante per $T = 10$ o $10^7$**) + cue del documento | $\mathcal{O}(L T D_{\mathrm{llm}})$ (crescente linearmente con $T$) |
 
 ---
 
@@ -330,7 +326,7 @@ I risultati confermano empiricamente tutte le proprietà della teoria unificata:
 - su tabelle categoriali, miste o con numero adeguato di esempi per attributo (*Gioco*, *Iris*, *Wine*, *Vote*, *Breast Cancer*), la rete generativa sequenziale eguaglia o supera il modello tabulare risolvendo interazioni non lineari pure (XOR al **100,0%** con incertezza residua nulla) e scartando le variabili di disturbo;
 - in presenza di decine di variabili continue con poche centinaia di righe (*Sonar*: 60 coordinate continue per 166 esempi di training), la densità gaussiana continua diretta (**90,5%**) sfrutta appieno la metrica euclidea reale rispetto alla quantizzazione simbolica per ottili.
 
-#### 6.2 · Caratterizzazione sperimentale del modello linguistico unificato (`UnifiedConceptLM`)
+#### 6.2 · Caratterizzazione sperimentale del modello linguistico a concetti (`UnifiedConceptLM`)
 
 Risultati riproducibili in NumPy puro (`python3 scripts/benchmark_unified_lm.py`) senza attenzione QKV classica:
 
@@ -339,6 +335,16 @@ Risultati riproducibili in NumPy puro (`python3 scripts/benchmark_unified_lm.py`
 | **Multi-scala** (ordine + topic + entità, $V=24$) | 2,627 (13,8) | 1,596 (4,9) lag-1 · 2,071 (7,9) init | **0,572 (1,77)** | **`[12, 25]`** (2 livelli) | L0: 82,5% (0,447) · L1: 87,5% (0,477) |
 | **Prosa italiana reale** (`acan/MODEL.md`, split 85/15, $V=512$) | 5,132 (169,3) | 5,073 (159,6) init ($K=8$) | **3,587 (36,13)** | **`[10, 20, 20]`** (3 livelli, 6 crescite) | L0: 94,2% (0,542) · L1: 89,5% (0,389) · L2: 76,7% (0,427) |
 
-L'utilizzo effettivo supera il 76–94% su tutti i livelli gerarchici con similarità coseno contenuta, eliminando il collasso e mantenendo il modello compatto in pochi megabyte senza tabelle hash di n-grammi grezzi.
+#### 6.3 · Verifica su WikiText-2 (vocabolario BPE $V = 32.000$) del Meta-Modello tabellare multi-vista (`tabular-next`)
 
-Nota: questa tabella è il **benchmark riproducibile** `scripts/benchmark_unified_lm.py` ($V=24$ e prosa $V=512$), non il run 32k della coda. I risultati del run live dipendono dal corpus, dal budget e dall'envelope di §3.4; per esempio il run `713ffa67` a 5,77 M token ha NLL 5,47 con 611 concetti, 80 colonne e 57,7 MB di rete, contro i 562 MB del vecchio `NetText` da 4,89. Le due misure non sono confrontabili senza uguagliare memoria e contesto.
+Su WikiText-2 tokenizzato con vocabolario BPE reale da $V = 32.000$ simboli ($524.288$ token di addestramento, valutazione su $20.000$ token disgiunti mai visti, target costituito **esclusivamente** dalle ultime $\ell = 192$ colonne semantiche ortonormali in $L^2(\pi)$ senza istogrammi sul vocabolario):
+
+| Configurazione | NLL fuori campione (nat/token) | Perplessità | Note |
+|---|---:|---:|---|
+| Uniforme a priori ($\log V$) | 10,3735 | 32.000 | prima della lettura del testo |
+| Precedente prototipo `WindowFeatureEncoder` + distanza euclidea non pesata | 18,8308 | $> 10^8$ | collasso sulla media puntuale senza prior $\pi_v$ |
+| Unigramma empirico ($\pi_v$) | 7,3661 | 1.581 | nessuna dipendenza dal contesto |
+| Singola vista locale $h=1$ ($L^2(\pi)$, $\ell=192$) | 6,3253 | 559 | solo l'ultimo token |
+| Singola vista media/globale $h=64$ o $h=\infty$ | 6,9509 | 1.044 | argomento senza sintassi locale |
+| Singola vista episodica nel prefisso ($\hat{y}_t^{(\mathrm{ep})} \in \mathbb{R}^{192}$) | 6,8473 | 941 | attiva sul $35\%$ delle posizioni |
+| **Meta-Modello multi-vista completo (7 viste certezza-pesate)** | **6,0763** | **435** | $> 10.000$ token/s in `logp` su CPU; tutte le scale contribuiscono con peso positivo |

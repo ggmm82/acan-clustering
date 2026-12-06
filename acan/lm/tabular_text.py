@@ -1,26 +1,28 @@
-"""A tabular encoding of a variable-length token sequence.
+"""Tabular encodings of variable-length token sequences for classification and generative prediction.
 
-The tabular model sees rows of features, not sequences.  This module turns a sequence into one
-fixed row that keeps both the global content and the local/structured order:
+This module provides two levels of sequence-to-table encoding:
 
-* hashed token and group counts (what the sequence talks about);
-* hashed n-gram counts (the local order);
-* a fixed number of contiguous segments, in order, each summarized by the mean token embedding,
-  the mean local context state of ``UnifiedConceptLM`` and (optionally) the mean concept
-  responsibilities;
-* the global mean embedding, local state and concept responsibilities;
-* a few document statistics.
-
-The row has the same length for 10 tokens and for 1,000,000 tokens, so it can feed the tabular
-``ConceptModel`` directly.  The encoding is lossy by construction: it keeps local and segment-level
-order, not the position of every token; a dependency on an arbitrary position needs a sequence
-encoder (attention/SSM/retrieval), not this module.
+1. Whole-sequence & fixed-window prefix encoders (:class:`TextFeatureEncoder`,
+   :class:`TextTabularClassifier`, :class:`WindowFeatureEncoder`) for classification and explicit
+   small-vocabulary tabular baselines.
+2. Multi-view causal next-token tabular encoding (:func:`build_canonical_semantic_space`,
+   :class:`MultiViewTabularEncoder`): converts a sequence ``(w_0, ..., w_{T-1})`` of *any* length
+   into a table with one row per position ``t`` whose **last ``L`` columns** are the canonical
+   ``L^2(pi)``-orthonormal semantic vector ``Y_t = e_{w_{t+1}}`` of the next token to predict, and
+   whose preceding column blocks represent ``w_{0:t}`` across multiple causal viewpoints — from
+   exact local order (``h = 1, 2, 3``), through salience-gated dyadic temporal horizons
+   (``h = 8, 32, 128, ...``), up to the unbounded whole prefix (``h = inf``) and a causal episodic
+   prefix retrieval vector in ``R^L`` — with ``O(1)`` streaming state per token.
 """
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
+from scipy.signal import lfilter
+from scipy.sparse import csr_matrix
 
 from acan.core.concepts import ConceptModel
 
@@ -44,6 +46,617 @@ def _entropy(counts):
         return 0.0
     p = p / p.sum()
     return float(-(p * np.log(p)).sum())
+
+
+def _canonical_sign_columns(matrix):
+    """Fix deterministic sign of singular vectors so SVD coordinates are reproducible across BLAS builds."""
+    out = np.array(matrix, copy=True)
+    if out.ndim != 2 or not out.size:
+        return out
+    idx = np.argmax(np.abs(out), axis=0)
+    signs = np.sign(out[idx, np.arange(out.shape[1])])
+    signs[signs == 0] = 1.0
+    return out * signs[None, :]
+
+
+def token_salience_gates(pi, eos=0):
+    """Information-theoretic salience gate ``g(v) in [0.05, 1]`` from unigram ``pi`` (``0`` on ``eos``)."""
+    pi = np.asarray(pi, np.float64)
+    info = -np.log(np.clip(pi, 1e-12, 1.0))
+    lo = float(np.percentile(info, 5)) if len(info) else 0.0
+    hi = float(np.percentile(info, 95)) if len(info) else 1.0
+    span = max(hi - lo, 1e-6)
+    gates = np.clip(0.05 + 0.95 * (info - lo) / span, 0.05, 1.0).astype(np.float32)
+    if 0 <= int(eos) < len(gates):
+        gates[int(eos)] = 0.0
+    return gates
+
+
+def build_canonical_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42):
+    """Build KL-optimal ``L^2(pi)``-orthonormal target semantic vectors ``E_y in R^{V x L}`` and causal ``E_x``.
+
+    ``E_y`` satisfies ``sum_v pi_v E_y[v] = 0`` and ``E_y^T diag(pi) E_y = I_L`` so that any tabular
+    concept accumulating only the ``L``-column target sum ``U_k^(y) = sum_{t in k} E_y[w_{t+1}]`` recovers
+    token probabilities directly via ``P_k(v) propto pi_v * phi(1 + <mu_k^(y), E_y[v]>)``.
+    """
+    V = max(int(vocabulary), 2)
+    eos = int(eos)
+    ids = np.asarray(ids, np.int64).reshape(-1)
+    ids = ids[(ids >= 0) & (ids < V)]
+    counts = np.bincount(ids, minlength=V).astype(np.float64) if len(ids) else np.zeros(V, np.float64)
+    total = float(counts.sum())
+    pi = (counts + 0.5) / max(total + 0.5 * V, 1.0)
+
+    L = max(4, min(int(embed_dim), V - 1))
+    d_x = max(4, min(int(context_dim) if context_dim is not None else min(48, L), L))
+    rng = np.random.default_rng(int(seed))
+
+    # Reserve a small injective lexical signature slice so rare/unseen tokens remain distinct in R^L.
+    d_sig = 0 if L <= 8 else min(max(4, L // 10), 16, L - 4)
+    d_sem = L - d_sig
+
+    n_ctx = min(V, max(64, min(6144, int(max(L * 24, 512)))))
+    rank = np.argsort(-counts, kind='stable')
+    tok_bin = np.empty(V, np.int64)
+    n_exact = min(V, max(1, int(n_ctx * 0.9)))
+    if n_exact >= V:
+        tok_bin[rank] = np.arange(V, dtype=np.int64)
+        n_ctx = V
+    else:
+        tok_bin[rank[:n_exact]] = np.arange(n_exact, dtype=np.int64)
+        tok_bin[rank[n_exact:]] = n_exact + rng.integers(0, max(n_ctx - n_exact, 1), size=V - n_exact)
+
+    if len(ids) >= 3 and d_sem > 0:
+        v1 = ids[:-1] != eos
+        r1, c1 = tok_bin[ids[:-1]][v1], ids[1:][v1]
+        v2 = (ids[:-2] != eos) & (ids[1:-1] != eos)
+        r2, c2 = n_ctx + tok_bin[ids[:-2]][v2], ids[2:][v2]
+        R = 2 * n_ctx
+        rows = np.concatenate([r1, r2])
+        cols = np.concatenate([c1, c2])
+        wts = np.concatenate([np.ones(len(r1), np.float64), np.full(len(r2), 0.35, np.float64)])
+    elif len(ids) >= 2 and d_sem > 0:
+        v1 = ids[:-1] != eos
+        rows = tok_bin[ids[:-1]][v1]
+        cols = ids[1:][v1]
+        wts = np.ones(len(rows), np.float64)
+        R = n_ctx
+    else:
+        rows = np.empty(0, np.int64)
+        cols = np.empty(0, np.int64)
+        wts = np.empty(0, np.float64)
+        R = n_ctx
+
+    if len(rows) > 0 and d_sem > 0:
+        keys = rows * V + cols
+        order = np.argsort(keys, kind='stable')
+        ks, ws = keys[order], wts[order]
+        ui = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
+        uk, uw = ks[ui], np.add.reduceat(ws, ui)
+        ur, uc = uk // V, uk % V
+        w_tot = max(float(uw.sum()), 1.0)
+        nr = np.bincount(ur, weights=uw, minlength=R)
+        nc = np.bincount(uc, weights=uw, minlength=V)
+        pc = nc / w_tot
+
+        # KL-optimal row/column scaling: weights frequent contexts by sqrt(p_r) and shrinks rare noise.
+        row_scale = np.sqrt(nr / w_tot) / (nr + 16.0)
+        col_scale = np.sqrt(nc / (nc + 12.0)) / np.sqrt(np.maximum(pc, 0.5 / w_tot))
+        S_cnt = csr_matrix((uw, (ur, uc)), shape=(R, V))
+        ST_cnt = S_cnt.T.tocsr()
+
+        def mat_m(qv):
+            x = col_scale[:, None] * qv
+            return row_scale[:, None] * (S_cnt @ x - nr[:, None] * (pc[:, None] * x).sum(0, keepdims=True))
+
+        def mat_mt(qr):
+            x = row_scale[:, None] * qr
+            return col_scale[:, None] * (ST_cnt @ x - pc[:, None] * (nr[:, None] * x).sum(0, keepdims=True))
+
+        k_proj = min(R, V, d_sem + 12)
+        qv, _ = np.linalg.qr(mat_mt(rng.standard_normal((R, k_proj))))
+        for _ in range(3):
+            qr_mat, _ = np.linalg.qr(mat_m(qv))
+            qv, _ = np.linalg.qr(mat_mt(qr_mat))
+        ub, sb, vtb = np.linalg.svd(mat_m(qv), full_matrices=False)
+        v_svd = _canonical_sign_columns(qv @ vtb.T)
+        ub = _canonical_sign_columns(ub)
+
+        got = v_svd.shape[1]
+        if got < d_sem:
+            pad = rng.standard_normal((V, d_sem - got))
+            v_use = np.hstack([v_svd, pad])
+        else:
+            v_use = v_svd[:, :d_sem]
+        f_sem = col_scale[:, None] * v_use
+
+        got_x = min(ub.shape[1], d_x)
+        u_ctx = ub[:n_ctx, :got_x] * np.sqrt(np.maximum(sb[:got_x], 1e-8))[None, :]
+        if got_x < d_x:
+            u_ctx = np.hstack([u_ctx, rng.standard_normal((n_ctx, d_x - got_x)) * 0.1])
+        ex_raw = u_ctx[tok_bin]
+    else:
+        f_sem = rng.standard_normal((V, d_sem))
+        ex_raw = rng.standard_normal((V, d_x))
+
+    if d_sig > 0:
+        base_std = max(float(np.std(f_sem)), 1e-3) if f_sem.size else 1.0
+        sig_scale = np.minimum(np.sqrt(1.0 / np.maximum(pi * V, 0.25)), 10.0)
+        f_sig = rng.standard_normal((V, d_sig)) * (0.22 * base_std * sig_scale[:, None])
+        f_raw = np.hstack([f_sem, f_sig]) if d_sem > 0 else f_sig
+    else:
+        f_raw = f_sem
+
+    # Exact centering and QR orthonormalization in L^2(pi): sum_v pi_v e_v = 0, E_y^T diag(pi) E_y = I_L.
+    f_raw = f_raw - (pi[:, None] * f_raw).sum(0, keepdims=True)
+    sqrt_pi = np.sqrt(pi)
+    qw, _ = np.linalg.qr(sqrt_pi[:, None] * f_raw)
+    qw = _canonical_sign_columns(qw)
+    e_y = (qw[:, :L] / sqrt_pi[:, None]).astype(np.float32)
+
+    nx = np.linalg.norm(ex_raw, axis=1, keepdims=True)
+    active_nx = nx[counts > 2]
+    med = max(float(np.median(active_nx)) if len(active_nx) else float(np.median(nx)), 1e-6)
+    ex_bounded = ex_raw / np.maximum(nx, 1e-6) * np.tanh(nx / med)
+    ex_mu = (pi[:, None] * ex_bounded).sum(0, keepdims=True)
+    ex_std = np.sqrt((pi[:, None] * (ex_bounded - ex_mu) ** 2).sum(0, keepdims=True) + 1e-6)
+    e_x = ((ex_bounded - ex_mu) / ex_std).astype(np.float32)
+
+    gates = token_salience_gates(pi, eos=eos)
+    return dict(
+        target_embeddings=e_y,
+        context_embeddings=e_x,
+        counts=counts,
+        pi=pi,
+        salience=gates,
+        token_bins=tok_bin,
+    )
+
+
+class MultiViewTabularEncoder:
+    """Encode a token sequence of *any* length into a multi-view causal table predicting ``E_y[w_{t+1}]``.
+
+    At every position ``t``, the causal prefix ``w_{0:t}`` is projected onto multiple complementary
+    viewpoints (exact local order ``h = 1..max_local_order``, dyadic salience-weighted exponential
+    traces ``ema_horizons``, unbounded whole-prefix mean ``h = inf``, and causal episodic cue memory
+    in ``R^L``), while ``encode_table`` appends the ``L`` target columns ``Y_t = E_y[w_{t+1}]`` at the
+    right end of every row. ``features_document`` and ``step`` match causally at every position.
+    """
+
+    def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
+                 ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True):
+        self.vocabulary = int(vocabulary)
+        self.eos = int(eos)
+        self.target_embeddings = np.asarray(target_embeddings, np.float32)
+        if self.target_embeddings.ndim != 2 or self.target_embeddings.shape[0] != self.vocabulary:
+            raise ValueError('target_embeddings deve avere forma (vocabulary, L).')
+        self.target_dim = int(self.target_embeddings.shape[1])
+        if context_embeddings is None:
+            d_ctx = min(48, self.target_dim)
+            nrm = np.linalg.norm(self.target_embeddings[:, :d_ctx], axis=1, keepdims=True)
+            med = max(float(np.median(nrm)), 1e-6)
+            context_embeddings = self.target_embeddings[:, :d_ctx] / np.maximum(nrm, 1e-6) * np.tanh(nrm / med)
+        self.context_embeddings = np.asarray(context_embeddings, np.float32)
+        self.context_dim = int(self.context_embeddings.shape[1])
+        self.anchor_dim = max(1, min(int(anchor_dim), self.context_dim))
+        if salience is None:
+            salience = np.ones(self.vocabulary, np.float32)
+            if 0 <= self.eos < self.vocabulary:
+                salience[self.eos] = 0.0
+        self.salience = np.asarray(salience, np.float32)
+        self.max_local_order = max(1, int(max_local_order))
+        self.ema_horizons = tuple(sorted({int(h) for h in ema_horizons if int(h) >= 2}))
+        self.episodic = bool(episodic)
+        self._names, self._slices = self._build_schema()
+
+    def _build_schema(self):
+        names = []
+        slices = {}
+        # Local exact lag views: lag 0 (w_t), lag 1 (w_{t-1}), ..., lag (max_local_order - 1)
+        start = 0
+        for lag in range(self.max_local_order):
+            names += [f'local_lag{lag}_{j}' for j in range(self.context_dim)]
+        names += [f'local_mask_{lag}' for lag in range(1, self.max_local_order)]
+        slices['local'] = (start, len(names))
+
+        for h in self.ema_horizons:
+            s0 = len(names)
+            names += [f'ema_{h}_{j}' for j in range(self.context_dim)]
+            names += [f'ema_{h}_anchor_{j}' for j in range(self.anchor_dim)]
+            slices[f'ema_{h}'] = (s0, len(names))
+
+        s_glob = len(names)
+        names += [f'global_prefix_{j}' for j in range(self.context_dim)]
+        names += [f'global_anchor_{j}' for j in range(self.anchor_dim)]
+        names.append('log_prefix_length')
+        slices['global'] = (s_glob, len(names))
+
+        if self.episodic:
+            s_ep = len(names)
+            names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
+            names.append('episodic_support')
+            slices['episodic'] = (s_ep, len(names))
+
+        return names, slices
+
+    @property
+    def feature_names(self):
+        return list(self._names)
+
+    @property
+    def target_names(self):
+        return [f'target_sem_{j}' for j in range(self.target_dim)]
+
+    @property
+    def table_columns(self):
+        return self.feature_names + self.target_names
+
+    @property
+    def width(self):
+        return len(self._names)
+
+    @property
+    def view_slices(self):
+        return dict(self._slices)
+
+    def _segment_views(self, seg):
+        """Compute all causal view arrays on a single EOS-free segment (or ending with EOS)."""
+        T = len(seg)
+        d_x = self.context_dim
+        d_a = self.anchor_dim
+        L = self.target_dim
+        ex = self.context_embeddings[seg]
+        anchor = ex[:, :d_a]
+        gs = self.salience[seg][:, None]
+        w_ex = gs * ex
+
+        # 1. Local exact keys & lag embeddings (with MAR masks for t < lag)
+        s64 = seg.astype(np.int64)
+        local_keys = [s64]
+        lag_blocks = [ex]
+        mask_cols = []
+        V = self.vocabulary
+        prev_key = s64
+        for lag in range(1, self.max_local_order):
+            blk = np.zeros_like(ex)
+            msk = np.zeros((T, 1), np.float32)
+            k_arr = np.full(T, -1, dtype=np.int64)
+            if T > lag:
+                blk[lag:] = ex[:-lag]
+                msk[lag:, 0] = 1.0
+                # Collision-free polynomial/SplitMix64 key for orders > 2 when V^3 > int64:
+                if lag == 1 and V <= 1_000_000_000:
+                    k_arr[1:] = s64[:-1] * V + s64[1:]
+                elif lag == 2 and V <= 2_000_000:
+                    k_arr[2:] = (s64[:-2] * V + s64[1:-1]) * V + s64[2:]
+                else:
+                    h_prev = _hash64(prev_key[lag - 1:-1], seed=lag * 131).astype(np.int64) & 0x3FFFFFFFFFFFFFFF
+                    k_arr[lag:] = ((h_prev * 1000003) ^ s64[lag:]) & 0x7FFFFFFFFFFFFFFF
+            prev_key = k_arr
+            local_keys.append(k_arr)
+            lag_blocks.append(blk)
+            mask_cols.append(msk)
+        local_x = np.hstack(lag_blocks + mask_cols) if mask_cols else ex
+
+        # 2. Vectorized dyadic salience-weighted causal EMAs via IIR lfilter (zero Python loops!)
+        ema_views = {}
+        for h in self.ema_horizons:
+            alpha = 1.0 / float(h)
+            ema_arr = np.zeros_like(ex)
+            if T > 1:
+                num = lfilter([alpha], [1.0, -(1.0 - alpha)], w_ex[:-1], axis=0).astype(np.float32)
+                den = lfilter([alpha], [1.0, -(1.0 - alpha)], gs[:-1], axis=0).astype(np.float32)
+                ema_arr[1:] = num / np.maximum(den, 1e-6)
+            ema_views[h] = np.hstack([ema_arr, anchor])
+
+        # 3. Unbounded whole-prefix global view ("fino a tutto", h = inf)
+        glob_arr = np.zeros_like(ex)
+        if T > 1:
+            wc = np.cumsum(gs[:-1], axis=0, dtype=np.float32)
+            ec = np.cumsum(w_ex[:-1], axis=0, dtype=np.float32)
+            glob_arr[1:] = ec / np.maximum(wc, 1e-6)
+        log_pos = np.log1p(np.arange(T, dtype=np.float32))[:, None]
+        global_x = np.hstack([glob_arr, anchor, log_pos])
+
+        # 4. Causal episodic prefix retrieval view in R^L (exact cue -> semantic follower mean)
+        ep_mu = np.zeros((T, L), np.float32)
+        ep_sup = np.zeros(T, np.float32)
+        ep_sources = [None] * T
+        if self.episodic and T >= 3:
+            mem2 = {}
+            mem1 = {}
+            seg_list = seg.tolist()
+            ey_seg = self.target_embeddings[seg]
+            sal_seg = self.salience
+            for t in range(1, T):
+                pw, wt = seg_list[t - 1], seg_list[t]
+                cey = ey_seg[t]
+                if t >= 2:
+                    kp = (seg_list[t - 2], pw)
+                    rec = mem2.get(kp)
+                    if rec is None:
+                        mem2[kp] = [1.0, cey.copy(), [t - 1]]
+                    else:
+                        rec[0] += 1.0
+                        rec[1] = rec[1] + cey
+                        if len(rec[2]) < 6:
+                            rec[2].append(t - 1)
+                if sal_seg[pw] > 0.55:
+                    r1 = mem1.get(pw)
+                    if r1 is None:
+                        mem1[pw] = [1.0, cey.copy(), [t - 1]]
+                    else:
+                        r1[0] += 1.0
+                        r1[1] = r1[1] + cey
+                        if len(r1[2]) < 6:
+                            r1[2].append(t - 1)
+                hit2 = mem2.get((pw, wt))
+                if hit2 is not None:
+                    c2, u2, srcs = hit2
+                    ep_mu[t] = u2 / np.float32(c2 + 1.0)
+                    ep_sup[t] = c2
+                    ep_sources[t] = list(srcs)
+                elif sal_seg[wt] > 0.55:
+                    hit1 = mem1.get(wt)
+                    if hit1 is not None:
+                        c1, u1, srcs = hit1
+                        ep_mu[t] = u1 / np.float32(c1 + 2.0)
+                        ep_sup[t] = 0.4 * c1
+                        ep_sources[t] = list(srcs)
+
+        return dict(
+            local_keys=local_keys,
+            local_x=local_x,
+            ema_views=ema_views,
+            global_x=global_x,
+            ep_mu=ep_mu,
+            ep_support=ep_sup,
+            ep_sources=ep_sources,
+        )
+
+    def extract_views(self, ids, include_sources=False):
+        """Extract structured multi-view arrays across ``ids`` (splitting causally after ``eos``)."""
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        T = len(ids)
+        if not T:
+            return dict(
+                local_keys=[np.empty(0, np.int64) for _ in range(self.max_local_order)],
+                local_x=np.zeros((0, self._slices['local'][1] - self._slices['local'][0]), np.float32),
+                ema_views={h: np.zeros((0, self.context_dim + self.anchor_dim), np.float32) for h in self.ema_horizons},
+                global_x=np.zeros((0, self.context_dim + self.anchor_dim + 1), np.float32),
+                ep_mu=np.zeros((0, self.target_dim), np.float32),
+                ep_support=np.zeros(0, np.float32),
+                ep_sources=[],
+            )
+        if ids.min() < 0 or ids.max() >= self.vocabulary:
+            raise ValueError('Token fuori vocabolario nella sequenza.')
+
+        # Split right AFTER each EOS token so every new document starts with clean causal state.
+        cuts = np.flatnonzero(ids == self.eos)
+        bounds = []
+        st = 0
+        for c in cuts:
+            bounds.append((st, int(c) + 1))
+            st = int(c) + 1
+        if st < T:
+            bounds.append((st, T))
+
+        if len(bounds) == 1:
+            out = self._segment_views(ids)
+            if not include_sources:
+                out.pop('ep_sources', None)
+            return out
+
+        parts = [self._segment_views(ids[a:b]) for a, b in bounds]
+        merged = dict(
+            local_keys=[np.concatenate([p['local_keys'][j] for p in parts]) for j in range(self.max_local_order)],
+            local_x=np.vstack([p['local_x'] for p in parts]),
+            ema_views={h: np.vstack([p['ema_views'][h] for p in parts]) for h in self.ema_horizons},
+            global_x=np.vstack([p['global_x'] for p in parts]),
+            ep_mu=np.vstack([p['ep_mu'] for p in parts]),
+            ep_support=np.concatenate([p['ep_support'] for p in parts]),
+        )
+        if include_sources:
+            srcs = []
+            offset = 0
+            for (a, b), p in zip(bounds, parts):
+                for item in p['ep_sources']:
+                    srcs.append(None if item is None else [idx + offset for idx in item])
+                offset += (b - a)
+            merged['ep_sources'] = srcs
+        return merged
+
+    def features_document(self, ids, positions=None):
+        """Return causal multi-view tabular feature rows ``X in R^{P x width}`` for ``positions``."""
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        T = len(ids)
+        if not T:
+            return np.zeros((0, self.width), np.float32)
+        pos = np.arange(T, dtype=np.int64) if positions is None else np.asarray(positions, np.int64)
+        pos = pos[(pos >= 0) & (pos < T)]
+        if not len(pos):
+            return np.zeros((0, self.width), np.float32)
+        views = self.extract_views(ids)
+        blocks = [views['local_x'][pos]]
+        for h in self.ema_horizons:
+            blocks.append(views['ema_views'][h][pos])
+        blocks.append(views['global_x'][pos])
+        if self.episodic:
+            blocks.append(views['ep_mu'][pos])
+            blocks.append(views['ep_support'][pos][:, None])
+        return np.hstack(blocks).astype(np.float32)
+
+    def encode(self, ids, position=None):
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        if not len(ids):
+            return np.zeros(self.width, np.float32)
+        at = len(ids) - 1 if position is None else int(position)
+        rows = self.features_document(ids, [at])
+        return rows[0] if len(rows) else np.zeros(self.width, np.float32)
+
+    def encode_table(self, ids, include_target=True):
+        """Encode ``ids`` of any length ``T >= 2`` into ``(T - 1)`` rows whose last ``L`` columns are ``E_y[w_{t+1}]``."""
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        if len(ids) < 2:
+            cols = self.width + (self.target_dim if include_target else 0)
+            return np.zeros((0, cols), np.float32)
+        X = self.features_document(ids, positions=np.arange(len(ids) - 1, dtype=np.int64))
+        if not include_target:
+            return X
+        Y = self.target_embeddings[ids[1:]]
+        return np.hstack([X, Y]).astype(np.float32)
+
+    def encode_sequence_frame(self, ids, include_target=True):
+        """Return a ``pandas.DataFrame`` with one row per position and the last ``L`` columns equal to ``Y_t``."""
+        mat = self.encode_table(ids, include_target=include_target)
+        cols = self.table_columns if include_target else self.feature_names
+        return pd.DataFrame(mat, columns=cols)
+
+    def initial_state(self):
+        return dict(
+            history=[],
+            ema_num={h: np.zeros(self.context_dim, np.float64) for h in self.ema_horizons},
+            ema_den={h: 0.0 for h in self.ema_horizons},
+            glob_num=np.zeros(self.context_dim, np.float64),
+            glob_den=0.0,
+            pos_in_doc=0,
+            mem2={},
+            mem1={},
+        )
+
+    def step_views(self, state, token):
+        """Advance causal streaming state by one ``token`` in ``O(1)`` time and return structured view snapshot."""
+        token = int(token)
+        if token < 0 or token >= self.vocabulary:
+            raise ValueError('Token fuori vocabolario nello stato streaming.')
+
+        hist = list(state['history'])
+        ema_num = {h: v.copy() for h, v in state['ema_num'].items()}
+        ema_den = dict(state['ema_den'])
+        glob_num = state['glob_num'].copy()
+        glob_den = float(state['glob_den'])
+        pos = int(state['pos_in_doc'])
+        mem2 = {k: [v[0], v[1].copy()] for k, v in state['mem2'].items()}
+        mem1 = {k: [v[0], v[1].copy()] for k, v in state['mem1'].items()}
+
+        ex_t = self.context_embeddings[token]
+        anchor = ex_t[:self.anchor_dim]
+        ey_t = self.target_embeddings[token]
+        g_t = float(self.salience[token])
+
+        # Update episodic dictionary with completed transition into current known token w_t
+        if self.episodic and len(hist) >= 1:
+            pw = hist[-1]
+            if len(hist) >= 2:
+                kp = (hist[-2], pw)
+                rec = mem2.get(kp)
+                if rec is None:
+                    mem2[kp] = [1.0, ey_t.copy()]
+                else:
+                    rec[0] += 1.0
+                    rec[1] = rec[1] + ey_t
+            if float(self.salience[pw]) > 0.55:
+                r1 = mem1.get(pw)
+                if r1 is None:
+                    mem1[pw] = [1.0, ey_t.copy()]
+                else:
+                    r1[0] += 1.0
+                    r1[1] = r1[1] + ey_t
+
+        hist.append(token)
+        V = self.vocabulary
+        local_keys = [token]
+        lag_blocks = [ex_t]
+        masks = []
+        prev_k = token
+        for lag in range(1, self.max_local_order):
+            if len(hist) > lag:
+                lag_tok = hist[-1 - lag]
+                lag_blocks.append(self.context_embeddings[lag_tok])
+                masks.append(np.float32(1.0))
+                if lag == 1 and V <= 1_000_000_000:
+                    k_val = int(hist[-2]) * V + token
+                elif lag == 2 and V <= 2_000_000:
+                    k_val = (int(hist[-3]) * V + int(hist[-2])) * V + token
+                else:
+                    h_p = int(_hash64(np.array([prev_k], np.int64), seed=lag * 131)[0]) & 0x3FFFFFFFFFFFFFFF
+                    k_val = ((h_p * 1000003) ^ token) & 0x7FFFFFFFFFFFFFFF
+            else:
+                lag_blocks.append(np.zeros(self.context_dim, np.float32))
+                masks.append(np.float32(0.0))
+                k_val = -1
+            prev_k = k_val
+            local_keys.append(k_val)
+
+        local_x = np.concatenate(lag_blocks + ([np.asarray(masks, np.float32)] if masks else [])).astype(np.float32)
+
+        ema_views = {}
+        for h in self.ema_horizons:
+            cur_ema = (ema_num[h] / max(ema_den[h], 1e-6)).astype(np.float32) if pos > 0 else np.zeros(self.context_dim, np.float32)
+            ema_views[h] = np.concatenate([cur_ema, anchor]).astype(np.float32)
+
+        glob_vec = (glob_num / max(glob_den, 1e-6)).astype(np.float32) if pos > 0 else np.zeros(self.context_dim, np.float32)
+        global_x = np.concatenate([glob_vec, anchor, np.array([math.log1p(pos)], np.float32)]).astype(np.float32)
+
+        ep_mu = np.zeros(self.target_dim, np.float32)
+        ep_sup = np.float32(0.0)
+        if self.episodic and len(hist) >= 2:
+            pw = hist[-2]
+            hit2 = mem2.get((pw, token))
+            if hit2 is not None:
+                c2, u2 = hit2
+                ep_mu = (u2 / np.float32(c2 + 1.0)).astype(np.float32)
+                ep_sup = np.float32(c2)
+            elif g_t > 0.55:
+                hit1 = mem1.get(token)
+                if hit1 is not None:
+                    c1, u1 = hit1
+                    ep_mu = (u1 / np.float32(c1 + 2.0)).astype(np.float32)
+                    ep_sup = np.float32(0.4 * c1)
+
+        # Advance prefix accumulators for t + 1 (or reset if current token is EOS!)
+        if token == self.eos:
+            next_state = self.initial_state()
+        else:
+            w_ex = g_t * ex_t.astype(np.float64)
+            for h in self.ema_horizons:
+                alpha = 1.0 / float(h)
+                ema_num[h] = (1.0 - alpha) * ema_num[h] + alpha * w_ex
+                ema_den[h] = (1.0 - alpha) * ema_den[h] + alpha * g_t
+            glob_num = glob_num + w_ex
+            glob_den = glob_den + g_t
+            next_state = dict(
+                history=hist[-self.max_local_order:],
+                ema_num=ema_num,
+                ema_den=ema_den,
+                glob_num=glob_num,
+                glob_den=glob_den,
+                pos_in_doc=pos + 1,
+                mem2=mem2,
+                mem1=mem1,
+            )
+
+        snap = dict(
+            local_keys=local_keys,
+            local_x=local_x,
+            ema_views=ema_views,
+            global_x=global_x,
+            ep_mu=ep_mu,
+            ep_support=float(ep_sup),
+        )
+        return snap, next_state
+
+    def step(self, state, token):
+        """Advance causal state by one ``token`` and return ``(flat_feature_row, next_state)``."""
+        snap, next_state = self.step_views(state, token)
+        parts = [snap['local_x']]
+        for h in self.ema_horizons:
+            parts.append(snap['ema_views'][h])
+        parts.append(snap['global_x'])
+        if self.episodic:
+            parts.append(snap['ep_mu'])
+            parts.append(np.array([snap['ep_support']], np.float32))
+        return np.concatenate(parts).astype(np.float32), next_state
 
 
 class TextFeatureEncoder:
@@ -468,4 +1081,3 @@ class WindowFeatureEncoder:
         if labels is not None:
             frame['y'] = list(labels)
         return frame
-

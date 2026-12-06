@@ -1,10 +1,10 @@
 # ACAN clustering
 
 ACAN (Algebraic Concept Attention Network) scopre concetti in una tabella, li
-usa per prevedere e completare valori mancanti, e con gli stessi concetti
-costruisce il modello del testo: il tabellare puro per i nuovi progetti, il
-vecchio modello a concetti per i checkpoint esistenti. Backend NumPy, PyTorch
-opzionale. Richiede Python 3.12 o successivo, la versione delle immagini del sito.
+usa per prevedere e completare valori mancanti, e unifica l'algoritmo tabulare
+con quello generativo tramite una codifica tabellare multi-vista del testo per i
+nuovi progetti (`tabular-next`), mantenendo la lettura dei checkpoint precedenti
+(`concepts`). Backend NumPy/SciPy, PyTorch opzionale. Richiede Python 3.12 o successivo.
 
 ## Il modello
 
@@ -12,12 +12,16 @@ Nel tabulare e nel generativo ACAN 12 usa gli stessi oggetti — concetti descri
 statistiche sufficienti additive, appartenenza a posteriori, lettura gerarchica
 calibrata (`categorical_reading`) e una sola regola di apprendimento (`natural_em_step`):
 il gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$.
-Per i nuovi progetti il modello del testo è il **tabellare puro**
-(`acan/lm/tabular_lm.py`): ogni posizione diventa una riga causale del prefisso e il
-`ConceptModel` impara il vettore semantico del prossimo token, che viene decodificato
-per distanza dagli embedding. Il vecchio `UnifiedConceptLM`
-(`acan/lm/unified_concept_lm.py`) resta leggibile e generabile dai checkpoint esistenti,
-ma non è più il modello dei nuovi progetti. [Guida matematica e informatica](acan/MODEL.md).
+Per i nuovi progetti generativi (`acan/lm/tabular_text.py`, `acan/lm/tabular_lm.py`), un
+testo di lunghezza qualsiasi viene codificato in una tabella con una riga per posizione
+in cui **le ultime $\ell$ colonne** sono il vettore semantico ortonormale in $L^2(\pi)$
+del prossimo token da predire, mentre le colonne precedenti articolano il passato
+attraverso più punti di vista causali — ordine locale esatto ($h=1,2,3$), tracce
+temporali pesate per salienza ($h=8,64,256$), intero prefisso illimitato ($h=\infty$) e
+recupero episodico nel prefisso — combinati da un **Meta-Modello («modello di modelli»)**
+pesato per certezza campionaria e dinamico nella scoperta di viste e concetti.
+Il modello `UnifiedConceptLM` (`acan/lm/unified_concept_lm.py`) resta leggibile e
+generabile dai checkpoint esistenti. [Guida matematica e informatica](acan/MODEL.md).
 
 I concetti sono disposti in **livelli**: sotto la radice i concetti generali,
 poi i comportamenti particolari. Ogni livello toglie alle osservazioni il
@@ -36,8 +40,9 @@ Stato, in breve:
 - **Tabelle.** Letter 97,9%, Sonar 85,5%, Titanic 81,7% (venti split per gli
   ultimi due), confrontati con KNN, Random Forest e HistGradientBoosting nello
   stesso protocollo.
-- **Linguaggio.** Il tabellare puro parte da una tabella per posizione e predice il
-  prossimo token; il vecchio modello a concetti resta per i progetti già salvati.
+- **Linguaggio.** Codifica tabellare multi-vista con ultime $\ell$ colonne semantiche in
+  $L^2(\pi)$ e Meta-Modello dinamico (`6,08` NLL su WikiText-2 BPE 32k con soli 524k token,
+  oltre 10.000 token/s in valutazione su CPU); i progetti `concepts` precedenti restano leggibili.
 
 ## Installazione per lo sviluppo
 
@@ -93,13 +98,13 @@ python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 
 ## Generativo
 
-La scheda **Generativo** allena il modello unificato a concetti (`acan/lm/unified_concept_lm.py`) in NumPy puro: encoder contestuale multi-scala con lag e scale EMA scoperti dai dati e attivi per impostazione predefinita, EM naturale supervisionato su statistiche congiunte contesto+target, lettura gerarchica calibrata (`categorical_reading`), memoria episodica esatta per documento e morfogenesi selettiva (split mirato + merge di ridondanza + livelli residui). Prepara una miscela di dati italiani e inglesi per conversare da dataset
+La scheda **Generativo** allena sui nuovi progetti il modello tabellare multi-vista unificato (`acan/lm/tabular_text.py`, `acan/lm/tabular_lm.py`, `acan/lm/tabular_trainer.py`): ogni sequenza diventa una tabella le cui ultime $\ell$ colonne rappresentano il vettore semantico in $L^2(\pi)$ del prossimo token, predetto da viste causali locali, intermedie, globali ($h=\infty$) ed episodiche combinate da un Meta-Modello pesato per certezza (i progetti precedenti `UnifiedConceptLM` in `acan/lm/unified_concept_lm.py` restano leggibili e generabili). Prepara una miscela di dati italiani e inglesi per conversare da dataset
 pubblici con licenze aperte (verificati e scaricati dal worker, con pausa e
 ripresa), impara una coda di testi uno dopo l'altro (anche file propri:
 Markdown, Python, ZIP, EPUB, DOCX, PDF), salva in modo permanente, riprende da
 solo dopo un riavvio, risponde a domande di prova a ogni salvataggio e mostra le
-grandezze del modello mentre impara. Il modello si scarica per usarlo con numpy
-o come modello di Hugging Face. La scheda **Informatica** spiega in parole semplici obiettivo,
+grandezze del modello mentre impara. Il modello si scarica come pacchetto autonomo
+o cartella per Hugging Face. La scheda **Informatica** spiega in parole semplici obiettivo,
 apprendimento e generazione dei token.
 
 ## Rilascio e installazione sul server
@@ -114,8 +119,9 @@ sintetici e le prove HTTP dell'immagine.
 ## Contenuto del repository
 
 - `acan/`: libreria (`acan/core/concepts.py` nucleo tabulare, `acan/core/scan.py` passata a blocchi sulle righe,
-  `acan/lm/unified_concept_lm.py` modello linguistico unificato a concetti in NumPy puro,
-  `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa; `acan/lm/concept_net.py` e `net_text.py` mantenuti per lettura checkpoint legacy)
+  `acan/lm/tabular_text.py` codifica tabellare multi-vista e base canonica $L^2(\pi)$,
+  `acan/lm/tabular_lm.py` e `acan/lm/tabular_trainer.py` Meta-Modello tabellare per il prossimo token,
+  `acan/concept_algebra.py` algebra e regola `natural_em_step` condivisa; `acan/lm/unified_concept_lm.py`, `concept_net.py` e `net_text.py` mantenuti per lettura checkpoint esistenti)
 - `tests/`: test unitari e, in `tests/browser/`, test nel browser
 - `scripts/`: controlli del rilascio (software, benchmark, modello linguistico, prova HTTP)
 - `benchmarks/`: suite sintetica storica, eseguita dai controlli del rilascio

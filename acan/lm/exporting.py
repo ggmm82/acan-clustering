@@ -319,22 +319,23 @@ def tabular_runtime_files():
 def tabular_card(job, state, config, texts, licence, test):
     """README.md for the standalone tabular package: files, use, measures, sources and limits."""
     nll = state.get('validation_nll')
+    views = config.get('view_names') or []
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
-             '# ACAN tabular next-token model', '',
-             'A pure tabular language model: every position is a row of the causal prefix; the row predicts the semantic',
-             'vector of the next token and the decoder chooses the nearest token embedding. It runs with numpy and pandas,',
-             'with no attention layers and no transformers model class.', '',
-             '## Files', '', '- `model.pkl`: the fitted tabular model (pickle).',
+             '# ACAN multi-view tabular next-token model', '',
+             'A unified tabular language model: every position is encoded as a causal multi-view row (from exact local',
+             'order through emergent temporal horizons to the unbounded prefix and episodic cues) whose last L columns',
+             'predict the canonical L^2(pi) semantic vector of the next token, combined by a certainty-gated Meta-Model.', '',
+             '## Files', '', '- `model.pkl`: the fitted multi-view tabular checkpoint (safetensors).',
              '- `tokenizer/`: the tokenizer learned on the training text.',
-             '- `acan/`: the source modules the pickle imports, vendored so the folder is standalone.',
-             '- `generate.py`: the command-line runtime.', '- `requirements.txt`: numpy, pandas, transformers.', '',
+             '- `acan/`: the standalone ACAN tabular runtime modules.',
+             '- `generate.py`: the command-line runtime.', '- `requirements.txt`: numpy, scipy, pandas, safetensors, transformers.', '',
              '## Run', '', '```sh', 'python -m pip install -r requirements.txt',
              'python generate.py "Ciao, come stai?" --tokens 64', '```', '',
              'The same code can be imported:', '', '```python', 'from acan.lm.tabular_lm import TabularNextTokenModel',
              'model = TabularNextTokenModel.load("model.pkl")', '```', '',
              '## Model', '', f"- vocabulary {config.get('vocabulary', '?'):,} tokens",
-             f"- context {config.get('tabular_context', '?'):,} tokens, {config.get('tabular_feature_segments', '?')} segments",
-             f"- embedding {config.get('tabular_start_dim', '?')} coordinates, {config.get('tabular_max_concepts', '?'):,} concepts",
+             f"- semantic target width L = {config.get('tabular_start_dim', '?')} columns, {config.get('total_concepts', config.get('tabular_max_concepts', '?')):,} active concepts",
+             *([f"- active viewpoints ({len(views)}): {', '.join(views)}"] if views else []),
              f"- trained on {state.get('tokens_trained', 0):,} tokens"]
     if nll is not None:
         lines.append(f'- validation NLL {nll:.4f} nats/token')
@@ -343,30 +344,42 @@ def tabular_card(job, state, config, texts, licence, test):
     lines += ['', '## Training text and licence', '']
     for text in texts:
         lines.append(f"- {text['name']}: licence {text.get('sources') and 'recorded in the project' or 'not recorded'}")
-    lines += ['', '## Limits', '', 'This is a tabular compressor of the causal prefix, not a transformer: it keeps global content,',
-              'local order and segment order, not the exact position of every token. It can reproduce pieces of its training',
-              'text; it was not filtered for safety.', '']
+    lines += ['', '## Limits', '', 'Research multi-view tabular language model learned on the texts listed above;',
+              'it can reproduce pieces of its training text and was not filtered for safety.', '']
     return '\n'.join(lines)
 
 
-
-    """The tabular checkpoint as a Hub folder: the pickle, the tokenizer, the configuration and the model card."""
+def _tabular_huggingface(store, job, name, snapshot, directory, exports, destination):
+    """The tabular checkpoint as a Hub folder: weights, tokenizer, configuration, standalone runtime and model card."""
     from .tabular_trainer import load_tabular_checkpoint
     model, state = load_tabular_checkpoint(snapshot)
     texts = queue_provenance(store, job)
     licence = weights_license(texts)
     test = test_error(store, job, model, directory/'tokenizer')
-    config = dict(format='tabular-next', runtime='standalone', vocabulary=int(model.encoder.vocabulary),
-                  tabular_context=int(model.encoder.window), tabular_feature_segments=int(model.encoder.segments),
-                  tabular_start_dim=int(model.embeddings.shape[1]) if model.embeddings is not None else 0,
-                  tabular_max_concepts=int(model.max_concepts), semantic=bool(model.semantic),
-                  factorized=bool(model.factorized))
+    desc = model.describe() if hasattr(model, 'describe') else {}
+    net = desc.get('network') or {}
+    enc = getattr(model, 'encoder', None)
+    target_dim = int(net.get('dim') or getattr(enc, 'target_dim', 0) or (model.embeddings.shape[1] if model.embeddings is not None else 0))
+    config = dict(
+        format='tabular-next',
+        runtime='standalone',
+        vocabulary=int(getattr(model, 'vocabulary', getattr(enc, 'vocabulary', 0))),
+        tabular_context=int(getattr(enc, 'window', job['config'].get('tabular_context', 1_048_576))),
+        tabular_feature_segments=int(getattr(enc, 'segments', job['config'].get('tabular_feature_segments', 32))),
+        tabular_start_dim=target_dim,
+        tabular_max_concepts=int(model.max_concepts),
+        total_concepts=int(sum(model.concepts())),
+        view_names=list(desc.get('view_names') or []),
+        semantic=bool(model.semantic or getattr(model, 'multiview', False)),
+        multiview=bool(getattr(model, 'multiview', False)),
+        factorized=bool(model.factorized),
+    )
     card = tabular_card(job, state, config, texts, licence, test)
     payloads = {'model.pkl': (snapshot/'model.pkl').read_bytes(),
                 'config.json': json.dumps(config, indent=2).encode(),
                 'README.md': card.encode(),
                 'generate.py': TABULAR_GENERATE.encode(),
-                'requirements.txt': b'numpy>=1.24\npandas>=2.0\ntransformers>=4.40\n',
+                'requirements.txt': b'numpy>=1.24\nscipy>=1.10\npandas>=2.0\nsafetensors>=0.4\ntransformers>=4.40\n',
                 'LICENSE-code': b'MIT License: the runtime in acan/ and generate.py.\n'}
     payloads.update(tabular_runtime_files())
     for item in sorted((directory/'tokenizer').iterdir()):

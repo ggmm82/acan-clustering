@@ -94,6 +94,13 @@ def queue_table(items):
                 label = f'lettura testo: {int(structure.get("read_offset") or 0)/1048576:,.1f} MB'
             elif phase == 'document':
                 label = f"documento letto ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
+            elif phase == 'network' and piece > 0:
+                sub_frac = min(1.0, max(0.0, done / piece))
+                if total:
+                    share = 100 * min(float(total), step + sub_frac) / max(total, 1)
+                sub_txt = (f", blocco {structure['sub_step']}/{structure['sub_total']}"
+                           if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
+                label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
             else:
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
@@ -483,39 +490,86 @@ def context_panel(shape, config):
 
 
 def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
-    """The main real-time numbers of the pure tabular model."""
-    step = progress.get('step', 0)
+    """Real-time tiles for the unified multi-view tabular next-token model + Meta-Model."""
+    step, total = int(progress.get('step') or 0), int(config.get('total_steps') or 0)
+    ready = bool(reading(progress))
+    piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
+    structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
+    network_live = structure if structure.get('phase') == 'network' else None
+    speed = progress.get('tokens_per_second')
+    live_speed = (network_live.get('speed') if network_live and network_live.get('speed') else None) or speed
+    sub_part = (min(1.0, max(0.0, float(network_live.get('done') or 0) / max(int(network_live.get('piece') or piece), 1)))
+                if network_live and ('done' in network_live) else 0.0)
+    eff_step = min(float(total), step + sub_part) if total else float(step)
+    share = (100.0 if status == 'completed' else (100.0 * eff_step / max(total, 1) if total and ready else 0.0))
+    remaining = (max(0.0, total - eff_step) * piece / live_speed
+                 if live_speed and total and status not in ('completed',) else None)
+    when = lambda s: '—' if s is None else f'{s / 3600:,.1f} ore' if s > 3600 else f'{max(s, 0) / 60:,.0f} minuti'
+
     nll = progress.get('validation_nll')
+    live_nll = network_live.get('live_nll') if network_live else None
+    shown_nll = live_nll if live_nll is not None else nll
     before = progress.get('baseline_nll')
-    perplexity = math.exp(nll) if nll is not None and nll < 700 else None
-    size = (progress.get('network') or {}).get('bytes') or progress.get('statistics_bytes')
-    structure = progress.get('structure') or {}
+    perplexity = math.exp(shown_nll) if shown_nll is not None and shown_nll < 700 else None
+    shape = (network_live.get('network') if network_live and network_live.get('network') else None) or progress.get('network') or {}
+    size = shape.get('bytes') or progress.get('statistics_bytes')
+    view_names = shape.get('view_names') or progress.get('view_names') or []
+    view_shares = shape.get('view_shares') or progress.get('layer_gates') or []
+    c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
+    target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
+    table_cols = shape.get('table_columns')
+
     if status == 'completed':
-        advance = 'finito'
-    elif structure:
-        if structure.get('phase') == 'tokens':
-            advance = f"{int(structure.get('done') or 0):,} token preparati · {int(structure.get('read_offset') or 0)/1048576:,.1f} MB letti"
-        elif structure.get('phase') == 'reading':
-            advance = f"lettura: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
-        elif structure.get('phase') == 'document':
-            advance = f"documento: {int(structure.get('document_bytes') or 0)/1048576:,.1f} MB"
-        elif structure.get('phase') == 'levels':
-            advance = f"concetti: {int(structure.get('done') or 0):,}"
+        adv_val = '100%'
+        adv_note = f"finito · passo {step:,} di {total:,} · {progress.get('tokens_trained', 0):,} token letti"
+    elif structure and structure.get('phase') in ('tokens', 'reading', 'document'):
+        ph = structure.get('phase')
+        adv_val = 'preparazione'
+        if ph == 'tokens':
+            adv_note = f"{int(structure.get('done') or 0):,} token preparati · {int(structure.get('read_offset') or 0)/1048576:,.1f} MB letti"
+        elif ph == 'reading':
+            adv_note = f"lettura testo: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
         else:
-            advance = f"{structure.get('phase', 'impara')} {int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,}"
+            adv_note = f"documento ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
     else:
-        advance = f'passo {step:,}'
-    return html.Div([dbc.Row([
-        _tile('Avanzamento', advance,
-              f"{progress.get('tokens_trained', 0):,} token letti · il modello è pronto dopo il primo passo"),
-        _tile('Errore su testo mai visto', '—' if nll is None else f'{nll:.3f}',
-              'NLL di validazione' + (f' · prima di leggere {before:.3f}' if before is not None else '')),
+        adv_val = f'{share:.1f}%' if 0 < share < 10 else f'{share:.0f}%'
+        live_toks = int(network_live.get('learned') if network_live and network_live.get('learned') is not None else progress.get('tokens_trained', 0))
+        inside = ''
+        if network_live:
+            d_tok = int(network_live.get('done') or 0)
+            p_tok = max(int(network_live.get('piece') or piece), 1)
+            sub_txt = (f", blocco {network_live['sub_step']}/{network_live['sub_total']}"
+                       if network_live.get('sub_total') and int(network_live['sub_total']) > 1 else '')
+            inside = f" · nel passo {step + 1:,}: {d_tok:,} di {p_tok:,} token ({100 * d_tok / p_tok:.0f}%{sub_txt})"
+            if network_live.get('morph_note'):
+                inside += f" · adattamento: {network_live['morph_note']}"
+        adv_note = f"passo {step:,} di {total:,} · {live_toks:,} token letti{inside}" if total else f"passo {step:,} · {live_toks:,} token letti{inside}"
+
+    err_note = ('NLL di validazione in tempo reale' + (f' · fine passo {step:,}: {nll:.3f}' if nll is not None and step > 0 else '')
+                if live_nll is not None else 'NLL di validazione')
+    err_note += (f' · prima di leggere {before:.3f}' if before is not None else '') + _by_kind(progress.get('nll_by_kind'))
+
+    views_val = f"{len(view_names)} {'vista' if len(view_names) == 1 else 'viste'}" if view_names else 'in scoperta'
+    views_note = ' · '.join(view_names) if view_names else 'da locale a prefisso intero + episodica, scoperte dai dati'
+    shares_val = ' · '.join(f'{w:.0%}' for w in view_shares[:6]) if view_shares else '—'
+    shares_note = 'quote medie certezza-pesate del Meta-Modello per vista attiva'
+    concepts_val = f'{sum(c_levels):,}' if c_levels else '—'
+    concepts_note = ('per vista: ' + ' · '.join(f'{c:,}' for c in c_levels)) if c_levels else 'crescono e si fondono dinamicamente con i dati'
+    col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne totali" if table_cols else '')
+
+    bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
+    return html.Div([bar, dbc.Row([
+        _tile('Avanzamento', adv_val, adv_note),
+        _tile('Tempo che manca', 'finito' if status == 'completed' else when(remaining), 'stima dalla velocità effettiva'),
+        _tile('Velocità', f'{live_speed:,.0f} token/s' if live_speed else '—', f'un passo elabora fino a {piece:,} token'),
+        _tile('Errore su testo mai visto', '—' if shown_nll is None else f'{shown_nll:.3f}', err_note),
         _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
-              'fra quanti token il modello esita in media, sul testo mai visto'),
-        _tile('Dimensione del modello', _bytes(size) if size else '—',
-              'il file del modello' + (f' · file scaricabile {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
-        _tile('Modello', 'tabellare puro',
-              'una riga per posizione: predice il vettore del prossimo token e lo decodifica con gli embedding'),
+              'fra quanti token esita sul testo mai visto' + (f' · iniziale {math.exp(before):,.0f}' if before is not None and before < 700 else '')),
+        _tile('Punti di vista attivi', views_val, views_note),
+        _tile('Meta-Modello (pesi viste)', shares_val, shares_note),
+        _tile('Concetti tabellari', concepts_val, concepts_note),
+        _tile('Dimensione e tabella', _bytes(size) if size else '—',
+              col_note + (f' · checkpoint {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
     ])])
 
 
@@ -628,12 +682,95 @@ def _adaptation_summary(event):
     return ' · '.join(parts)
 
 
+def _tabular_footprint_view(item):
+    progress, config = item['progress'] or {}, item['config']
+    step, total = int(progress.get('step') or 0), int(config.get('total_steps') or 0)
+    piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
+    live = (progress.get('structure') or {}) if item.get('status') in ('running', 'pausing') else {}
+    speed = (live.get('speed') if live.get('phase') == 'network' and live.get('speed') else None) or progress.get('tokens_per_second')
+    sub_part = (min(1.0, max(0.0, float(live.get('done') or 0) / max(int(live.get('piece') or piece), 1)))
+                if live.get('phase') == 'network' and ('done' in live) else 0.0)
+    remaining = max(0.0, total - min(float(total), step + sub_part)) * piece / speed if speed and total else None
+    shape = (live.get('network') if live.get('phase') == 'network' and live.get('network') else None) or progress.get('network') or {}
+    view_names = shape.get('view_names') or progress.get('view_names') or []
+    view_shares = shape.get('view_shares') or progress.get('layer_gates') or []
+    c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
+    target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
+    table_cols = shape.get('table_columns')
+    size = shape.get('bytes') or progress.get('statistics_bytes')
+    number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
+
+    view_summary = (
+        ', '.join(f"{nm} ({sh:.1%})" for nm, sh in zip(view_names, view_shares))
+        if view_names and len(view_names) == len(view_shares)
+        else (', '.join(view_names) if view_names else 'in scoperta automatica dal primo brano')
+    )
+    panel = html.Div([
+        html.H6('Come codifica il passato: tabella multi-vista e Meta-Modello', className='mt-3 mb-1'),
+        html.Ul([
+            html.Li([html.B('Una riga per posizione: '),
+                     f"le ultime L = {target_dim} colonne rappresentano il vettore semantico ortonormale in L²(π) del prossimo token da predire"
+                     + (f" (su {table_cols:,} colonne complessive della riga)." if table_cols else '.')]),
+            html.Li([html.B('Punti di vista causali attivi: '), f"{view_summary}."]),
+            html.Li([html.B('Meta-Modello («modello di modelli»): '),
+                     'ogni vista apprende concetti tabellari additivi sul proprio orizzonte (locale esatto, tracce temporali pesate per salienza, '
+                     'prefisso globale illimitato e recupero episodico nel prefisso) e il Meta-Modello li fonde in base all’affidabilità '
+                     'appresa e alla certezza campionaria di ciascun concetto nella posizione corrente.']),
+        ], className='small mb-0'),
+    ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
+
+    rows = [
+        ('Modello e tabella', [
+            ('Architettura', 'unificazione tabellare-generativa multi-vista con Meta-Modello pesato per certezza e decodifica canonica in L²(π)'),
+            ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
+            ('Colonne target semantiche (L)', f"{target_dim}" + (f" (tabella completa: {table_cols:,} colonne per riga)" if table_cols else '')),
+            ('Viste causali attive', view_summary),
+            ('Concetti per vista', ' · '.join(f'{c:,}' for c in c_levels) if c_levels else '—'),
+            ('Concetti totali', f'{sum(c_levels):,}' if c_levels else '—'),
+            ('Dimensione checkpoint', _bytes(size) if size else '—'),
+        ]),
+        ('Avanzamento e velocità', [
+            ('Dispositivo', (progress.get('device') or 'cpu').upper()),
+            ('Passo', f'{step:,} di {total:,}' if total else f'{step:,}'),
+            ('Token letti', f"{int(live.get('learned') if live.get('phase') == 'network' and live.get('learned') is not None else progress.get('tokens_trained', 0)):,}"),
+            ('Velocità', f'{speed:,.0f} token al secondo' if speed else '—'),
+            ('Tempo stimato rimanente', '—' if remaining is None else f'{remaining / 3600:,.1f} ore' if remaining > 3600 else f'{remaining / 60:,.0f} minuti'),
+            ('Token per passo', f'fino a {piece:,}, con accumulo estensivo additivo senza dimenticanza esponenziale'),
+        ]),
+        ('Qualità', [
+            ('Errore sul brano successivo prima della lettura', number(progress.get('training_nll'))),
+            ('Errore su testo mai visto (ultimo passo)', number(progress.get('validation_nll'))),
+            *([('Errore su testo mai visto (live nel passo)', number(live.get('live_nll')))] if live.get('live_nll') is not None else []),
+            ('Migliore finora', number(progress.get('best_validation_nll'))),
+            ('Prima di leggere il testo', number(progress.get('baseline_nll'))),
+        ]),
+        *([('Evoluzione dinamica (viste e concetti)', [
+            (f"A {ev['tokens']:,} token", _adaptation_summary(ev)) for ev in (progress.get('network_races') or [])
+        ])] if progress.get('network_races') else []),
+        ('Memoria e disco', [
+            ('Memoria del processo (picco)', _bytes(progress['memory_peak_bytes']) if progress.get('memory_peak_bytes') else '—'),
+            ('Un checkpoint', _bytes(item.get('checkpoint_bytes') or 0)),
+            *([('Checkpoint tenuti', ', '.join(f"{value['count']} {name}" for name, value in
+                                               zip(('recenti', 'permanenti', 'migliore'),
+                                                   (item['checkpoints'][k] for k in ('step', 'milestone', 'best'))))
+                + f" · {_bytes(sum(v['bytes'] for v in item['checkpoints'].values()))}")] if item.get('checkpoints') else []),
+            ('Testo e token', f"{_bytes(item.get('corpus_bytes') or 0)} di testo, {_bytes(item.get('token_bytes') or 0)} di token"),
+            ('Spazio libero sul server', f"{_bytes(item.get('disk_free') or 0)} di {_bytes(item.get('disk_total') or 0)}"),
+        ]),
+    ]
+    tables = [html.Div([html.H6(title, className='mt-2'),
+                        dbc.Table(html.Tbody([html.Tr([html.Td(k), html.Td(v)]) for k, v in vals]), size='sm', bordered=True)])
+              for title, vals in rows]
+    details = folded('Tutti i dettagli: viste, colonne semantiche, concetti, qualità, memoria e disco',
+                     [dbc.Row([dbc.Col(t, md=6) for t in tables])], 'lm-long-details')
+    return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')), panel, details])
+
+
 def concept_footprint_view(item):
     """The quantities of the concept language model while it learns."""
     progress, config = item['progress'] or {}, item['config']
     if progress.get('tabular_next'):
-        return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')),
-                         html.P('Il tabellare ha un grafo dei concetti aggregato: la sezione qui sotto mostra i concetti più pesanti e i loro legami, non tutti i 4.096; con 4.000 nodi il disegno completo sarebbe illeggibile.', className='text-muted')])
+        return _tabular_footprint_view(item)
     step, total = progress.get('step', 0), config['total_steps']
     speed = progress.get('tokens_per_second')
     piece = _effective_piece(config, progress)
@@ -1043,46 +1180,46 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='Tabellare puro (unico modello per i nuovi progetti)', value='tabular-next')]),
-             html.Small("Le righe del testo diventano una tabella per posizione; il modello predice il vettore semantico del "
-                        "prossimo token. I progetti già salvati con il vecchio modello restano leggibili.", className='text-muted d-block mb-2'),
+                          options=[dict(label='Tabellare multi-vista unificato (Meta-Modello per nuovi progetti)', value='tabular-next')]),
+             html.Small("Ogni posizione del testo diventa una riga tabellare in cui le ultime L colonne sono il vettore semantico in L²(π) del prossimo token, "
+                        "predetto da più punti di vista causali (locale, scale intermedie, prefisso intero ed episodico) fusi da un Meta-Modello dinamico.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Un passo elabora un pezzo di testo suddiviso in blocchi sequenziali bilanciati, accumulando statistiche sufficienti estensive senza rileggere daccapo i testi già visti. "
+             html.Small("Un passo elabora un pezzo di testo suddiviso in sotto-blocchi sequenziali, accumulando statistiche sufficienti estensive additive e scoprendo viste e concetti dai dati. "
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
-                 dict(label='Automatico (consigliato): calcolato dalla RAM del worker', value='auto'),
-                 dict(label='Prova rapida: 100k token in tutto, un passo, contesto breve', value='quick'),
+                 dict(label='Automatico (consigliato): viste, concetti e rango semantico adattati dai dati e dalla RAM', value='auto'),
+                 dict(label='Prova rapida: 100k token in tutto, un passo, verifica immediata', value='quick'),
                  dict(label='Corpus intero: tutti i token, passi da 200k', value='full'),
-                 dict(label='Personalizzato: mostra i parametri', value='custom')]),
-             html.Small('Automatico usa la memoria disponibile del worker per scegliere token per passo e concetti. Prova rapida serve solo a verificare che il worker parta. Personalizzato espone tutti i valori, senza tetti artificiali.', className='text-muted d-block mb-2'),
+                 dict(label='Personalizzato: mostra i parametri avanzati', value='custom')]),
+             html.Small('In modalità Automatico il numero di orizzonti temporali, i concetti per vista e la larghezza semantica L emergono dinamicamente dal testo.', className='text-muted d-block mb-2'),
              html.Div([
                  dbc.Row([
-                     dbc.Col([dbc.Label('Contesto (token)'),
+                     dbc.Col([dbc.Label('Contesto documento (token)'),
                               dbc.Input(id='lm-long-tabular-context', type='number', value=1_048_576, min=1),
-                              html.Small('Ampiezza temporale usata per definire i segmenti del prefisso; non è un taglio rigido del prefisso.', className='text-muted d-block')], md=4),
-                     dbc.Col([dbc.Label('Dimensione embedding'),
+                              html.Small('Massima lunghezza di un singolo documento tra due EOS; la vista globale legge l’intero prefisso in O(1).', className='text-muted d-block')], md=4),
+                     dbc.Col([dbc.Label('Base rango semantico L'),
                               dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
-                              html.Small('Lo spazio semantico in cui il modello predice il prossimo token.', className='text-muted d-block')], md=4),
-                     dbc.Col([dbc.Label('Segmenti di contesto'),
+                              html.Small('Soglia inferiore per le ultime L colonne semantiche (in automatico scala fino a 192 su 32k token).', className='text-muted d-block')], md=4),
+                     dbc.Col([dbc.Label('Risoluzione ausiliaria'),
                               dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
-                              html.Small('Numero di fasce temporali; la riga usa la fascia corrente e i conteggi globali del prefisso.', className='text-muted d-block')], md=4),
+                              html.Small('Parametro mantenuto per compatibilità con le viste a finestra esplicita.', className='text-muted d-block')], md=4),
                  ], className='mb-2'),
                  dbc.Row([
-                     dbc.Col([dbc.Label('Concetti massimi'),
+                     dbc.Col([dbc.Label('Scala concetti per vista'),
                               dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2),
-                              html.Small('Celle della tabella per posizione; 4.096 è il default del modello reale.', className='text-muted d-block')], md=3),
+                              html.Small('Scala di capacità per la crescita e fusione dinamica dei concetti nelle viste.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
                               dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0),
-                              html.Small('Token usati in totale; 0 = tutti. Il modello li legge a passi, non in un colpo.', className='text-muted d-block')], md=3),
-                     dbc.Col([dbc.Label('Token per passo (circa una riga per token)'),
+                              html.Small('Token usati in totale; 0 = intero corpus letto passo dopo passo.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Token per passo'),
                               dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1),
-                              html.Small('Il corpus viene diviso in passi di questa dimensione; ogni passo usa tutte le sue righe, senza campionamento.', className='text-muted d-block')], md=3),
+                              html.Small('Dimensione di ciascun passo di streaming additivo.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Temperatura di decodifica'),
                               dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, step=0.05),
-                              html.Small('Più bassa = più deciso; più alta = più vario.', className='text-muted d-block')], md=3),
+                              html.Small('Più bassa = più deterministico; più alta = più vario.', className='text-muted d-block')], md=3),
                  ], className='mb-2'),
              ], id='lm-long-tabular-advanced', style={'display': 'none'}),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),

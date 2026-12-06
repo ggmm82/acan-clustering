@@ -1,12 +1,17 @@
-"""Trainer, checkpoint and generation for the pure tabular next-token architecture.
+"""Trainer, checkpointing and generation for the unified Multi-View Tabular Next-Token model.
 
-This is the new runtime path (``architecture='tabular-next'``): the old
-``UnifiedConceptLM`` remains only for reading existing checkpoints.
+Implements ``architecture='tabular-next'`` with:
+* true pre-reading ``baseline_nll`` recorded at step 0,
+* smooth intra-step sub-block telemetry (``structure``, ``network_trace``, speed, live NLL),
+* additive multi-view streaming across steps and multi-corpus ``warm_start`` queues,
+* ``retain_with_milestones`` checkpoint retention (``best.json``, milestones, disk protection),
+* ``nll_by_kind`` breakdown, ``record_answers`` chat probes, and ``answer_paths.json`` walk generation.
 """
 
 import json
 import math
 import os
+import resource
 import shutil
 import time
 import uuid
@@ -15,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from . import checkpoints
+from .retention import protect, retain_with_milestones
 from .store import atomic_json, digest_file, sync_directory
 from .tabular_lm import TabularNextTokenModel, train_tabular_next_token
 from .unified_concept_lm import _split_documents
@@ -33,18 +39,33 @@ def _documents(train, eos, max_context, limit=None):
     return docs
 
 
-def _nll(model, docs, limit=2048):
-    losses = []
+def _measure_nll(model, docs, limit=2048, kinds=None, state=None):
+    values, targets = [], []
     for doc in docs:
-        if len(doc) < 2:
+        arr = np.asarray(doc, np.int64)
+        if len(arr) < 2:
             continue
-        steps = min(int(limit), len(doc) - 1)
-        positions = np.unique(np.linspace(1, len(doc) - 1, steps).round().astype(np.int64))
-        losses.append(model.logp(doc, positions))
-    return float(np.concatenate(losses).mean()) if losses else float(math.log(max(model.encoder.vocabulary, 2)))
+        steps = min(int(limit), len(arr) - 1)
+        positions = np.unique(np.linspace(1, len(arr) - 1, steps).round().astype(np.int64))
+        lp = model.logp(arr, positions)
+        if len(lp):
+            values.append(lp)
+            targets.append(arr[positions])
+    if not values:
+        vocab = int(getattr(model, 'vocabulary', getattr(model.encoder, 'vocabulary', 2)))
+        return float(math.log(max(vocab, 2)))
+    every = np.concatenate(values)
+    if kinds is not None and state is not None:
+        from .media import error_by_kind
+        state['nll_by_kind'] = error_by_kind(every, np.concatenate(targets), kinds)
+    return float(-every.mean())
 
 
-def _save_tabular_checkpoint(store, identifier, model, state, directory, identity):
+def _nll(model, docs, limit=2048):
+    return _measure_nll(model, docs, limit=limit)
+
+
+def _save_tabular_checkpoint(store, identifier, model, state, directory, identity, milestone_steps=0):
     root = Path(directory) / 'checkpoints'
     root.mkdir(parents=True, exist_ok=True)
     name = f"step-{state['step']:012d}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
@@ -66,15 +87,32 @@ def _save_tabular_checkpoint(store, identifier, model, state, directory, identit
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
-    state['network']['bytes'] = int(os.path.getsize(final / 'model.pkl'))
+
+    size_bytes = int(os.path.getsize(final / 'model.pkl'))
+    state.setdefault('network', {})['bytes'] = size_bytes
+    state['statistics_bytes'] = size_bytes
+    protect(root, name)
+    retain_with_milestones(root, keep=3, milestone=int(milestone_steps or 0))
     store.update(identifier, checkpoint=name, progress=state, status='running', error=None)
     return name
 
 
+def _rss_bytes():
+    rss_kib = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return rss_kib * 1024, rss_kib
+
+
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
-                         piece, budget, identity, previous=None):
-    """Learn the pure tabular model one piece at a time, continuing from the last checkpoint."""
+                         piece, budget, identity, previous=None, should_pause=None):
+    """Learn the multi-view tabular Meta-Model piece by piece with exact additive sufficient statistics."""
+    from .concept_trainer import previous_checkpoint, record_answers
+    from .media import token_kinds
+
     eos = tokenizer.eos_token_id
+    vocab_size = len(tokenizer)
+    kinds = token_kinds(tokenizer)
+    pause_requested = should_pause if should_pause is not None else (lambda: bool(store.job(identifier)['pause']))
+
     max_context = int(config.get('tabular_context', config.get('concept_context', 1_048_576)) or 1_048_576)
     total = len(train)
     budget_tokens = int(config.get('tabular_max_tokens') or 0) or total
@@ -82,77 +120,225 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     step_tokens = min(int(piece), int(config.get('tabular_step_rows') or 200_000))
     step_tokens = max(1, step_tokens)
     steps = max(1, math.ceil(total / step_tokens))
-    if int(config.get('total_steps') or 0) != steps or int(config.get('concept_piece') or 0) != step_tokens:
+    if int(config.get('total_steps') or 0) != steps:
         config['total_steps'] = steps
-        config['concept_piece'] = step_tokens
         store.set_config(identifier, config)
+
+    evaluation = judge if judge else tune
+    calibration = tune if (judge and tune) else None
+
     if previous:
         model, state = load_tabular_checkpoint(previous)
         start = int(state.get('step') or 0)
+        with store.db() as db:
+            db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, start))
     else:
-        model, state, start = None, dict(
-            step=0, tokens_trained=0, device='cpu', identity=identity,
-            model_contract='concept-pairs-v1/1', profile=config['routing_profile'],
-            reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)), dataset={},
-            baseline_nll=None, validation_nll=None, best_validation_nll=None,
-            budget_bytes=int(budget), network=dict(bytes=0, parameters=0, layers=0, groups=[]),
-            concepts_per_level=[], concepts_used=[], layer_gates=[], tabular_next=True,
-        ), 0
-    state.update(tabular_next=True, total_steps=steps,
-                 reading=dict(profile=config['routing_profile'], vocabulary=len(tokenizer)))
+        model, start = None, 0
+        if config.get('warm_start'):
+            src_cp = previous_checkpoint(store, job)
+            if src_cp is not None and (Path(src_cp) / 'model.pkl').is_file():
+                warm_model, _ = load_tabular_checkpoint(src_cp)
+                if getattr(warm_model, 'vocabulary', 0) == vocab_size and getattr(warm_model, 'eos', 0) == eos:
+                    model = warm_model
+
+        init_nll = _measure_nll(model, evaluation, kinds=kinds) if model is not None else float(math.log(max(vocab_size, 2)))
+        mem_b, mem_kib = _rss_bytes()
+        state = dict(
+            step=0,
+            tokens_trained=0,
+            device='cpu',
+            identity=identity,
+            model_contract='concept-pairs-v1/1',
+            profile=config['routing_profile'],
+            reading=dict(profile=config['routing_profile'], vocabulary=vocab_size),
+            dataset={},
+            baseline_nll=init_nll,
+            validation_nll=init_nll,
+            validation_perplexity=float(math.exp(min(init_nll, 700.0))),
+            best_validation_nll=init_nll if model is not None else None,
+            training_nll=None,
+            tokens_per_second=None,
+            budget_bytes=int(budget),
+            memory_peak_bytes=mem_b,
+            process_peak_rss_kib=mem_kib,
+            network=dict(bytes=0, parameters=0, layers=0, groups=[], view_names=[], view_shares=[]),
+            concepts_per_level=[],
+            concepts_used=[],
+            layer_gates=[],
+            network_races=[],
+            network_trace=[dict(tokens=0, nll=round(init_nll, 4))],
+            tabular_next=True,
+        )
+        if model is not None:
+            state.update(model.describe(decode=tokenizer.decode))
+            _measure_nll(model, evaluation, kinds=kinds, state=state)
+
+    state.update(
+        tabular_next=True,
+        total_steps=steps,
+        reading=dict(profile=config['routing_profile'], vocabulary=vocab_size),
+    )
     store.update(identifier, status='running', progress=state, error=None)
-    store.record(identifier, 0, {key: value for key, value in state.items() if key != 'structure'}, progress=state)
+    if start == 0:
+        store.record(identifier, 0, {k: v for k, v in state.items() if k not in ('structure', 'network_graph')}, progress=state)
+
     save_steps = max(1, int(config.get('save_steps') or 10))
+    save_seconds = max(10, int(config.get('save_seconds') or 300))
+    milestone_steps = int(config.get('milestone_steps') or 0)
+    max_rows_opt = int(config.get('tabular_max_rows') or 0) or None
+    last_save_time = time.monotonic()
 
     for step in range(start + 1, steps + 1):
-        if store.job(identifier)['pause']:
-            if model is not None:
-                _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
+        if pause_requested():
+            if model is not None and state.get('step', 0) > 0:
+                _save_tabular_checkpoint(store, identifier, model, state, directory, identity, milestone_steps)
+            state.pop('structure', None)
             store.update(identifier, status='paused', progress=state)
             return model, state
+
         start_at, end_at = (step - 1) * step_tokens, min(step * step_tokens, total)
         docs = _documents(np.asarray(train[start_at:end_at], np.int64), eos, max_context, None)
         if not docs:
             continue
 
-        def report(event):
-            phase = event.get('phase', 'learning')
-            state['structure'] = dict(phase=phase,
-                                      done=int(event.get('concepts') if phase == 'levels' else (event.get('rows') or 0)),
-                                      piece=0 if phase == 'levels' else int(event.get('total') or len(train)),
-                                      concepts=event.get('concepts'))
+        piece_len = sum(len(d) - 1 for d in docs)
+        # Measure prequential training NLL on a sample of the unread piece before learning it
+        pre_train_nll = _measure_nll(model, docs[:16], limit=512) if model is not None else float(state['baseline_nll'])
+
+        # Split large steps into balanced sub-blocks for smooth live progress and intra-step NLL trace
+        n_subs = 1 if (piece_len < 60_000 or len(docs) < 4) else min(4, max(2, piece_len // 60_000))
+        doc_splits = [list(chunk) for chunk in np.array_split(np.arange(len(docs)), n_subs) if len(chunk)]
+        sub_total = len(doc_splits)
+
+        step_t0 = time.perf_counter()
+        done_in_step = 0
+        base_trained = int(state.get('tokens_trained') or 0)
+        live_nll = state.get('validation_nll')
+
+        for sub_idx, idx_arr in enumerate(doc_splits, start=1):
+            if pause_requested() and model is not None and sub_idx > 1:
+                break
+            sub_docs = [docs[int(i)] for i in idx_arr]
+            sub_tokens = sum(len(d) - 1 for d in sub_docs)
+
+            def report(event, _done=done_in_step, _sub=sub_idx):
+                elapsed = max(time.perf_counter() - step_t0, 1e-3)
+                cur_done = _done + int(event.get('rows') or 0)
+                spd = cur_done / elapsed if cur_done > 0 else state.get('tokens_per_second')
+                state['structure'] = dict(
+                    phase='network',
+                    done=min(cur_done, piece_len),
+                    piece=piece_len,
+                    learned=base_trained + min(cur_done, piece_len),
+                    sub_step=_sub,
+                    sub_total=sub_total,
+                    speed=spd,
+                    live_nll=live_nll,
+                    seconds=elapsed,
+                    concepts=event.get('concepts'),
+                )
+                store.update(identifier, progress=state)
+
+            if model is None:
+                model = train_tabular_next_token(
+                    sub_docs,
+                    vocab_size,
+                    embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
+                    semantic=True,
+                    eos=eos,
+                    max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
+                    seed=int(config.get('seed', 42)),
+                    decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+                    max_rows=max_rows_opt,
+                    progress=report,
+                    calibration_sequences=calibration,
+                )
+            else:
+                model.partial_fit(
+                    sub_docs,
+                    max_rows=max_rows_opt,
+                    progress=report,
+                    calibration_sequences=calibration,
+                )
+
+            done_in_step += sub_tokens
+            elapsed = max(time.perf_counter() - step_t0, 1e-3)
+            spd = done_in_step / elapsed
+            if sub_idx < sub_total and evaluation:
+                live_nll = _measure_nll(model, evaluation[:max(2, len(evaluation) // 2)], limit=512)
+                trace = list(state.get('network_trace') or [])
+                trace.append(dict(tokens=base_trained + done_in_step, nll=round(live_nll, 4)))
+                state['network_trace'] = trace[-256:]
+            desc_live = model.describe()
+            morph_note = (desc_live['network_races'][-1]['choice'] if desc_live.get('network_races') else None)
+            state['structure'] = dict(
+                phase='network',
+                done=done_in_step,
+                piece=piece_len,
+                learned=base_trained + done_in_step,
+                sub_step=sub_idx,
+                sub_total=sub_total,
+                speed=spd,
+                live_nll=live_nll,
+                seconds=elapsed,
+                morph_note=morph_note,
+                network=desc_live.get('network'),
+            )
             store.update(identifier, progress=state)
 
-        if model is None:
-            model = train_tabular_next_token(
-                docs, len(tokenizer), embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
-                semantic=True, segments=int(config.get('tabular_feature_segments', config.get('concept_feature_segments', 32)) or 32),
-                window=max_context, eos=eos, max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
-                seed=int(config.get('seed', 42)), decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-                max_rows=None, progress=report,
-            )
-        else:
-            model.partial_fit(docs, max_rows=None,
-                              step=float(config.get('tabular_update_step', 0.5)), progress=report)
-        evaluation = judge if judge else tune
-        graph = model.graph(top=64) if hasattr(model, 'graph') else None
+        step_elapsed = max(time.perf_counter() - step_t0, 1e-3)
+        speed = done_in_step / step_elapsed
+
+        nll = _measure_nll(model, evaluation, kinds=kinds, state=state)
+        ppl = float(math.exp(min(nll, 700.0)))
+        best_prev = state.get('best_validation_nll')
+        best_nll = nll if best_prev is None else min(nll, float(best_prev))
+        mem_b, mem_kib = _rss_bytes()
+
+        desc = model.describe(decode=tokenizer.decode)
+        graph = model.graph(top=64, decode=tokenizer.decode)
         if graph and graph.get('nodes'):
             state['network_graph'] = graph
             state['has_graph'] = True
-        nll = _nll(model, evaluation)
-        state.update(step=step, tokens_trained=int(state.get('tokens_trained') or 0) + int(sum(len(doc) - 1 for doc in docs)),
-                     validation_nll=nll, best_validation_nll=min(nll, state.get('best_validation_nll') or nll))
+
+        new_total_tokens = base_trained + done_in_step
+        trace = list(state.get('network_trace') or [])
+        trace.append(dict(tokens=new_total_tokens, nll=round(nll, 4)))
+
+        state.update(
+            step=step,
+            tokens_trained=new_total_tokens,
+            training_nll=pre_train_nll,
+            validation_nll=nll,
+            validation_perplexity=ppl,
+            best_validation_nll=best_nll,
+            tokens_per_second=speed,
+            memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
+            process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
+            network_trace=trace[-256:],
+            **desc,
+        )
         if state.get('baseline_nll') is None:
             state['baseline_nll'] = nll
         state.pop('structure', None)
         store.update(identifier, progress=state)
-        store.record(identifier, step, {key: value for key, value in state.items() if key not in ('structure', 'network_graph')}, progress=state)
-        if step % save_steps == 0 or step == steps:
-            _save_tabular_checkpoint(store, identifier, model, state, directory, identity)
+        store.record(
+            identifier,
+            step,
+            {key: value for key, value in state.items() if key not in ('structure', 'network_graph')},
+            progress=state,
+        )
+
+        due_time = (time.monotonic() - last_save_time) >= save_seconds
+        if step % save_steps == 0 or due_time or step == steps:
+            _save_tabular_checkpoint(store, identifier, model, state, directory, identity, milestone_steps)
+            last_save_time = time.monotonic()
+            if config.get('chat_probes'):
+                record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
+
     state['step'] = steps
     store.update(identifier, status='completed', progress=state, error=None)
     return model, state
-
 
 
 def load_tabular_checkpoint(directory):
@@ -163,26 +349,63 @@ def load_tabular_checkpoint(directory):
 
 
 def generate_tabular(store, job, request, directory):
-    """Generate text with a pure tabular checkpoint."""
+    """Generate text with a tabular-next checkpoint (respecting stop tokens, temperature and seed)."""
     from transformers import AutoTokenizer
     from .media import readable
     from .probes import chat_prompt, stop_tokens
+
     model, state = load_tabular_checkpoint(directory)
-    tokenizer = AutoTokenizer.from_pretrained(str(store.directory('jobs', job['id']) / 'tokenizer'),
-                                              local_files_only=True, trust_remote_code=False)
-    chat = request.get('chat', False)
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(store.directory('jobs', job['id']) / 'tokenizer'),
+        local_files_only=True,
+        trust_remote_code=False,
+    )
+    chat = bool(request.get('chat', False))
     ids = tokenizer(chat_prompt(request['prompt']) if chat else request['prompt'])['input_ids']
     if not ids:
         raise ValueError('Prompt vuoto.')
-    tokenizer_stop = set(stop_tokens(tokenizer)) if chat else (set() if request.get('full_length') else {tokenizer.eos_token_id})
+    tokenizer_stop = (
+        set(stop_tokens(tokenizer))
+        if chat
+        else (set() if request.get('full_length') else {tokenizer.eos_token_id})
+    )
+    temperature = float(request.get('temperature', 0.0) or 0.0)
+    seed = int(request.get('seed', 0) or 0)
+
     started = time.perf_counter()
-    produced = model.generate(ids, request['max_new_tokens'])
+    produced = model.generate(
+        ids,
+        int(request['max_new_tokens']),
+        stop=tokenizer_stop,
+        temperature=temperature,
+        seed=seed,
+    )
     elapsed = time.perf_counter() - started
     size = int(os.path.getsize(Path(directory) / 'model.pkl'))
-    return dict(text=readable(tokenizer, produced), checkpoint=request['checkpoint'], step=state['step'],
-                generated_tokens=len(produced), seconds=elapsed,
-                tokens_per_second=len(produced) / max(elapsed, 1e-6),
-                cache_dense_layers_bytes=0, cache_acan_layers_bytes=size, cache_total_bytes=size,
-                dense_gqa_reference_bytes=None, cache_reduction_fraction=None,
-                cache_tokens=len(ids) + len(produced), explanations=[], layer_inspection=None,
-                gpu_peak_bytes=None, concept_model=False, concepts_per_level=[])
+    explanations = []
+    if produced and hasattr(model, 'explain'):
+        try:
+            walk = model.explain(ids, produced, tokenizer.decode)
+            if walk and walk.get('steps'):
+                explanations = walk['steps'][:16]
+        except Exception:
+            explanations = []
+    return dict(
+        text=readable(tokenizer, produced),
+        checkpoint=request['checkpoint'],
+        step=state['step'],
+        generated_tokens=len(produced),
+        seconds=elapsed,
+        tokens_per_second=len(produced) / max(elapsed, 1e-6),
+        cache_dense_layers_bytes=0,
+        cache_acan_layers_bytes=size,
+        cache_total_bytes=size,
+        dense_gqa_reference_bytes=None,
+        cache_reduction_fraction=None,
+        cache_tokens=len(ids) + len(produced),
+        explanations=explanations,
+        layer_inspection=None,
+        gpu_peak_bytes=None,
+        concept_model=True,
+        concepts_per_level=model.concepts(),
+    )
