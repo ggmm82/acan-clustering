@@ -5,6 +5,11 @@ import signal
 import threading
 
 
+def training_architecture(architecture):
+    """The architectures the training worker knows: the tabular model and the saved concept model."""
+    return architecture in ('concepts', 'tabular-next')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
@@ -20,7 +25,7 @@ def main():
         if args.kind == 'train':
             from .store import Store
             options=Store(args.root).job(args.job)['config']
-            if options.get('architecture')!='concepts':     # a project of a model that is no longer part of the product
+            if not training_architecture(options.get('architecture')):     # a project of a model that is no longer part of the product
                 Store(args.root).update(args.job,status='failed',pause=0,
                                         error='Questo progetto usa un modello che non fa più parte del prodotto: crea una coda nuova.')
                 return
