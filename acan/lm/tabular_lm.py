@@ -1701,16 +1701,70 @@ class TabularNextTokenModel:
             if model is not None and hasattr(model, 'report'):
                 model.report = None
 
+    @staticmethod
+    def _save_safetensors_native(tensors, path):
+        import struct
+        np_to_st = {
+            np.dtype('uint8'): 'U8', np.dtype('int8'): 'I8',
+            np.dtype('int32'): 'I32', np.dtype('int64'): 'I64',
+            np.dtype('float32'): 'F32', np.dtype('float64'): 'F64',
+            np.dtype('bool'): 'BOOL',
+        }
+        header = {}
+        chunks = []
+        offset = 0
+        for name in sorted(tensors.keys()):
+            arr = np.ascontiguousarray(tensors[name])
+            st_dt = np_to_st.get(arr.dtype.newbyteorder('='))
+            if st_dt is None:
+                arr = np.ascontiguousarray(arr, dtype=np.float64)
+                st_dt = 'F64'
+            if arr.dtype.byteorder == '>' or (arr.dtype.byteorder == '=' and struct.pack('<H', 1) != struct.pack('=H', 1)):
+                arr = arr.astype(arr.dtype.newbyteorder('<'))
+            raw = arr.tobytes()
+            end = offset + len(raw)
+            header[name] = {'dtype': st_dt, 'shape': list(arr.shape), 'data_offsets': [offset, end]}
+            chunks.append(raw)
+            offset = end
+        hdr_bytes = json.dumps(header, separators=(',', ':')).encode('utf-8')
+        pad = (-len(hdr_bytes)) % 8
+        if pad:
+            hdr_bytes += b' ' * pad
+        if (len(hdr_bytes) & 0xFF) == 0x80:
+            hdr_bytes += b'        '
+        with open(path, 'wb') as stream:
+            stream.write(struct.pack('<Q', len(hdr_bytes)))
+            stream.write(hdr_bytes)
+            for raw in chunks:
+                stream.write(raw)
+
+    @staticmethod
+    def _load_safetensors_native(path):
+        import struct
+        st_to_np = {
+            'U8': '<u1', 'I8': '<i1', 'I32': '<i4', 'I64': '<i8',
+            'F32': '<f4', 'F64': '<f8', 'BOOL': '|b1',
+        }
+        with open(path, 'rb') as stream:
+            n_hdr = struct.unpack('<Q', stream.read(8))[0]
+            header = json.loads(stream.read(n_hdr).decode('utf-8'))
+            body = stream.read()
+        out = {}
+        for name, info in header.items():
+            if name == '__metadata__':
+                continue
+            beg, end = info['data_offsets']
+            dt = np.dtype(st_to_np[info['dtype']])
+            count = (end - beg) // dt.itemsize
+            out[name] = np.frombuffer(body, dtype=dt, offset=beg, count=count).reshape(info['shape']).copy()
+        return out
+
     def save(self, path):
         self._clear_reports()
         if self._engine is not None:
-            try:
-                from safetensors.numpy import save_file
-                tensors = self._engine.to_tensors(meta_extra=dict(decode_temperature=self.decode_temperature))
-                save_file(tensors, str(path))
-                return path
-            except ImportError:
-                pass
+            tensors = self._engine.to_tensors(meta_extra=dict(decode_temperature=self.decode_temperature))
+            self._save_safetensors_native(tensors, path)
+            return path
         import pickle
         with open(path, 'wb') as stream:
             pickle.dump(self, stream, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1719,10 +1773,18 @@ class TabularNextTokenModel:
     @classmethod
     def load(cls, path):
         with open(path, 'rb') as stream:
-            head = stream.read(2)
-        if head and head[0:1] != b'\x80':
-            from safetensors.numpy import load_file
-            tensors = load_file(str(path))
+            head = stream.read(9)
+        is_safetensors = (
+            len(head) == 9
+            and head[8:9] == b'{'
+            and 2 <= int.from_bytes(head[:8], 'little') <= 64_000_000
+        )
+        if is_safetensors:
+            try:
+                from safetensors.numpy import load_file
+                tensors = load_file(str(path))
+            except ImportError:
+                tensors = cls._load_safetensors_native(path)
             eng, meta = _MultiViewTabularEngine.from_tensors(tensors)
             obj = cls(
                 eng.vocabulary,
