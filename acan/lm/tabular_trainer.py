@@ -102,10 +102,26 @@ def _rss_bytes():
     return rss_kib * 1024, rss_kib
 
 
+def _clean_saved_trace(trace, step_tokens, max_step=None):
+    cleaned = []
+    denom = float(max(step_tokens, 1))
+    for item in (trace or ()):
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            x, y = float(item[0]), float(item[1])
+        elif isinstance(item, dict) and item.get('nll') is not None:
+            y = float(item['nll'])
+            x = float(item['step']) if item.get('step') is not None else float(item.get('tokens') or 0) / denom
+        else:
+            continue
+        if max_step is None or x <= float(max_step) + 1e-6:
+            cleaned.append([round(x, 4), round(y, 4)])
+    return cleaned
+
+
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
                          piece, budget, identity, previous=None, should_pause=None):
     """Learn the multi-view tabular Meta-Model piece by piece with exact additive sufficient statistics."""
-    from .concept_trainer import previous_checkpoint, record_answers
+    from .concept_trainer import corpus_bundles, piece_from_bundles, previous_checkpoint, record_answers
     from .media import token_kinds
 
     eos = tokenizer.eos_token_id
@@ -124,14 +140,25 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         config['total_steps'] = steps
         store.set_config(identifier, config)
 
+    seed = int(config.get('seed', 42))
+    bundles, bundle_offsets = (
+        corpus_bundles(train, total, eos, seed)
+        if steps > 1
+        else ([(0, total)], np.array([0, total], dtype=np.int64))
+    )
+
     evaluation = judge if judge else tune
     calibration = tune if (judge and tune) else None
+    eval_batch = None
 
     if previous:
         model, state = load_tabular_checkpoint(previous)
         start = int(state.get('step') or 0)
+        state['network_trace'] = _clean_saved_trace(state.get('network_trace'), step_tokens, max_step=start)
         with store.db() as db:
             db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, start))
+        if model is not None and evaluation:
+            eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
     else:
         model, start = None, 0
         if config.get('warm_start'):
@@ -140,8 +167,17 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                 warm_model, _ = load_tabular_checkpoint(src_cp)
                 if getattr(warm_model, 'vocabulary', 0) == vocab_size and getattr(warm_model, 'eos', 0) == eos:
                     model = warm_model
+                    if evaluation:
+                        eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
 
-        init_nll = _measure_nll(model, evaluation, kinds=kinds) if model is not None else float(math.log(max(vocab_size, 2)))
+        if model is not None:
+            init_nll = (
+                model.eval_batch_nll(eval_batch, kinds=kinds)
+                if eval_batch is not None
+                else _measure_nll(model, evaluation, kinds=kinds)
+            )
+        else:
+            init_nll = float(math.log(max(vocab_size, 2)))
         mem_b, mem_kib = _rss_bytes()
         state = dict(
             step=0,
@@ -166,12 +202,15 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             concepts_used=[],
             layer_gates=[],
             network_races=[],
-            network_trace=[dict(tokens=0, nll=round(init_nll, 4))],
+            network_trace=[[0.0, round(init_nll, 4)]],
             tabular_next=True,
         )
         if model is not None:
             state.update(model.describe(decode=tokenizer.decode))
-            _measure_nll(model, evaluation, kinds=kinds, state=state)
+            if eval_batch is not None:
+                model.eval_batch_nll(eval_batch, kinds=kinds, state=state)
+            else:
+                _measure_nll(model, evaluation, kinds=kinds, state=state)
 
     state.update(
         tabular_next=True,
@@ -197,7 +236,8 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             return model, state
 
         start_at, end_at = (step - 1) * step_tokens, min(step * step_tokens, total)
-        docs = _documents(np.asarray(train[start_at:end_at], np.int64), eos, max_context, None)
+        raw_piece = piece_from_bundles(train, bundles, bundle_offsets, start_at, end_at)
+        docs = _documents(raw_piece, eos, max_context, None)
         if not docs:
             continue
 
@@ -247,12 +287,15 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                     semantic=True,
                     eos=eos,
                     max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
-                    seed=int(config.get('seed', 42)),
+                    seed=seed,
                     decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
                     max_rows=max_rows_opt,
                     progress=report,
                     calibration_sequences=calibration,
+                    space_sequences=docs,
                 )
+                if evaluation:
+                    eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
             else:
                 model.partial_fit(
                     sub_docs,
@@ -265,10 +308,15 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             elapsed = max(time.perf_counter() - step_t0, 1e-3)
             spd = done_in_step / elapsed
             if sub_idx < sub_total and evaluation:
-                live_nll = _measure_nll(model, evaluation[:max(2, len(evaluation) // 2)], limit=512)
+                live_nll = (
+                    model.eval_batch_nll(eval_batch)
+                    if eval_batch is not None
+                    else _measure_nll(model, evaluation, limit=2048)
+                )
+                frac_step = round(float(step - 1) + min(0.995, float(done_in_step) / float(max(piece_len, 1))), 4)
                 trace = list(state.get('network_trace') or [])
-                trace.append(dict(tokens=base_trained + done_in_step, nll=round(live_nll, 4)))
-                state['network_trace'] = trace[-256:]
+                trace.append([frac_step, round(live_nll, 4)])
+                state['network_trace'] = trace[-512:]
             desc_live = model.describe()
             morph_note = (desc_live['network_races'][-1]['choice'] if desc_live.get('network_races') else None)
             state['structure'] = dict(
@@ -289,7 +337,11 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         step_elapsed = max(time.perf_counter() - step_t0, 1e-3)
         speed = done_in_step / step_elapsed
 
-        nll = _measure_nll(model, evaluation, kinds=kinds, state=state)
+        nll = (
+            model.eval_batch_nll(eval_batch, kinds=kinds, state=state)
+            if eval_batch is not None
+            else _measure_nll(model, evaluation, kinds=kinds, state=state)
+        )
         ppl = float(math.exp(min(nll, 700.0)))
         best_prev = state.get('best_validation_nll')
         best_nll = nll if best_prev is None else min(nll, float(best_prev))
@@ -303,7 +355,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
 
         new_total_tokens = base_trained + done_in_step
         trace = list(state.get('network_trace') or [])
-        trace.append(dict(tokens=new_total_tokens, nll=round(nll, 4)))
+        trace.append([float(step), round(nll, 4)])
 
         state.update(
             step=step,
@@ -315,7 +367,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
             tokens_per_second=speed,
             memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
             process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
-            network_trace=trace[-256:],
+            network_trace=trace[-512:],
             **desc,
         )
         if state.get('baseline_nll') is None:

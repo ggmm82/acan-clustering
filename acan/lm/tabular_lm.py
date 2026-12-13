@@ -40,11 +40,21 @@ from .tabular_text import (
 EPS_LINK = np.float32(0.04)
 
 
-def _compute_partition_z(e_y, pi_f32, mu_f32, buf=None):
-    """Compute ``Z_k = sum_v pi_v * max(1 + <mu_k, e_v>, eps)`` in zero-allocation 512-column blocks."""
+def _compute_partition_z(e_y, pi_f32, mu_f32, buf=None, max_e_norm=None):
+    """Compute ``Z_k = sum_v pi_basis[v] * max(1 + <mu_k, e_v>, eps)`` in 512-column SGEMM blocks."""
     k_len = len(mu_f32)
     if k_len == 0:
         return np.ones(0, dtype=np.float64)
+    if max_e_norm is not None and max_e_norm > 0.0:
+        norms = np.linalg.norm(mu_f32, axis=1)
+        need = np.flatnonzero(norms * float(max_e_norm) > (1.0 - float(EPS_LINK) - 1e-4))
+        if len(need) == 0:
+            return np.ones(k_len, dtype=np.float64)
+        if len(need) < k_len:
+            zk_full = np.ones(k_len, dtype=np.float64)
+            zk_full[need] = _compute_partition_z(e_y, pi_f32, mu_f32[need], buf=buf, max_e_norm=None)
+            return zk_full
+
     zk = np.empty(k_len, dtype=np.float64)
     block = 512
     v_len = len(e_y)
@@ -104,8 +114,8 @@ class _MultiViewCursor:
     def observe(self, token, remember=True):
         token = int(token)
         if not remember and self.encoder.episodic:
-            saved_mem2 = {k: [v[0], v[1].copy()] for k, v in self.state['mem2'].items()}
-            saved_mem1 = {k: [v[0], v[1].copy()] for k, v in self.state['mem1'].items()}
+            saved_mem2 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in self.state['mem2'].items()}
+            saved_mem1 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in self.state['mem1'].items()}
             snap, next_state = self.encoder.step_views(self.state, token)
             if token != self.encoder.eos:
                 next_state['mem2'] = saved_mem2
@@ -166,7 +176,9 @@ class _MultiViewTabularEngine:
         self.token_counts = np.zeros(self.vocabulary, dtype=np.float64)
         self.pi = np.full(self.vocabulary, 1.0 / max(self.vocabulary, 1), dtype=np.float64)
         self.pi_f32 = self.pi.astype(np.float32)
-        self._z_pi_ref = None
+        self.pi_basis = self.pi.copy()
+        self.pi_basis_f32 = self.pi_f32.copy()
+        self.max_e_norm = 0.0
 
         # Local counted views: order 1, 2, 3 -> dict(keys, C, U, Mu32, Zk, active, kappa, tau, min_count, cap)
         self.local_views = {}
@@ -186,6 +198,8 @@ class _MultiViewTabularEngine:
         self.doc_p90 = 0.0
         self.races = []
         self._cal_cache = []
+        self._cal_batch_key = None
+        self._cal_batch_cached = None
         self._buf = None
 
     def _effective_dim(self):
@@ -238,6 +252,8 @@ class _MultiViewTabularEngine:
             space = build_canonical_semantic_space(
                 flat, self.vocabulary, embed_dim=L, context_dim=min(48, L), eos=self.eos, seed=self.seed,
             )
+        self.pi_basis = np.asarray(space['pi'], dtype=np.float64).copy()
+        self.pi_basis_f32 = self.pi_basis.astype(np.float32)
         self.encoder = MultiViewTabularEncoder(
             self.vocabulary,
             target_embeddings=space['target_embeddings'],
@@ -249,18 +265,22 @@ class _MultiViewTabularEngine:
             eos=self.eos,
             episodic=True,
         )
+        self.max_e_norm = float(np.linalg.norm(self.encoder.target_embeddings, axis=1).max())
         L_act = self.encoder.target_dim
         base_cap = max(64, self.max_concepts)
         self.local_views = {
             1: dict(keys=np.empty(0, np.int64), C=np.empty(0, np.float64), U=np.zeros((0, L_act), np.float64),
                     Mu32=np.zeros((0, L_act), np.float32), Zk=np.empty(0, np.float64),
-                    active=True, kappa=3.5, tau=2.0, min_count=1, cap=min(max(self.vocabulary, base_cap), max(base_cap * 4, 16384))),
+                    active=True, kappa=3.5, tau=2.0, min_count=1,
+                    cap=max(self.vocabulary, base_cap * 4, 16384)),
             2: dict(keys=np.empty(0, np.int64), C=np.empty(0, np.float64), U=np.zeros((0, L_act), np.float64),
                     Mu32=np.zeros((0, L_act), np.float32), Zk=np.empty(0, np.float64),
-                    active=False, kappa=3.0, tau=5.0, min_count=2, cap=max(base_cap * 3, 12288)),
+                    active=False, kappa=3.0, tau=5.0, min_count=2,
+                    cap=max(base_cap * 8, 32768)),
             3: dict(keys=np.empty(0, np.int64), C=np.empty(0, np.float64), U=np.zeros((0, L_act), np.float64),
                     Mu32=np.zeros((0, L_act), np.float32), Zk=np.empty(0, np.float64),
-                    active=False, kappa=3.0, tau=6.0, min_count=3, cap=max(base_cap * 2, 8192)),
+                    active=False, kappa=3.0, tau=6.0, min_count=3,
+                    cap=max(base_cap * 4, 16384)),
         }
         for name in ('ema_8', 'ema_64', 'ema_256', 'global'):
             self.cont_views[name] = dict(active=False, mod=None)
@@ -280,10 +300,11 @@ class _MultiViewTabularEngine:
         self.pi = (self.token_counts + 0.5) / max(tot + 0.5 * self.vocabulary, 1.0)
         self.pi_f32 = self.pi.astype(np.float32)
 
-    def _encode_batch(self, sequences, progress=None):
+    def _encode_batch(self, sequences, progress=None, include_targets=True, limit=None):
         k_lists = [[], [], []]
         ema_lists = {h: [] for h in self.CANDIDATE_EMA}
         glob_list, ep_mu_list, ep_sup_list, y_list, tok_list = [], [], [], [], []
+        ep_hit_list, ep_cnt_list, ep_kap_list = [], [], []
         doc_lens = []
         wanted = sum(max(len(s) - 1, 0) for s in sequences)
         done = 0
@@ -293,37 +314,60 @@ class _MultiViewTabularEngine:
             if len(ids) < 2:
                 continue
             doc_lens.append(len(ids))
-            src, nxt = ids[:-1], ids[1:]
             views = self.encoder.extract_views(ids)
-            n = len(src)
+            if limit is not None and (len(ids) - 1) > int(limit):
+                pos = np.unique(np.linspace(1, len(ids) - 1, int(limit)).round().astype(np.int64))
+                src_pos = pos - 1
+                nxt = ids[pos]
+            else:
+                src_pos = slice(0, len(ids) - 1)
+                nxt = ids[1:]
+            n = len(nxt)
+            if n == 0:
+                continue
             for order_i in range(3):
-                k_lists[order_i].append(views['local_keys'][order_i][:n])
+                k_lists[order_i].append(views['local_keys'][order_i][src_pos])
             for h in self.CANDIDATE_EMA:
-                ema_lists[h].append(views['ema_views'][h][:n])
-            glob_list.append(views['global_x'][:n])
-            ep_mu_list.append(views['ep_mu'][:n])
-            ep_sup_list.append(views['ep_support'][:n])
-            y_list.append(e_y[nxt])
+                ema_lists[h].append(views['ema_views'][h][src_pos])
+            glob_list.append(views['global_x'][src_pos])
+            ep_mu_list.append(views['ep_mu'][src_pos])
+            ep_sup_list.append(views['ep_support'][src_pos])
+            ep_hit_list.append(views['ep_hit'][src_pos])
+            ep_cnt_list.append(views['ep_count'][src_pos])
+            ep_kap_list.append(views['ep_kappa'][src_pos])
+            if include_targets:
+                y_list.append(e_y[nxt])
             tok_list.append(nxt)
             done += n
-            if progress is not None and (idx % 32 == 0 or done == wanted):
-                progress(dict(phase='rows', rows=done, total=wanted))
+            if progress is not None and (idx % 32 == 0 or done >= wanted):
+                progress(dict(phase='rows', rows=min(done, wanted), total=wanted))
 
         if not tok_list:
             return None
         p90 = float(np.percentile(doc_lens, 90)) if doc_lens else 0.0
-        return dict(
+        out = dict(
             local_keys=[np.concatenate(lst) for lst in k_lists],
             ema={h: np.vstack(ema_lists[h]) for h in self.CANDIDATE_EMA},
             global_x=np.vstack(glob_list),
             ep_mu=np.vstack(ep_mu_list),
             ep_support=np.concatenate(ep_sup_list),
-            Y=np.vstack(y_list),
+            ep_hit=np.concatenate(ep_hit_list),
+            ep_count=np.concatenate(ep_cnt_list),
+            ep_kappa=np.concatenate(ep_kap_list),
             tok=np.concatenate(tok_list),
             doc_p90=p90,
         )
+        if include_targets:
+            out['Y'] = np.vstack(y_list)
+        return out
 
-    def _accumulate_counted_view(self, order, keys_new, y_new, force_z=False):
+    def prepare_eval_batch(self, sequences, limit=None):
+        """Pre-encode validation/calibration sequences once into a fixed evaluation batch."""
+        if self.encoder is None or not sequences:
+            return None
+        return self._encode_batch(sequences, include_targets=False, limit=limit)
+
+    def _accumulate_counted_view(self, order, keys_new, y_new):
         view = self.local_views[order]
         valid = keys_new >= 0
         if not valid.any():
@@ -355,7 +399,6 @@ class _MultiViewTabularEngine:
             m_keys = sk[u_idx]
             m_c = np.add.reduceat(sc, u_idx)
             m_u = np.add.reduceat(su, u_idx, axis=0)
-            # Identify which merged keys received new counts vs untouched keys
             pos_old = np.searchsorted(view['keys'], m_keys)
             in_old = (pos_old < len(view['keys'])) & (view['keys'][np.minimum(pos_old, max(len(view['keys']) - 1, 0))] == m_keys)
             old_z = np.ones(len(m_keys), dtype=np.float64)
@@ -365,7 +408,6 @@ class _MultiViewTabularEngine:
             in_new = (pos_new < len(uk)) & (uk[np.minimum(pos_new, max(len(uk) - 1, 0))] == m_keys)
             changed_mask = in_new | (~in_old)
 
-        # Keep concepts meeting min_count (always keep all seen unigrams on order=1 if within cap)
         min_c = 1.0 if (order == 1 and len(m_keys) <= view['cap']) else float(view['min_count'])
         keep = m_c >= min_c
         if not keep.any() and order == 1:
@@ -378,13 +420,19 @@ class _MultiViewTabularEngine:
             m_keys, m_c, m_u, old_z, changed_mask = m_keys[top], m_c[top], m_u[top], old_z[top], changed_mask[top]
 
         mu32 = (m_u / (m_c[:, None] + view['kappa'])).astype(np.float32)
-        if force_z or changed_mask.all():
-            zk = _compute_partition_z(self.encoder.target_embeddings, self.pi_f32, mu32, buf=self._ensure_buf())
+        if changed_mask.all():
+            zk = _compute_partition_z(
+                self.encoder.target_embeddings, self.pi_basis_f32, mu32,
+                buf=self._ensure_buf(), max_e_norm=self.max_e_norm,
+            )
         else:
             zk = old_z.copy()
             idx_ch = np.flatnonzero(changed_mask)
             if len(idx_ch):
-                zk[idx_ch] = _compute_partition_z(self.encoder.target_embeddings, self.pi_f32, mu32[idx_ch], buf=self._ensure_buf())
+                zk[idx_ch] = _compute_partition_z(
+                    self.encoder.target_embeddings, self.pi_basis_f32, mu32[idx_ch],
+                    buf=self._ensure_buf(), max_e_norm=self.max_e_norm,
+                )
 
         prev_k = len(view['keys'])
         view['keys'] = m_keys
@@ -394,7 +442,50 @@ class _MultiViewTabularEngine:
         view['Zk'] = zk
         return len(m_keys) - prev_k
 
-    def _accumulate_cont_view(self, name, X, Y, seed_offset=0, force_z=False):
+    def _finalize_cont_mod(self, mod):
+        dx = mod['dx']
+        g_cur, v_cur = centre_variance(mod['C'][:, None], mod['Uz'], mod['Qz'], mod['p_v'][None, :], 1.0, np)
+        v_cur = np.maximum(v_cur, 0.05 * mod['p_v'][None, :])
+        mod['g'] = g_cur
+        mod['v'] = v_cur
+        px = np.full((1, dx), 1.0 / dx, np.float64)
+        gx, vx = centre_variance(mod['C'][:, None], mod['Ux'], mod['Qx'], px, 1.0, np)
+        mod['gx'] = gx
+        mod['vx'] = np.maximum(vx, 0.05 * px)
+        mod['Mu32'] = (mod['Uy'] / (mod['C'][:, None] + 8.0)).astype(np.float32)
+        mod['Zk'] = _compute_partition_z(
+            self.encoder.target_embeddings, self.pi_basis_f32, mod['Mu32'],
+            buf=self._ensure_buf(), max_e_norm=self.max_e_norm,
+        )
+        return mod
+
+    def _eval_mod_batch(self, mod, x_q, tok_q, topk=8):
+        if mod is None or len(mod['C']) == 0:
+            return self.pi[tok_q].copy(), np.zeros(len(tok_q), dtype=np.float64)
+        xn = ((x_q - mod['mx']) / mod['sx']) * np.float32(1.0 / math.sqrt(mod['dx']))
+        iv = (1.0 / mod['vx']).astype(np.float32)
+        gi = (mod['gx'] * iv).astype(np.float32)
+        ck = (-0.5 * (mod['gx'] ** 2 / mod['vx'] + np.log(mod['vx'])).sum(1)
+              + np.log(np.maximum(mod['C'] / max(mod['C'].sum(), 1e-12), 1e-30))).astype(np.float32)
+        lg = -0.5 * ((xn * xn) @ iv.T) + (xn @ gi.T) + ck[None, :]
+        k_use = min(topk, lg.shape[1])
+        if k_use < lg.shape[1]:
+            idx = np.argpartition(-lg, kth=k_use - 1, axis=1)[:, :k_use]
+            lgt = np.take_along_axis(lg, idx, axis=1)
+        else:
+            idx = np.broadcast_to(np.arange(k_use, dtype=np.int64)[None, :], lg.shape)
+            lgt = lg.copy()
+        lgt -= lgt.max(1, keepdims=True)
+        tt = np.exp(lgt).astype(np.float64)
+        tt /= tt.sum(1, keepdims=True)
+        e_y = self.encoder.target_embeddings
+        dots = (mod['Mu32'][idx] * e_y[tok_q][:, None, :]).sum(2) + np.float32(1.0)
+        lk = np.maximum(dots, EPS_LINK).astype(np.float64)
+        p = (tt * (self.pi_basis[tok_q][:, None] * lk / mod['Zk'][idx])).sum(1)
+        eff_c = (tt * mod['C'][idx]).sum(1)
+        return p, eff_c
+
+    def _accumulate_cont_view(self, name, X, Y, seed_offset=0, cal_x=None, cal_tok=None):
         entry = self.cont_views[name]
         mod = entry['mod']
         L = self.encoder.target_dim
@@ -446,10 +537,13 @@ class _MultiViewTabularEngine:
                 Uz=np.zeros((k_cur, dx + L), np.float64),
                 Qz=np.zeros((k_cur, dx + L), np.float64),
             )
+            was_fresh = True
         else:
             xn = ((X - mod['mx']) / mod['sx']) * np.float32(1.0 / math.sqrt(dx))
             yr = np.tanh(Y * np.float32(0.25)) * np.float32(1.0 / math.sqrt(L))
             z_all = np.hstack([xn, yr])
+            mod = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in mod.items()}
+            was_fresh = False
 
         # Exact additive sufficient-statistics accumulation over the entire chunk
         iv = (1.0 / mod['v']).astype(np.float32)
@@ -457,12 +551,14 @@ class _MultiViewTabularEngine:
         mass_prior = (mod['C'] + 1.0) / max(float(mod['C'].sum()) + len(mod['C']), 1.0)
         ck = (-0.5 * (mod['g'] ** 2 / mod['v'] + np.log(mod['v'])).sum(1) + np.log(np.maximum(mass_prior, 1e-30))).astype(np.float32)
 
+        best_k = np.empty(len(z_all), dtype=np.int32)
         for st in range(0, len(z_all), 32768):
             zb = z_all[st:st + 32768]
             zb2 = zb * zb
             xb = xn[st:st + 32768]
             yb = Y[st:st + 32768]
             lg = -0.5 * (zb2 @ iv.T) + (zb @ gi.T) + ck[None, :]
+            best_k[st:st + len(zb)] = np.argmax(lg, axis=1)
             lg -= lg.max(1, keepdims=True)
             tb = np.exp(lg)
             tb /= tb.sum(1, keepdims=True)
@@ -473,99 +569,150 @@ class _MultiViewTabularEngine:
             mod['Uz'] += (tb.T @ zb).astype(np.float64)
             mod['Qz'] += (tb.T @ zb2).astype(np.float64)
 
-        # Prune dead concepts (C <= 0.5)
+        # Prune dead concepts (C <= 0.5) while mapping best_k indices cleanly
         alive = mod['C'] > 0.5
         if alive.sum() >= 2 and not alive.all():
+            remap = np.full(len(alive), -1, dtype=np.int32)
+            remap[alive] = np.arange(int(alive.sum()), dtype=np.int32)
+            best_k = remap[best_k]
             for key in ('C', 'Ux', 'Qx', 'Uy', 'Uz', 'Qz'):
                 mod[key] = mod[key][alive]
 
-        # Dynamic Morphogenesis: 1) Merge near-duplicate concepts, 2) Split overloaded high-variance concepts
-        if len(mod['C']) >= 6:
-            mu_tmp = mod['Uy'] / (mod['C'][:, None] + 8.0)
-            mu_nrm = mu_tmp / np.maximum(np.linalg.norm(mu_tmp, axis=1, keepdims=True), 1e-8)
-            gx_tmp = mod['Ux'] / np.maximum(mod['C'][:, None], 1.0)
-            gx_nrm = gx_tmp / np.maximum(np.linalg.norm(gx_tmp, axis=1, keepdims=True), 1e-8)
-            sim = (mu_nrm @ mu_nrm.T) * 0.6 + (gx_nrm @ gx_nrm.T) * 0.4
-            np.fill_diagonal(sim, -1.0)
-            keep_m = np.ones(len(mod['C']), dtype=bool)
-            for i in range(len(mod['C'])):
-                if not keep_m[i]:
-                    continue
-                j = int(np.argmax(sim[i]))
-                if keep_m[j] and sim[i, j] > 0.985:
-                    mod['C'][i] += mod['C'][j]
-                    mod['Ux'][i] += mod['Ux'][j]
-                    mod['Qx'][i] += mod['Qx'][j]
-                    mod['Uy'][i] += mod['Uy'][j]
-                    mod['Uz'][i] += mod['Uz'][j]
-                    mod['Qz'][i] += mod['Qz'][j]
-                    keep_m[j] = False
-                    events['merged'] += 1
-            if not keep_m.all():
+        mod_base = self._finalize_cont_mod({k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in mod.items()})
+        if was_fresh or len(mod['C']) < 6:
+            entry['mod'] = mod_base
+            return events
+
+        # Candidate morphogenesis: 1) Merge truly redundant twins, 2) Data-driven split on real empirical sub-clusters
+        cand_mod = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in mod.items()}
+        mu_tmp = cand_mod['Uy'] / (cand_mod['C'][:, None] + 8.0)
+        mu_nrm = mu_tmp / np.maximum(np.linalg.norm(mu_tmp, axis=1, keepdims=True), 1e-8)
+        gx_tmp = cand_mod['Ux'] / np.maximum(cand_mod['C'][:, None], 1.0)
+        gx_nrm = gx_tmp / np.maximum(np.linalg.norm(gx_tmp, axis=1, keepdims=True), 1e-8)
+        sim = (mu_nrm @ mu_nrm.T) * 0.65 + (gx_nrm @ gx_nrm.T) * 0.35
+        np.fill_diagonal(sim, -1.0)
+        keep_m = np.ones(len(cand_mod['C']), dtype=bool)
+        merged_count = 0
+        for i in range(len(cand_mod['C'])):
+            if not keep_m[i]:
+                continue
+            j = int(np.argmax(sim[i]))
+            if keep_m[j] and sim[i, j] > 0.992:
                 for key in ('C', 'Ux', 'Qx', 'Uy', 'Uz', 'Qz'):
-                    mod[key] = mod[key][keep_m]
+                    cand_mod[key][i] += cand_mod[key][j]
+                best_k[best_k == j] = i
+                keep_m[j] = False
+                merged_count += 1
+        if not keep_m.all():
+            remap = np.full(len(keep_m), -1, dtype=np.int32)
+            remap[keep_m] = np.arange(int(keep_m.sum()), dtype=np.int32)
+            valid_bk = best_k >= 0
+            best_k[valid_bk] = remap[best_k[valid_bk]]
+            for key in ('C', 'Ux', 'Qx', 'Uy', 'Uz', 'Qz'):
+                cand_mod[key] = cand_mod[key][keep_m]
 
-        g_cur, v_cur = centre_variance(mod['C'][:, None], mod['Uz'], mod['Qz'], mod['p_v'][None, :], 1.0, np)
-        v_cur = np.maximum(v_cur, 0.05 * mod['p_v'][None, :])
-
-        mean_c = max(float(mod['C'].mean()), 1.0)
+        g_cur, v_cur = centre_variance(cand_mod['C'][:, None], cand_mod['Uz'], cand_mod['Qz'], cand_mod['p_v'][None, :], 1.0, np)
+        v_cur = np.maximum(v_cur, 0.05 * cand_mod['p_v'][None, :])
+        mean_c = max(float(cand_mod['C'].mean()), 1.0)
         var_score = v_cur.sum(1)
         med_v = float(np.median(var_score))
-        room = k_cap - len(mod['C'])
+        room = k_cap - len(cand_mod['C'])
+        split_count = 0
+
         if room > 0 and len(X) >= 512:
-            cand = np.flatnonzero((mod['C'] > 2.2 * mean_c) & (var_score >= med_v))
-            if len(cand) > 0:
-                cand = cand[np.argsort(-(mod['C'][cand] * var_score[cand]))[:min(room, max(2, len(mod['C']) // 6))]]
+            cand_idx = np.flatnonzero((cand_mod['C'] > 2.4 * mean_c) & (var_score >= 1.2 * med_v))
+            if len(cand_idx) > 0:
+                cand_idx = cand_idx[np.argsort(-(cand_mod['C'][cand_idx] * var_score[cand_idx]))[:min(room, 2)]]
                 new_c, new_ux, new_qx, new_uy, new_uz, new_qz = [], [], [], [], [], []
-                for idx_s in cand:
-                    half_c = 0.5 * mod['C'][idx_s]
-                    mod['C'][idx_s] = half_c
-                    for key in ('Ux', 'Qx', 'Uy', 'Uz', 'Qz'):
-                        mod[key][idx_s] *= 0.5
-                    # Displace daughter centers slightly along highest-variance input axis
+                for idx_s in cand_idx:
+                    rows_k = np.flatnonzero(best_k == idx_s)
+                    if len(rows_k) < 32:
+                        continue
                     axis = int(np.argmax(v_cur[idx_s, :dx]))
-                    delta_x = np.zeros(dx, np.float64)
-                    delta_x[axis] = 0.35 * math.sqrt(float(v_cur[idx_s, axis])) * half_c
-                    delta_z = np.zeros(dx + L, np.float64)
-                    delta_z[axis] = delta_x[axis]
+                    proj = xn[rows_k, axis]
+                    med_p = float(np.median(proj))
+                    m_pos = proj > med_p
+                    if int(m_pos.sum()) < 12 or int((~m_pos).sum()) < 12:
+                        continue
+                    r_pos, r_neg = rows_k[m_pos], rows_k[~m_pos]
+                    y_pos = Y[r_pos].mean(0, dtype=np.float64)
+                    y_neg = Y[r_neg].mean(0, dtype=np.float64)
+                    ny_p = max(float(np.linalg.norm(y_pos)), 1e-8)
+                    ny_n = max(float(np.linalg.norm(y_neg)), 1e-8)
+                    # Only split when the two empirical halves predict genuinely distinct next-token directions!
+                    if float(np.dot(y_pos, y_neg) / (ny_p * ny_n)) > 0.96 or float(np.linalg.norm(y_pos - y_neg)) < 0.05:
+                        continue
 
-                    c2 = half_c
-                    ux2 = mod['Ux'][idx_s].copy() - delta_x
-                    mod['Ux'][idx_s] += delta_x
-                    uz2 = mod['Uz'][idx_s].copy() - delta_z
-                    mod['Uz'][idx_s] += delta_z
-                    qx2 = np.maximum(mod['Qx'][idx_s].copy(), (ux2 ** 2) / max(c2, 1e-6) + 1e-5)
-                    mod['Qx'][idx_s] = np.maximum(mod['Qx'][idx_s], (mod['Ux'][idx_s] ** 2) / max(half_c, 1e-6) + 1e-5)
-                    qz2 = np.maximum(mod['Qz'][idx_s].copy(), (uz2 ** 2) / max(c2, 1e-6) + 1e-5)
-                    mod['Qz'][idx_s] = np.maximum(mod['Qz'][idx_s], (mod['Uz'][idx_s] ** 2) / max(half_c, 1e-6) + 1e-5)
-                    uy2 = mod['Uy'][idx_s].copy()
+                    f_pos = float(len(r_pos)) / float(len(rows_k))
+                    f_neg = 1.0 - f_pos
+                    c_tot = float(cand_mod['C'][idx_s])
+                    c_p, c_n = c_tot * f_pos, c_tot * f_neg
 
-                    new_c.append(c2)
-                    new_ux.append(ux2)
-                    new_qx.append(qx2)
-                    new_uy.append(uy2)
-                    new_uz.append(uz2)
-                    new_qz.append(qz2)
-                    events['split'] += 1
+                    dx_emp = xn[r_pos].mean(0, dtype=np.float64) - xn[r_neg].mean(0, dtype=np.float64)
+                    dy_emp = y_pos - y_neg
+                    dz_emp = z_all[r_pos].mean(0, dtype=np.float64) - z_all[r_neg].mean(0, dtype=np.float64)
 
-                mod['C'] = np.concatenate([mod['C'], np.asarray(new_c)])
-                mod['Ux'] = np.vstack([mod['Ux'], np.vstack(new_ux)])
-                mod['Qx'] = np.vstack([mod['Qx'], np.vstack(new_qx)])
-                mod['Uy'] = np.vstack([mod['Uy'], np.vstack(new_uy)])
-                mod['Uz'] = np.vstack([mod['Uz'], np.vstack(new_uz)])
-                mod['Qz'] = np.vstack([mod['Qz'], np.vstack(new_qz)])
-                g_cur, v_cur = centre_variance(mod['C'][:, None], mod['Uz'], mod['Qz'], mod['p_v'][None, :], 1.0, np)
-                v_cur = np.maximum(v_cur, 0.05 * mod['p_v'][None, :])
+                    mx_p = cand_mod['Ux'][idx_s] / max(c_tot, 1.0)
+                    my_p = cand_mod['Uy'][idx_s] / max(c_tot, 1.0)
+                    mz_p = cand_mod['Uz'][idx_s] / max(c_tot, 1.0)
+                    vx_p = np.maximum(cand_mod['Qx'][idx_s] / max(c_tot, 1.0) - mx_p ** 2, 1e-5)
+                    vz_p = np.maximum(cand_mod['Qz'][idx_s] / max(c_tot, 1.0) - mz_p ** 2, 1e-5)
 
-        mod['g'] = g_cur
-        mod['v'] = v_cur
-        px = np.full((1, dx), 1.0 / dx, np.float64)
-        gx, vx = centre_variance(mod['C'][:, None], mod['Ux'], mod['Qx'], px, 1.0, np)
-        mod['gx'] = gx
-        mod['vx'] = np.maximum(vx, 0.05 * px)
-        mod['Mu32'] = (mod['Uy'] / (mod['C'][:, None] + 8.0)).astype(np.float32)
-        mod['Zk'] = _compute_partition_z(self.encoder.target_embeddings, self.pi_f32, mod['Mu32'], buf=self._ensure_buf())
-        entry['mod'] = mod
+                    # Exact mass & first-moment conservation: Ux_pos + Ux_neg == Ux_parent, Uy_pos + Uy_neg == Uy_parent
+                    mu_x1 = mx_p + f_neg * dx_emp
+                    mu_x2 = mx_p - f_pos * dx_emp
+                    mu_y1 = my_p + f_neg * dy_emp
+                    mu_y2 = my_p - f_pos * dy_emp
+                    mu_z1 = mz_p + f_neg * dz_emp
+                    mu_z2 = mz_p - f_pos * dz_emp
+
+                    vx_sub = np.maximum(vx_p - f_pos * f_neg * (dx_emp ** 2), 0.25 * vx_p)
+                    vz_sub = np.maximum(vz_p - f_pos * f_neg * (dz_emp ** 2), 0.25 * vz_p)
+
+                    cand_mod['C'][idx_s] = c_p
+                    cand_mod['Ux'][idx_s] = c_p * mu_x1
+                    cand_mod['Qx'][idx_s] = c_p * (vx_sub + mu_x1 ** 2)
+                    cand_mod['Uy'][idx_s] = c_p * mu_y1
+                    cand_mod['Uz'][idx_s] = c_p * mu_z1
+                    cand_mod['Qz'][idx_s] = c_p * (vz_sub + mu_z1 ** 2)
+
+                    new_c.append(c_n)
+                    new_ux.append(c_n * mu_x2)
+                    new_qx.append(c_n * (vx_sub + mu_x2 ** 2))
+                    new_uy.append(c_n * mu_y2)
+                    new_uz.append(c_n * mu_z2)
+                    new_qz.append(c_n * (vz_sub + mu_z2 ** 2))
+                    split_count += 1
+
+                if split_count > 0:
+                    cand_mod['C'] = np.concatenate([cand_mod['C'], np.asarray(new_c)])
+                    cand_mod['Ux'] = np.vstack([cand_mod['Ux'], np.vstack(new_ux)])
+                    cand_mod['Qx'] = np.vstack([cand_mod['Qx'], np.vstack(new_qx)])
+                    cand_mod['Uy'] = np.vstack([cand_mod['Uy'], np.vstack(new_uy)])
+                    cand_mod['Uz'] = np.vstack([cand_mod['Uz'], np.vstack(new_uz)])
+                    cand_mod['Qz'] = np.vstack([cand_mod['Qz'], np.vstack(new_qz)])
+
+        if merged_count == 0 and split_count == 0:
+            entry['mod'] = mod_base
+            return events
+
+        cand_mod = self._finalize_cont_mod(cand_mod)
+        # Held-out validation gate: accept structural split/merge only when held-out single-view NLL strictly improves!
+        if cal_x is not None and cal_tok is not None and len(cal_tok) >= 16:
+            p_base, c_base = self._eval_mod_batch(mod_base, cal_x, cal_tok)
+            g_base = c_base / (c_base + 4.0)
+            nll_base = float(-np.log(np.maximum(0.85 * g_base * p_base + (1.0 - 0.85 * g_base) * self.pi[cal_tok], 1e-300)).mean())
+
+            p_cand, c_cand = self._eval_mod_batch(cand_mod, cal_x, cal_tok)
+            g_cand = c_cand / (c_cand + 4.0)
+            nll_cand = float(-np.log(np.maximum(0.85 * g_cand * p_cand + (1.0 - 0.85 * g_cand) * self.pi[cal_tok], 1e-300)).mean())
+            if nll_cand >= nll_base - 5e-4:
+                entry['mod'] = mod_base
+                return events
+
+        entry['mod'] = cand_mod
+        events['merged'] = merged_count
+        events['split'] = split_count
         return events
 
     def _eval_counted_batch(self, order, keys_q, tok_q):
@@ -585,49 +732,28 @@ class _MultiViewTabularEngine:
             e_y = self.encoder.target_embeddings
             dots = (view['Mu32'][ki] * e_y[tok_q[mi]]).sum(1) + np.float32(1.0)
             lk = np.maximum(dots, EPS_LINK).astype(np.float64)
-            p[mi] = self.pi[tok_q[mi]] * lk / view['Zk'][ki]
+            p[mi] = self.pi_basis[tok_q[mi]] * lk / view['Zk'][ki]
             c_hit[mi] = view['C'][ki]
         return p, c_hit
 
     def _eval_cont_batch(self, name, x_q, tok_q, topk=8):
         entry = self.cont_views[name]
-        mod = entry['mod']
-        if not entry['active'] or mod is None or len(mod['C']) == 0:
+        if not entry['active']:
             return self.pi[tok_q].copy(), np.zeros(len(tok_q), dtype=np.float64)
-        xn = ((x_q - mod['mx']) / mod['sx']) * np.float32(1.0 / math.sqrt(mod['dx']))
-        iv = (1.0 / mod['vx']).astype(np.float32)
-        gi = (mod['gx'] * iv).astype(np.float32)
-        ck = (-0.5 * (mod['gx'] ** 2 / mod['vx'] + np.log(mod['vx'])).sum(1)
-              + np.log(np.maximum(mod['C'] / max(mod['C'].sum(), 1e-12), 1e-30))).astype(np.float32)
-        lg = -0.5 * ((xn * xn) @ iv.T) + (xn @ gi.T) + ck[None, :]
-        k_use = min(topk, lg.shape[1])
-        if k_use < lg.shape[1]:
-            idx = np.argpartition(-lg, kth=k_use - 1, axis=1)[:, :k_use]
-            lgt = np.take_along_axis(lg, idx, axis=1)
-        else:
-            idx = np.broadcast_to(np.arange(k_use, dtype=np.int64)[None, :], lg.shape)
-            lgt = lg.copy()
-        lgt -= lgt.max(1, keepdims=True)
-        tt = np.exp(lgt).astype(np.float64)
-        tt /= tt.sum(1, keepdims=True)
-        e_y = self.encoder.target_embeddings
-        dots = (mod['Mu32'][idx] * e_y[tok_q][:, None, :]).sum(2) + np.float32(1.0)
-        lk = np.maximum(dots, EPS_LINK).astype(np.float64)
-        p = (tt * (self.pi[tok_q][:, None] * lk / mod['Zk'][idx])).sum(1)
-        eff_c = (tt * mod['C'][idx]).sum(1)
-        return p, eff_c
+        return self._eval_mod_batch(entry['mod'], x_q, tok_q, topk=topk)
 
-    def _eval_episodic_batch(self, ep_mu, ep_sup, tok_q):
+    def _eval_episodic_batch(self, batch):
+        tok_q = batch['tok']
+        ep_sup = batch['ep_support']
         p = self.pi[tok_q].copy()
         if not self.episodic_active:
             return p, np.zeros(len(tok_q), dtype=np.float64)
         act = np.flatnonzero(ep_sup > 0.0)
         if len(act) > 0:
-            e_y = self.encoder.target_embeddings
-            z_ep = _compute_partition_z(e_y, self.pi_f32, ep_mu[act], buf=self._ensure_buf())
-            dots = (ep_mu[act] * e_y[tok_q[act]]).sum(1) + np.float32(1.0)
-            lk = np.maximum(dots, EPS_LINK).astype(np.float64)
-            p[act] = self.pi[tok_q[act]] * lk / z_ep
+            # Exact episodic copy distribution p_ep(y) = (n_y + kappa * pi_y) / (c + kappa).
+            kap = batch['ep_kappa'][act].astype(np.float64)
+            p[act] = (batch['ep_hit'][act].astype(np.float64) + kap * self.pi[tok_q[act]]) / (
+                batch['ep_count'][act].astype(np.float64) + kap)
         return p, ep_sup.astype(np.float64)
 
     def _slot_probs_and_gates(self, batch):
@@ -651,7 +777,7 @@ class _MultiViewTabularEngine:
                 has_hist = (x_arr[:, -1] > 0.0) if name == 'global' else (np.abs(x_arr[:, :self.encoder.context_dim]).sum(1) > 1e-7)
                 gates[offset] = np.where(has_hist, c_c / (c_c + cont_taus[name]), 0.0)
 
-        p_ep, s_ep = self._eval_episodic_batch(batch['ep_mu'], batch['ep_support'], tok_q)
+        p_ep, s_ep = self._eval_episodic_batch(batch)
         probs.append(p_ep)
         if self.episodic_active:
             gates[7] = s_ep / (s_ep + 1.5)
@@ -659,6 +785,20 @@ class _MultiViewTabularEngine:
         probs.append(self.pi[tok_q].copy())
         gates[8] = 1.0  # Smooth unigram anchor guarantees strictly positive denominator everywhere
         return np.vstack(probs), gates
+
+    def batch_nll(self, batch, kinds=None, state=None):
+        if batch is None or len(batch.get('tok', ())) == 0:
+            return float(math.log(max(self.vocabulary, 2)))
+        if self.encoder is None:
+            return float(math.log(max(self.vocabulary, 2)))
+        p_mat, g_mat = self._slot_probs_and_gates(batch)
+        w = self.alpha[:, None] * g_mat
+        w /= np.maximum(w.sum(0, keepdims=True), 1e-30)
+        lp = np.log(np.maximum((w * p_mat).sum(0), 1e-300))
+        if kinds is not None and state is not None:
+            from .media import error_by_kind
+            state['nll_by_kind'] = error_by_kind(lp, batch['tok'], kinds)
+        return float(-lp.mean())
 
     def _calibrate_meta_model(self, cal_batch):
         if cal_batch is None or len(cal_batch['tok']) < 8:
@@ -700,32 +840,111 @@ class _MultiViewTabularEngine:
         pred_final = np.maximum((w_final * p_mat).sum(0), 1e-300)
         return float(-np.log(pred_final).mean())
 
-    def learn_piece(self, sequences, calibration_sequences=None, progress=None):
+    def _snapshot_readout(self):
+        loc_snap = {}
+        for o, v in self.local_views.items():
+            loc_snap[o] = dict(active=v['active'], keys=v['keys'], C=v['C'], Mu32=v['Mu32'], Zk=v['Zk'])
+        cont_snap = {}
+        for name, st in self.cont_views.items():
+            m = st['mod']
+            cont_snap[name] = dict(
+                active=st['active'],
+                mod=None if m is None else dict(
+                    mx=m['mx'], sx=m['sx'], dx=m['dx'], p_v=m['p_v'], g=m['g'], v=m['v'],
+                    C=m['C'], Ux=m['Ux'], Qx=m['Qx'], Uy=m['Uy'], Uz=m['Uz'], Qz=m['Qz'],
+                    gx=m['gx'], vx=m['vx'], Mu32=m['Mu32'], Zk=m['Zk'],
+                ),
+            )
+        return dict(
+            pi=self.pi.copy(),
+            pi_f32=self.pi_f32.copy(),
+            alpha=self.alpha.copy(),
+            mean_shares=self.mean_shares.copy(),
+            episodic_active=self.episodic_active,
+            local=loc_snap,
+            cont=cont_snap,
+        )
+
+    def _restore_readout(self, snap):
+        """Restore strictly superior validated readout while keeping accumulated underlying counts intact."""
+        self.pi = snap['pi']
+        self.pi_f32 = snap['pi_f32']
+        self.alpha = snap['alpha']
+        self.mean_shares = snap['mean_shares']
+        self.episodic_active = snap['episodic_active']
+        for o, ls in snap['local'].items():
+            # Preserve underlying U/C/keys only if keys match; otherwise keep validated readout arrays
+            self.local_views[o]['active'] = ls['active']
+            if len(self.local_views[o]['keys']) != len(ls['keys']) or not np.array_equal(self.local_views[o]['keys'], ls['keys']):
+                # Keep full accumulated U in a shadow or align Mu32/Zk on current keys where present
+                cur_k = self.local_views[o]['keys']
+                pos = np.searchsorted(ls['keys'], cur_k)
+                hit = (pos < len(ls['keys'])) & (ls['keys'][np.minimum(pos, max(len(ls['keys']) - 1, 0))] == cur_k)
+                if hit.any():
+                    self.local_views[o]['Mu32'][hit] = ls['Mu32'][pos[hit]]
+                    self.local_views[o]['Zk'][hit] = ls['Zk'][pos[hit]]
+            else:
+                self.local_views[o]['Mu32'] = ls['Mu32']
+                self.local_views[o]['Zk'] = ls['Zk']
+        for name, cs in snap['cont'].items():
+            self.cont_views[name]['active'] = cs['active']
+            if cs['mod'] is not None and self.cont_views[name]['mod'] is not None:
+                cur_m = self.cont_views[name]['mod']
+                old_m = cs['mod']
+                if len(cur_m['C']) == len(old_m['C']):
+                    for k_ro in ('gx', 'vx', 'Mu32', 'Zk'):
+                        cur_m[k_ro] = old_m[k_ro]
+                else:
+                    self.cont_views[name]['mod'] = old_m
+
+    def _resolve_cal_batch(self, calibration_sequences, train_seqs):
+        if calibration_sequences is not None:
+            if isinstance(calibration_sequences, dict) and 'tok' in calibration_sequences:
+                return calibration_sequences
+            key = (id(self.encoder), id(calibration_sequences), len(calibration_sequences))
+            if self._cal_batch_key == key and self._cal_batch_cached is not None:
+                return self._cal_batch_cached
+            cal_seqs = [np.asarray(s, np.int64).reshape(-1) for s in calibration_sequences if len(s) >= 2]
+            cb = self.prepare_eval_batch(cal_seqs[:64])
+            self._cal_batch_key = key
+            self._cal_batch_cached = cb
+            return cb
+
+        if self._cal_cache:
+            key = (id(self.encoder), id(self._cal_cache), len(self._cal_cache))
+            if self._cal_batch_key == key and self._cal_batch_cached is not None:
+                return self._cal_batch_cached
+            cb = self.prepare_eval_batch(self._cal_cache[:64])
+            self._cal_batch_key = key
+            self._cal_batch_cached = cb
+            return cb
+
+        cal_source = train_seqs[:max(1, min(8, len(train_seqs)))]
+        return self.prepare_eval_batch(cal_source)
+
+    def learn_piece(self, sequences, calibration_sequences=None, progress=None, space_sequences=None):
         clean_seqs = [np.asarray(s, np.int64).reshape(-1) for s in sequences if len(s) >= 2]
         if not clean_seqs:
             return self
 
-        # Hold out a tiny disjoint calibration slice when no external calibration_sequences are given
-        if calibration_sequences is not None:
-            cal_seqs = [np.asarray(s, np.int64).reshape(-1) for s in calibration_sequences if len(s) >= 2]
-            train_seqs = clean_seqs
-        elif not self._cal_cache and len(clean_seqs) >= 32:
+        if calibration_sequences is None and not self._cal_cache and len(clean_seqs) >= 32:
             n_cal = max(2, min(len(clean_seqs) // 16, 32))
             cal_idx = set(np.linspace(0, len(clean_seqs) - 1, n_cal).round().astype(int).tolist())
-            cal_seqs = [s for i, s in enumerate(clean_seqs) if i in cal_idx]
+            self._cal_cache = [s for i, s in enumerate(clean_seqs) if i in cal_idx]
             train_seqs = [s for i, s in enumerate(clean_seqs) if i not in cal_idx]
-            self._cal_cache = cal_seqs
         else:
             train_seqs = clean_seqs
-            cal_seqs = self._cal_cache
 
         if self.encoder is None:
-            self._initialize_space(train_seqs)
+            init_source = [np.asarray(s, np.int64).reshape(-1) for s in space_sequences if len(s) >= 2] if space_sequences else train_seqs
+            self._initialize_space(init_source if init_source else train_seqs)
 
-        old_pi = self.pi.copy()
+        cal_batch = self._resolve_cal_batch(calibration_sequences, train_seqs)
+        has_disjoint_cal = (calibration_sequences is not None or bool(self._cal_cache)) and cal_batch is not None and len(cal_batch['tok']) >= 32
+        prev_cal_nll = self.batch_nll(cal_batch) if (self.steps_seen >= 1 and has_disjoint_cal) else None
+        prev_snap = self._snapshot_readout() if prev_cal_nll is not None else None
+
         self._update_unigram(train_seqs)
-        pi_drift = float(np.abs(self.pi - old_pi).sum())
-        force_z = (self._z_pi_ref is None) or (float(np.abs(self.pi - self._z_pi_ref).sum()) > 0.02)
 
         batch = self._encode_batch(train_seqs, progress=progress)
         if batch is None:
@@ -739,19 +958,24 @@ class _MultiViewTabularEngine:
         split_tot, merge_tot = 0, 0
 
         # 1. Local exact views + autonomous local-order discovery
-        self._accumulate_counted_view(1, batch['local_keys'][0], batch['Y'], force_z=force_z)
+        self._accumulate_counted_view(1, batch['local_keys'][0], batch['Y'])
         for order, min_unique in ((2, 4), (3, 8)):
-            self._accumulate_counted_view(order, batch['local_keys'][order - 1], batch['Y'], force_z=force_z)
+            self._accumulate_counted_view(order, batch['local_keys'][order - 1], batch['Y'])
             if len(self.local_views[order]['keys']) >= min_unique:
                 self.local_views[order]['active'] = True
 
-        # 2. Emergent temporal horizons discovered from document length structure (not hardcoded!)
+        # 2. Emergent temporal horizons discovered from document length structure + validation-gated morphogenesis
         horizon_thresholds = (('ema_8', 6.0), ('ema_64', 24.0), ('ema_256', 160.0), ('global', 8.0))
         for s_idx, (h_name, min_len) in enumerate(horizon_thresholds):
             if self.doc_p90 >= min_len and len(batch['tok']) >= 64:
                 self.cont_views[h_name]['active'] = True
                 x_h = batch['global_x'] if h_name == 'global' else batch['ema'][int(h_name.split('_')[1])]
-                ev = self._accumulate_cont_view(h_name, x_h, batch['Y'], seed_offset=s_idx, force_z=force_z)
+                cal_xh = None
+                cal_tok = None
+                if cal_batch is not None:
+                    cal_xh = cal_batch['global_x'] if h_name == 'global' else cal_batch['ema'][int(h_name.split('_')[1])]
+                    cal_tok = cal_batch['tok']
+                ev = self._accumulate_cont_view(h_name, x_h, batch['Y'], seed_offset=s_idx, cal_x=cal_xh, cal_tok=cal_tok)
                 split_tot += ev['split']
                 merge_tot += ev['merged']
                 if progress is not None:
@@ -763,13 +987,16 @@ class _MultiViewTabularEngine:
         if ep_rate >= 0.005:
             self.episodic_active = True
 
-        if force_z or pi_drift > 0.02:
-            self._z_pi_ref = self.pi.copy()
-
-        # 4. Calibrate Meta-Model weights on held-out transitions
-        cal_source = cal_seqs if cal_seqs else train_seqs[:max(1, min(8, len(train_seqs)))]
-        cal_batch = self._encode_batch(cal_source[:64])
+        # 4. Calibrate Meta-Model weights on held-out transitions + monotonic calibration safeguard
         cal_nll = self._calibrate_meta_model(cal_batch)
+        if prev_cal_nll is not None and cal_nll is not None and cal_nll > prev_cal_nll + 1e-6:
+            # Retain strictly better validated readout while keeping underlying sufficient statistics accumulated!
+            self._restore_readout(prev_snap)
+            cal_nll = self._calibrate_meta_model(cal_batch)
+            if cal_nll is not None and cal_nll > prev_cal_nll + 1e-6:
+                self.alpha = prev_snap['alpha']
+                self.mean_shares = prev_snap['mean_shares']
+                cal_nll = prev_cal_nll
 
         now_active = self.active_view_names()
         new_views = [v for v in now_active if v not in prev_active]
@@ -809,6 +1036,9 @@ class _MultiViewTabularEngine:
             global_x=views['global_x'][src_pos],
             ep_mu=views['ep_mu'][src_pos],
             ep_support=views['ep_support'][src_pos],
+            ep_hit=views['ep_hit'][src_pos],
+            ep_count=views['ep_count'][src_pos],
+            ep_kappa=views['ep_kappa'][src_pos],
             tok=tok_q,
         )
         p_mat, g_mat = self._slot_probs_and_gates(sub_batch)
@@ -873,22 +1103,32 @@ class _MultiViewTabularEngine:
                     slot_comp[offset].append((float(weight_k), r_idx))
 
         ep_sup = float(snap['ep_support'])
-        if self.episodic_active and ep_sup > 0.0:
+        ep_follow = snap.get('ep_follow')
+        if self.episodic_active and ep_sup > 0.0 and ep_follow:
             gates[7] = ep_sup / (ep_sup + 1.5)
-            ep_mu = snap['ep_mu']
-            z_ep = float(_compute_partition_z(e_y, self.pi_f32, ep_mu[None, :], buf=self._ensure_buf())[0])
-            r_idx = len(mu_rows)
-            mu_rows.append(ep_mu)
-            z_rows.append(z_ep)
-            slot_comp[7].append((1.0, r_idx))
 
         gates[8] = 1.0
         w_slots = self.alpha * gates
         w_slots /= max(float(w_slots.sum()), 1e-30)
 
+        # Exact episodic copy component: w_ep * (n_v + kappa * pi_v) / (c + kappa).
+        ep_part = None
+        w_ep = float(w_slots[7]) if gates[7] > 0.0 else 0.0
+        if w_ep > 0.0:
+            kap = float(snap.get('ep_kappa', 1.0))
+            den = float(snap.get('ep_count', 0.0)) + kap
+            ep_part = (w_ep * kap / den) * self.pi
+            f_idx = np.fromiter(ep_follow.keys(), dtype=np.int64, count=len(ep_follow))
+            f_cnt = np.fromiter(ep_follow.values(), dtype=np.float64, count=len(ep_follow))
+            np.add.at(ep_part, f_idx, w_ep * f_cnt / den)
+
         # Combine coefficients per mu_row so we compute ONE single matrix-vector product over V!
         if not mu_rows:
-            probs = self.pi.copy()
+            probs = self.pi.copy() * (1.0 - w_ep)
+            if ep_part is not None:
+                probs = probs + ep_part
+            probs = np.maximum(probs, 1e-300)
+            probs /= probs.sum()
         else:
             coeff = np.zeros(len(mu_rows), dtype=np.float64)
             used_slot_mass = 0.0
@@ -898,13 +1138,15 @@ class _MultiViewTabularEngine:
                     used_slot_mass += ws
                     for wk, r_i in comps:
                         coeff[r_i] += ws * wk / z_rows[r_i]
-            backoff_mass = max(0.0, 1.0 - used_slot_mass)
+            backoff_mass = max(0.0, 1.0 - used_slot_mass - w_ep)
             mat_mu = np.vstack(mu_rows).astype(np.float32)  # M_act x L
             dots = e_y @ mat_mu.T                           # V x M_act
             dots += np.float32(1.0)
             np.maximum(dots, EPS_LINK, out=dots)
-            ratio = (dots @ coeff.astype(np.float32)).astype(np.float64) + backoff_mass
-            probs = self.pi * np.maximum(ratio, 1e-30)
+            sem_part = self.pi_basis * np.maximum((dots @ coeff.astype(np.float32)).astype(np.float64), 0.0)
+            if ep_part is not None:
+                sem_part = sem_part + ep_part
+            probs = np.maximum(sem_part + backoff_mass * self.pi, 1e-300)
             probs /= probs.sum()
 
         temp = float(temperature or 1.0)
@@ -965,7 +1207,7 @@ class _MultiViewTabularEngine:
     def top_predicted_tokens(self, mu_vec, top=3):
         e_y = self.encoder.target_embeddings
         dots = (e_y @ np.asarray(mu_vec, np.float32)) + np.float32(1.0)
-        scores = self.pi * np.maximum(dots, EPS_LINK).astype(np.float64)
+        scores = self.pi_basis * np.maximum(dots, EPS_LINK).astype(np.float64)
         k = min(int(top), len(scores))
         idx = np.argpartition(-scores, kth=k - 1)[:k]
         idx = idx[np.argsort(-scores[idx])]
@@ -1077,6 +1319,9 @@ class _MultiViewTabularEngine:
                 global_x=views['global_x'][src_i],
                 ep_mu=views['ep_mu'][src_i],
                 ep_support=float(views['ep_support'][src_i]),
+                ep_count=float(views['ep_count'][src_i]),
+                ep_kappa=float(views['ep_kappa'][src_i]),
+                ep_follow=views['ep_follow'][src_i],
             )
             dist = self.distribution_from_snap(snap, temperature=1.0)
             top3 = np.argsort(-dist)[:3]
@@ -1149,6 +1394,7 @@ class _MultiViewTabularEngine:
             'tabular_multiview.meta': meta_bytes,
             'token_counts': self.token_counts,
             'pi': self.pi,
+            'pi_basis': self.pi_basis,
             'alpha': self.alpha,
             'mean_shares': self.mean_shares,
         }
@@ -1191,7 +1437,8 @@ class _MultiViewTabularEngine:
         eng.token_counts = np.asarray(tensors['token_counts'], np.float64).copy()
         eng.pi = np.asarray(tensors['pi'], np.float64).copy()
         eng.pi_f32 = eng.pi.astype(np.float32)
-        eng._z_pi_ref = eng.pi.copy()
+        eng.pi_basis = np.asarray(tensors.get('pi_basis', eng.pi), np.float64).copy()
+        eng.pi_basis_f32 = eng.pi_basis.astype(np.float32)
         eng.alpha = np.asarray(tensors['alpha'], np.float64).copy()
         eng.mean_shares = np.asarray(tensors['mean_shares'], np.float64).copy()
 
@@ -1207,10 +1454,10 @@ class _MultiViewTabularEngine:
                 eos=eng.eos,
                 episodic=True,
             )
-            L_act = eng.encoder.target_dim
+            eng.max_e_norm = float(np.linalg.norm(eng.encoder.target_embeddings, axis=1).max())
             base_cap = max(64, eng.max_concepts)
-            caps = {1: min(max(eng.vocabulary, base_cap), max(base_cap * 4, 16384)),
-                    2: max(base_cap * 3, 12288), 3: max(base_cap * 2, 8192)}
+            caps = {1: max(eng.vocabulary, base_cap * 4, 16384),
+                    2: max(base_cap * 8, 32768), 3: max(base_cap * 4, 16384)}
             kappas = {1: 3.5, 2: 3.0, 3: 3.0}
             taus = {1: 2.0, 2: 5.0, 3: 6.0}
             mins = {1: 1, 2: 2, 3: 3}
@@ -1343,7 +1590,17 @@ class TabularNextTokenModel:
                 progress(dict(phase='update', rows=start, total=len(frame)))
         return model
 
-    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None):
+    def prepare_eval_batch(self, sequences, limit=None):
+        if self._engine is not None:
+            return self._engine.prepare_eval_batch(sequences, limit=limit)
+        return None
+
+    def eval_batch_nll(self, batch, kinds=None, state=None):
+        if self._engine is not None and batch is not None:
+            return self._engine.batch_nll(batch, kinds=kinds, state=state)
+        return float(math.log(max(self.vocabulary, 2)))
+
+    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
         if self._engine is not None:
             seqs = sequences
             if max_rows:
@@ -1357,7 +1614,9 @@ class TabularNextTokenModel:
                         take = max(2, int(round(int(max_rows) * (len(s) - 1) / total)) + 1)
                         trimmed.append(np.asarray(s, np.int64)[:min(len(s), take)])
                     seqs = trimmed
-            self._engine.learn_piece(seqs, calibration_sequences=calibration_sequences, progress=progress)
+            self._engine.learn_piece(
+                seqs, calibration_sequences=calibration_sequences, progress=progress, space_sequences=space_sequences,
+            )
             if self._engine.encoder is not None:
                 self.encoder = self._engine.encoder
             self._clear_reports()
@@ -1807,7 +2066,7 @@ class TabularNextTokenModel:
 
 
 def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None,
-                             progress=None, calibration_sequences=None, **options):
+                             progress=None, calibration_sequences=None, space_sequences=None, **options):
     """Train the unified multi-view tabular next-token model on ``sequences``."""
     options = dict(options)
     # Strip legacy WindowFeatureEncoder-only arguments when running unified multiview mode unless semantic=False
@@ -1817,7 +2076,10 @@ def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True,
         model = TabularNextTokenModel(
             vocabulary, semantic=True, embed_dim=embed_dim, multiview=True, **options,
         )
-        model.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
+        model.fit(
+            sequences, max_rows=max_rows, progress=progress,
+            calibration_sequences=calibration_sequences, space_sequences=space_sequences,
+        )
         return model
 
     from .unified_concept_lm import build_token_space

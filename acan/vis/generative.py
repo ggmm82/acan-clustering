@@ -60,9 +60,37 @@ def _trace_segments(points, max_gap=1.05):
     return xs, ys
 
 
-def inside_figure(trace, uirevision=None):
+def _normalize_trace(trace, job=None):
+    """Normalize ``network_trace`` entries to ``[step_float, nll, ...]`` sequences."""
+    if not trace:
+        return []
+    piece = 0
+    if isinstance(job, dict):
+        cfg = job.get('config') or {}
+        prog = job.get('progress') or {}
+        from acan.lm.queue_options import piece_tokens
+        piece = int(piece_tokens(cfg, prog.get('budget_bytes')) or 0)
+        if cfg.get('architecture') == 'tabular-next':
+            piece = min(piece or 200_000, int(cfg.get('tabular_step_rows') or 200_000))
+    piece = max(piece, 1)
+    cleaned = []
+    for item in trace:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            x, y = item[0], item[1]
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and math.isfinite(x) and math.isfinite(y):
+                cleaned.append(list(item))
+        elif isinstance(item, dict) and item.get('nll') is not None:
+            y = float(item['nll'])
+            x = float(item['step']) if item.get('step') is not None else float(item.get('tokens') or 0) / float(piece)
+            if math.isfinite(x) and math.isfinite(y):
+                cleaned.append([x, y])
+    return cleaned
+
+
+def inside_figure(trace, uirevision=None, job=None):
     """The last step learned, opened up: its real-time validation NLL as the network reads the piece across
     sequential sub-blocks from 0% to 100%."""
+    trace = _normalize_trace(trace, job=job)
     if not trace:
         return None
     base_points = [point for point in trace if len(point) == 2]
@@ -717,9 +745,9 @@ def register(app):
                 job = backend(workspace, f'/jobs/{selected}/view')
             except ValueError:
                 pass
-        trace = ((job or {}).get('progress') or {}).get('network_trace') or []
+        trace = _normalize_trace(((job or {}).get('progress') or {}).get('network_trace') or [], job=job)
         step = math.floor(max(point[0] for point in trace) - 1e-9) if trace else 0
-        figure = inside_figure(trace, uirevision=f'inside:{selected}:{step}')
+        figure = inside_figure(trace, uirevision=f'inside:{selected}:{step}', job=job)
         return (figure, {'display': 'block'}) if figure is not None else (go.Figure(), {'display': 'none'})
 
     @app.callback(Output('lm-progress','children'), Output('lm-loss','figure'),
@@ -743,12 +771,12 @@ def register(app):
             try:history=backend(workspace,f'/jobs/{selected}/history?start={max(0,int(history_start or 0))}&end={max(0,int(history_start or 0))+499}&limit=500&plot=1')['rows']
             except ValueError as exc:history=[];history_error=str(exc)
         for key, label in [('training_nll', 'prossimo pezzo'), ('validation_nll', 'validazione')]:
-            rows = [row for row in history if key in row]
+            rows = [row for row in history if row.get(key) is not None]
             # the next piece is a different text each time: its points are not a path, so no line joins them
             mode = 'markers' if key == 'training_nll' else 'lines+markers'
             figure.add_scatter(x=[row['step'] for row in rows], y=[row[key] for row in rows], mode=mode,
                                name=f'Concetti · {label}', **({'marker': dict(size=5, opacity=.6)} if mode == 'markers' else {}))
-        trace = metrics.get('network_trace') or []
+        trace = _normalize_trace(metrics.get('network_trace') or [], job=job)
         points = [point for point in trace if len(point) <= 2 or point[2] is None]
         if points:                                              # the network inside the steps; the races are in «Dentro il passo»
             xs, ys = _trace_segments(points)
