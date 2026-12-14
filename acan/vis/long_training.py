@@ -490,7 +490,7 @@ def context_panel(shape, config):
 
 
 def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
-    """Real-time tiles for the unified multi-view tabular next-token model + Meta-Model."""
+    """Real-time tiles for the unified ConceptModel tabular next-token language model."""
     step, total = int(progress.get('step') or 0), int(config.get('total_steps') or 0)
     ready = bool(reading(progress))
     piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
@@ -513,9 +513,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     perplexity = math.exp(shown_nll) if shown_nll is not None and shown_nll < 700 else None
     shape = (network_live.get('network') if network_live and network_live.get('network') else None) or progress.get('network') or {}
     size = shape.get('bytes') or progress.get('statistics_bytes')
-    view_names = shape.get('view_names') or progress.get('view_names') or []
-    view_shares = shape.get('view_shares') or progress.get('layer_gates') or []
+    layer_gates = progress.get('layer_gates') or []
     c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
+    c_used = progress.get('concepts_used') or []
     target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
     table_cols = shape.get('table_columns')
 
@@ -549,13 +549,21 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
                 if live_nll is not None else 'NLL di validazione')
     err_note += (f' · prima di leggere {before:.3f}' if before is not None else '') + _by_kind(progress.get('nll_by_kind'))
 
-    views_val = f"{len(view_names)} {'vista' if len(view_names) == 1 else 'viste'}" if view_names else 'in scoperta'
-    views_note = ' · '.join(view_names) if view_names else 'da locale a prefisso intero + episodica, scoperte dai dati'
-    shares_val = ' · '.join(f'{w:.0%}' for w in view_shares[:6]) if view_shares else '—'
-    shares_note = 'quote medie certezza-pesate del Meta-Modello per vista attiva'
+    n_layers = len(c_levels)
+    layers_val = f"{n_layers} {'strato' if n_layers == 1 else 'strati'}" if n_layers else 'in scoperta'
+    layers_note = (
+        'concetti per livello: ' + ' → '.join(f'{c:,}' for c in c_levels)
+        + (f" · copertura {' · '.join(f'{g:.2f}' for g in layer_gates)}" if layer_gates else '')
+    ) if c_levels else 'livello generale + livelli residui scoperti dai dati (paired 1-SE)'
+    used_val = (
+        ' · '.join(f'{u:.0f}/{c}' for u, c in zip(c_used, c_levels))
+        if c_used and len(c_used) == len(c_levels)
+        else (f'{sum(c_levels):,}' if c_levels else '—')
+    )
+    used_note = 'concetti attivi per livello nel grafo DAG multi-genitore'
     concepts_val = f'{sum(c_levels):,}' if c_levels else '—'
-    concepts_note = ('per vista: ' + ' · '.join(f'{c:,}' for c in c_levels)) if c_levels else 'crescono e si fondono dinamicamente con i dati'
-    col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne totali" if table_cols else '')
+    concepts_note = 'split conservativi e fusioni su statistiche sufficienti additive'
+    col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
@@ -565,8 +573,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         _tile('Errore su testo mai visto', '—' if shown_nll is None else f'{shown_nll:.3f}', err_note),
         _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
               'fra quanti token esita sul testo mai visto' + (f' · iniziale {math.exp(before):,.0f}' if before is not None and before < 700 else '')),
-        _tile('Punti di vista attivi', views_val, views_note),
-        _tile('Meta-Modello (pesi viste)', shares_val, shares_note),
+        _tile('Strati del grafo', layers_val, layers_note),
+        _tile('Concetti attivi', used_val, used_note),
         _tile('Concetti tabellari', concepts_val, concepts_note),
         _tile('Dimensione e tabella', _bytes(size) if size else '—',
               col_note + (f' · checkpoint {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
@@ -692,41 +700,44 @@ def _tabular_footprint_view(item):
                 if live.get('phase') == 'network' and ('done' in live) else 0.0)
     remaining = max(0.0, total - min(float(total), step + sub_part)) * piece / speed if speed and total else None
     shape = (live.get('network') if live.get('phase') == 'network' and live.get('network') else None) or progress.get('network') or {}
-    view_names = shape.get('view_names') or progress.get('view_names') or []
-    view_shares = shape.get('view_shares') or progress.get('layer_gates') or []
+    horizons = shape.get('horizon_names') or progress.get('horizon_names') or []
+    layer_gates = progress.get('layer_gates') or []
     c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
     target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
     table_cols = shape.get('table_columns')
     size = shape.get('bytes') or progress.get('statistics_bytes')
     number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
 
-    view_summary = (
-        ', '.join(f"{nm} ({sh:.1%})" for nm, sh in zip(view_names, view_shares))
-        if view_names and len(view_names) == len(view_shares)
-        else (', '.join(view_names) if view_names else 'in scoperta automatica dal primo brano')
-    )
+    horizons_txt = ', '.join(horizons) if horizons else 'lag locali, tracce esponenziali pesate per salienza, prefisso intero e indizi episodici'
+    levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
+    gates_txt = ' · '.join(f'{g:.2f}' for g in layer_gates) if layer_gates else '—'
+
     panel = html.Div([
-        html.H6('Come codifica il passato: tabella multi-vista e Meta-Modello', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti', className='mt-3 mb-1'),
         html.Ul([
-            html.Li([html.B('Una riga per posizione: '),
-                     f"le ultime L = {target_dim} colonne rappresentano il vettore semantico ortonormale in L²(π) del prossimo token da predire"
-                     + (f" (su {table_cols:,} colonne complessive della riga)." if table_cols else '.')]),
-            html.Li([html.B('Punti di vista causali attivi: '), f"{view_summary}."]),
-            html.Li([html.B('Meta-Modello («modello di modelli»): '),
-                     'ogni vista apprende concetti tabellari additivi sul proprio orizzonte (locale esatto, tracce temporali pesate per salienza, '
-                     'prefisso globale illimitato e recupero episodico nel prefisso) e il Meta-Modello li fonde in base all’affidabilità '
-                     'appresa e alla certezza campionaria di ciascun concetto nella posizione corrente.']),
+            html.Li([html.B('Codifica tabellare causale: '),
+                     f"una riga per ogni posizione del testo, con colonne predittive causali ({horizons_txt}) e ultime L = {target_dim} colonne "
+                     f"pari al vettore semantico ortonormale in L²(π) del prossimo token"
+                     + (f" ({table_cols:,} colonne complessive per riga)." if table_cols else '.')]),
+            html.Li([html.B('Grafo gerarchico multi-strato (DAG multi-genitore): '),
+                     'lo stesso motore tabellare scopre un primo livello di concetti generali e aggiunge incrementalmente livelli residui '
+                     'sullo scarto non spiegato dallo strato precedente, con divisioni conservative delle statistiche sufficienti e fusioni '
+                     'per ridondanza validate fuori campione (criterio paired 1-SE).']),
+            html.Li([html.B('Catena di lettura probabilistica unica: '),
+                     'ogni livello affina la distribuzione su gruppi lessicali, proiezione semantica target e token, seguita dalle tabelle '
+                     'additive condizionate dei predecessori discreti e dalla memoria episodica esatta del documento.']),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'unificazione tabellare-generativa multi-vista con Meta-Modello pesato per certezza e decodifica canonica in L²(π)'),
+            ('Architettura', 'unificazione tabellare-generativa su grafo gerarchico a concetti con livelli residui incrementali'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
-            ('Colonne target semantiche (L)', f"{target_dim}" + (f" (tabella completa: {table_cols:,} colonne per riga)" if table_cols else '')),
-            ('Viste causali attive', view_summary),
-            ('Concetti per vista', ' · '.join(f'{c:,}' for c in c_levels) if c_levels else '—'),
-            ('Concetti totali', f'{sum(c_levels):,}' if c_levels else '—'),
+            ('Colonne target semantiche (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
+            ('Blocchi causali della riga', horizons_txt),
+            ('Concetti per livello', levels_txt),
+            ('Copertura entropica livelli', gates_txt),
+            ('Concetti totali nel grafo', f'{sum(c_levels):,}' if c_levels else '—'),
             ('Dimensione checkpoint', _bytes(size) if size else '—'),
         ]),
         ('Avanzamento e velocità', [
@@ -744,7 +755,7 @@ def _tabular_footprint_view(item):
             ('Migliore finora', number(progress.get('best_validation_nll'))),
             ('Prima di leggere il testo', number(progress.get('baseline_nll'))),
         ]),
-        *([('Evoluzione dinamica (viste e concetti)', [
+        *([('Morfogenesi incrementale del grafo (livelli e concetti)', [
             (f"A {ev['tokens']:,} token", _adaptation_summary(ev)) for ev in (progress.get('network_races') or [])
         ])] if progress.get('network_races') else []),
         ('Memoria e disco', [
@@ -761,7 +772,7 @@ def _tabular_footprint_view(item):
     tables = [html.Div([html.H6(title, className='mt-2'),
                         dbc.Table(html.Tbody([html.Tr([html.Td(k), html.Td(v)]) for k, v in vals]), size='sm', bordered=True)])
               for title, vals in rows]
-    details = folded('Tutti i dettagli: viste, colonne semantiche, concetti, qualità, memoria e disco',
+    details = folded('Tutti i dettagli: livelli del grafo, colonne causali, concetti, qualità, memoria e disco',
                      [dbc.Row([dbc.Col(t, md=6) for t in tables])], 'lm-long-details')
     return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')), panel, details])
 
@@ -1180,37 +1191,37 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='Tabellare multi-vista unificato (Meta-Modello per nuovi progetti)', value='tabular-next')]),
-             html.Small("Ogni posizione del testo diventa una riga tabellare in cui le ultime L colonne sono il vettore semantico in L²(π) del prossimo token, "
-                        "predetto da più punti di vista causali (locale, scale intermedie, prefisso intero ed episodico) fusi da un Meta-Modello dinamico.", className='text-muted d-block mb-2'),
+                          options=[dict(label='Tabellare unificato a grafo di concetti (codifica causale + livelli residui incrementali)', value='tabular-next')]),
+             html.Small("Ogni posizione del testo diventa una riga tabellare causale le cui ultime L colonne contengono il vettore semantico in L²(π) del prossimo token, "
+                        "appresa direttamente dallo stesso grafo gerarchico multi-strato di concetti generali e residui del motore tabellare.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Un passo elabora un pezzo di testo suddiviso in sotto-blocchi sequenziali, accumulando statistiche sufficienti estensive additive e scoprendo viste e concetti dai dati. "
+             html.Small("Un passo elabora un pezzo di testo suddiviso in sotto-blocchi sequenziali, accumulando statistiche sufficienti estensive additive e scoprendo concetti e livelli residui dai dati. "
                         "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
-                 dict(label='Automatico (consigliato): viste, concetti e rango semantico adattati dai dati e dalla RAM', value='auto'),
+                 dict(label='Automatico (consigliato): livelli residui, concetti e rango semantico adattati dai dati e dalla RAM', value='auto'),
                  dict(label='Prova rapida: 100k token in tutto, un passo, verifica immediata', value='quick'),
                  dict(label='Corpus intero: tutti i token, passi da 200k', value='full'),
                  dict(label='Personalizzato: mostra i parametri avanzati', value='custom')]),
-             html.Small('In modalità Automatico il numero di orizzonti temporali, i concetti per vista e la larghezza semantica L emergono dinamicamente dal testo.', className='text-muted d-block mb-2'),
+             html.Small('In modalità Automatico il numero di livelli residui, i concetti per strato e la larghezza semantica L emergono dinamicamente dal testo.', className='text-muted d-block mb-2'),
              html.Div([
                  dbc.Row([
                      dbc.Col([dbc.Label('Contesto documento (token)'),
                               dbc.Input(id='lm-long-tabular-context', type='number', value=1_048_576, min=1),
-                              html.Small('Massima lunghezza di un singolo documento tra due EOS; la vista globale legge l’intero prefisso in O(1).', className='text-muted d-block')], md=4),
+                              html.Small('Massima lunghezza di un singolo documento tra due EOS; le colonne di prefisso leggono l’intero documento in O(1).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Base rango semantico L'),
                               dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
-                              html.Small('Soglia inferiore per le ultime L colonne semantiche (in automatico scala fino a 192 su 32k token).', className='text-muted d-block')], md=4),
+                              html.Small('Numero delle ultime L colonne semantiche target in L²(π).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Risoluzione ausiliaria'),
                               dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
-                              html.Small('Parametro mantenuto per compatibilità con le viste a finestra esplicita.', className='text-muted d-block')], md=4),
+                              html.Small('Parametro mantenuto per compatibilità con le tabelle a finestra esplicita.', className='text-muted d-block')], md=4),
                  ], className='mb-2'),
                  dbc.Row([
-                     dbc.Col([dbc.Label('Scala concetti per vista'),
+                     dbc.Col([dbc.Label('Capacità concetti del grafo'),
                               dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2),
-                              html.Small('Scala di capacità per la crescita e fusione dinamica dei concetti nelle viste.', className='text-muted d-block')], md=3),
+                              html.Small('Tetto complessivo per la crescita e fusione incrementale dei concetti nei livelli del grafo.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
                               dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0),
                               html.Small('Token usati in totale; 0 = intero corpus letto passo dopo passo.', className='text-muted d-block')], md=3),

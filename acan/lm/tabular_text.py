@@ -5,14 +5,14 @@ This module provides two levels of sequence-to-table encoding:
 1. Whole-sequence & fixed-window prefix encoders (:class:`TextFeatureEncoder`,
    :class:`TextTabularClassifier`, :class:`WindowFeatureEncoder`) for classification and explicit
    small-vocabulary tabular baselines.
-2. Multi-view causal next-token tabular encoding (:func:`build_canonical_semantic_space`,
-   :class:`MultiViewTabularEncoder`): converts a sequence ``(w_0, ..., w_{T-1})`` of *any* length
-   into a table with one row per position ``t`` whose **last ``L`` columns** are the canonical
-   ``L^2(pi)``-orthonormal semantic vector ``Y_t = e_{w_{t+1}}`` of the next token to predict, and
-   whose preceding column blocks represent ``w_{0:t}`` across multiple causal viewpoints — from
-   exact local order (``h = 1, 2, 3``), through salience-gated dyadic temporal horizons
-   (``h = 8, 32, 128, ...``), up to the unbounded whole prefix (``h = inf``) and a causal episodic
-   prefix retrieval vector in ``R^L`` — with ``O(1)`` streaming state per token.
+2. Causal next-token tabular encoding (:func:`build_canonical_semantic_space`,
+   :class:`MultiViewTabularEncoder` / :class:`CausalTabularTextEncoder`): converts a sequence
+   ``(w_0, ..., w_{T-1})`` of *any* length into a single causal table with one row per position ``t``
+   whose **last ``L`` columns** are the canonical ``L^2(pi)``-orthonormal semantic vector
+   ``Y_t = e_{w_{t+1}}`` of the next token to predict, and whose preceding predictor columns encode
+   ``w_{0:t}`` across local lags, salience-gated temporal traces, the unbounded whole prefix, and
+   per-document episodic cues — with ``O(1)`` streaming state per token, ready for hierarchical
+   concept discovery in :class:`acan.core.concepts.ConceptModel`.
 """
 
 from __future__ import annotations
@@ -62,8 +62,11 @@ def _canonical_sign_columns(matrix):
 def token_salience_gates(pi, eos=0):
     """Information-theoretic salience gate ``g(v) in [0.05, 1]`` from unigram ``pi`` (``0`` on ``eos``)."""
     pi = np.asarray(pi, np.float64)
-    info = -np.log(np.clip(pi, 1e-12, 1.0))
-    lo = float(np.percentile(info, 5)) if len(info) else 0.0
+    valid = pi.copy()
+    if 0 <= int(eos) < len(valid) and len(valid) > 1:
+        valid[int(eos)] = valid.max()
+    info = -np.log(np.clip(valid, 1e-12, 1.0))
+    lo = float(np.min(info)) if len(info) else 0.0
     hi = float(np.percentile(info, 95)) if len(info) else 1.0
     span = max(hi - lo, 1e-6)
     gates = np.clip(0.05 + 0.95 * (info - lo) / span, 0.05, 1.0).astype(np.float32)
@@ -296,6 +299,26 @@ class MultiViewTabularEncoder:
         return len(self._names)
 
     @property
+    def immediate_width(self):
+        return self.max_local_order * self.context_dim + max(0, self.max_local_order - 1)
+
+    @property
+    def compact_feature_names(self):
+        names = []
+        for lag in range(self.max_local_order):
+            names += [f'local_lag{lag}_{j}' for j in range(self.context_dim)]
+        names += [f'local_mask_{lag}' for lag in range(1, self.max_local_order)]
+        for h in self.ema_horizons:
+            names += [f'ema_{h}_{j}' for j in range(self.context_dim)]
+        names += [f'global_prefix_{j}' for j in range(self.context_dim)]
+        names.append('log_prefix_length')
+        return names
+
+    @property
+    def compact_width(self):
+        return self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
+
+    @property
     def view_slices(self):
         return dict(self._slices)
 
@@ -358,16 +381,12 @@ class MultiViewTabularEncoder:
         log_pos = np.log1p(np.arange(T, dtype=np.float32))[:, None]
         global_x = np.hstack([glob_arr, anchor, log_pos])
 
-        # 4. Causal episodic prefix retrieval view: an exact cue -> follower-identity memory.
-        # ``ep_mu`` keeps the semantic follower mean (feature row / explanation), while the
-        # exact follower counts (``ep_hit`` for the true next token, ``ep_count`` total, prior
-        # weight ``ep_kappa``) give the full-rank episodic distribution
-        # ``p_ep(v) = (n_v + kappa * pi_v) / (c + kappa)`` -- the limit of the L2(pi)
-        # reconstruction of ``ep_mu`` when the basis spans all indicator functions.
+        # 4. Causal episodic prefix retrieval: exact salient cue -> follower-identity table for ConditionalReading.
         ep_mu = np.zeros((T, L), np.float32)
         ep_sup = np.zeros(T, np.float32)
         ep_hit = np.zeros(T, np.float32)
         ep_count = np.zeros(T, np.float32)
+        ep_distinct = np.zeros(T, np.float32)
         ep_kappa = np.ones(T, np.float32)
         ep_sources = [None] * T
         ep_follow = [None] * T
@@ -381,16 +400,18 @@ class MultiViewTabularEncoder:
                 pw, wt = seg_list[t - 1], seg_list[t]
                 cey = ey_seg[t]
                 if t >= 2:
-                    kp = (seg_list[t - 2], pw)
-                    rec = mem2.get(kp)
-                    if rec is None:
-                        mem2[kp] = [1.0, cey.copy(), [t - 1], {wt: 1.0}]
-                    else:
-                        rec[0] += 1.0
-                        rec[1] = rec[1] + cey
-                        rec[3][wt] = rec[3].get(wt, 0.0) + 1.0
-                        if len(rec[2]) < 6:
-                            rec[2].append(t - 1)
+                    w_prev2 = seg_list[t - 2]
+                    if max(float(sal_seg[w_prev2]), float(sal_seg[pw])) > 0.12:
+                        kp = (w_prev2, pw)
+                        rec = mem2.get(kp)
+                        if rec is None:
+                            mem2[kp] = [1.0, cey.copy(), [t - 1], {wt: 1.0}]
+                        else:
+                            rec[0] += 1.0
+                            rec[1] = rec[1] + cey
+                            rec[3][wt] = rec[3].get(wt, 0.0) + 1.0
+                            if len(rec[2]) < 6:
+                                rec[2].append(t - 1)
                 if sal_seg[pw] > 0.55:
                     r1 = mem1.get(pw)
                     if r1 is None:
@@ -402,14 +423,13 @@ class MultiViewTabularEncoder:
                         if len(r1[2]) < 6:
                             r1[2].append(t - 1)
                 nxt = seg_list[t + 1] if t + 1 < T else -1
-                hit2 = mem2.get((pw, wt))
+                hit2 = mem2.get((pw, wt)) if max(float(sal_seg[pw]), float(sal_seg[wt])) > 0.12 else None
                 if hit2 is not None:
                     c2, u2, srcs, fol = hit2
                     ep_mu[t] = u2 / np.float32(c2 + 1.0)
-                    # Information-weighted support: repetitions of specific (rare) cues are episodes,
-                    # repetitions of frequent function-word pairs are mostly chance.
                     ep_sup[t] = c2 * math.sqrt(float(sal_seg[pw]) * float(sal_seg[wt]))
                     ep_count[t] = c2
+                    ep_distinct[t] = float(len(fol))
                     ep_kappa[t] = 1.0
                     ep_hit[t] = fol.get(nxt, 0.0)
                     ep_sources[t] = list(srcs)
@@ -421,6 +441,7 @@ class MultiViewTabularEncoder:
                         ep_mu[t] = u1 / np.float32(c1 + 2.0)
                         ep_sup[t] = 0.4 * c1 * float(sal_seg[wt])
                         ep_count[t] = c1
+                        ep_distinct[t] = float(len(fol))
                         ep_kappa[t] = 2.0
                         ep_hit[t] = fol.get(nxt, 0.0)
                         ep_sources[t] = list(srcs)
@@ -435,13 +456,14 @@ class MultiViewTabularEncoder:
             ep_support=ep_sup,
             ep_hit=ep_hit,
             ep_count=ep_count,
+            ep_distinct=ep_distinct,
             ep_kappa=ep_kappa,
             ep_sources=ep_sources,
             ep_follow=ep_follow,
         )
 
     def extract_views(self, ids, include_sources=False):
-        """Extract structured multi-view arrays across ``ids`` (splitting causally after ``eos``)."""
+        """Extract structured causal arrays across ``ids`` (splitting causally after ``eos``)."""
         ids = np.asarray(ids, np.int64).reshape(-1)
         T = len(ids)
         if not T:
@@ -454,6 +476,7 @@ class MultiViewTabularEncoder:
                 ep_support=np.zeros(0, np.float32),
                 ep_hit=np.zeros(0, np.float32),
                 ep_count=np.zeros(0, np.float32),
+                ep_distinct=np.zeros(0, np.float32),
                 ep_kappa=np.ones(0, np.float32),
                 ep_sources=[],
                 ep_follow=[],
@@ -488,6 +511,7 @@ class MultiViewTabularEncoder:
             ep_support=np.concatenate([p['ep_support'] for p in parts]),
             ep_hit=np.concatenate([p['ep_hit'] for p in parts]),
             ep_count=np.concatenate([p['ep_count'] for p in parts]),
+            ep_distinct=np.concatenate([p['ep_distinct'] for p in parts]),
             ep_kappa=np.concatenate([p['ep_kappa'] for p in parts]),
         )
         if include_sources:
@@ -500,6 +524,58 @@ class MultiViewTabularEncoder:
                 offset += (b - a)
             merged['ep_sources'] = srcs
         return merged
+
+    def compact_features_from_views(self, views, positions=None):
+        """Build the non-redundant continuous predictor matrix ``X in R^{P x compact_width}`` for ``ConceptModel``."""
+        lx = views['local_x']
+        if not len(lx):
+            return np.zeros((0, self.compact_width), np.float32)
+        sl = slice(None) if positions is None else np.asarray(positions, np.int64)
+        d_x = self.context_dim
+        blocks = [lx[sl]]
+        for h in self.ema_horizons:
+            blocks.append(views['ema_views'][h][sl, :d_x])
+        gx = views['global_x']
+        blocks.append(gx[sl, :d_x])
+        blocks.append(gx[sl, -1:])
+        return np.hstack(blocks).astype(np.float32)
+
+    def compact_row_from_snap(self, snap):
+        """Build the single non-redundant continuous predictor row ``x in R^{compact_width}`` matching ``compact_features_from_views``."""
+        d_x = self.context_dim
+        parts = [snap['local_x']]
+        for h in self.ema_horizons:
+            parts.append(snap['ema_views'][h][:d_x])
+        gx = snap['global_x']
+        parts.append(gx[:d_x])
+        parts.append(gx[-1:])
+        return np.concatenate(parts).astype(np.float32)
+
+    def discrete_keys_from_views(self, views, positions=None):
+        """Convert causal predecessor ``local_keys`` into ``uint64`` codes (``0`` when absent, ``>= 1`` when present) for ``Table``."""
+        sl = slice(None) if positions is None else np.asarray(positions, np.int64)
+        out = []
+        for k_arr in views['local_keys']:
+            sub = k_arr[sl]
+            codes = np.zeros(len(sub), dtype=np.uint64)
+            valid = sub >= 0
+            if valid.any():
+                codes[valid] = sub[valid].astype(np.uint64) + np.uint64(1)
+            out.append(codes)
+        return out
+
+    def discrete_keys_from_snap(self, snap):
+        """Convert streaming ``snap['local_keys']`` into ``uint64`` codes (``0`` when absent, ``>= 1`` when present)."""
+        return [np.uint64(int(k) + 1) if int(k) >= 0 else np.uint64(0) for k in snap['local_keys']]
+
+    def ep_stats_from_views(self, views, positions=None):
+        """Return ``(ep_count, ep_hit, ep_distinct)`` arrays for ``ConceptModel.streaming_target_probs``."""
+        sl = slice(None) if positions is None else np.asarray(positions, np.int64)
+        return (
+            views['ep_count'][sl].astype(np.float64),
+            views['ep_hit'][sl].astype(np.float64),
+            views['ep_distinct'][sl].astype(np.float64),
+        )
 
     def features_document(self, ids, positions=None):
         """Return causal multi-view tabular feature rows ``X in R^{P x width}`` for ``positions``."""
@@ -583,14 +659,16 @@ class MultiViewTabularEncoder:
         if self.episodic and len(hist) >= 1:
             pw = hist[-1]
             if len(hist) >= 2:
-                kp = (hist[-2], pw)
-                rec = mem2.get(kp)
-                if rec is None:
-                    mem2[kp] = [1.0, ey_t.copy(), {token: 1.0}]
-                else:
-                    rec[0] += 1.0
-                    rec[1] = rec[1] + ey_t
-                    rec[2][token] = rec[2].get(token, 0.0) + 1.0
+                w_prev2 = hist[-2]
+                if max(float(self.salience[w_prev2]), float(self.salience[pw])) > 0.12:
+                    kp = (w_prev2, pw)
+                    rec = mem2.get(kp)
+                    if rec is None:
+                        mem2[kp] = [1.0, ey_t.copy(), {token: 1.0}]
+                    else:
+                        rec[0] += 1.0
+                        rec[1] = rec[1] + ey_t
+                        rec[2][token] = rec[2].get(token, 0.0) + 1.0
             if float(self.salience[pw]) > 0.55:
                 r1 = mem1.get(pw)
                 if r1 is None:
@@ -638,23 +716,24 @@ class MultiViewTabularEncoder:
         ep_mu = np.zeros(self.target_dim, np.float32)
         ep_sup = np.float32(0.0)
         ep_count = 0.0
+        ep_distinct = 0.0
         ep_kappa = 1.0
         ep_follow = None
         if self.episodic and len(hist) >= 2:
             pw = hist[-2]
-            hit2 = mem2.get((pw, token))
+            hit2 = mem2.get((pw, token)) if max(float(self.salience[pw]), g_t) > 0.12 else None
             if hit2 is not None:
                 c2, u2, fol = hit2
                 ep_mu = (u2 / np.float32(c2 + 1.0)).astype(np.float32)
                 ep_sup = np.float32(c2 * math.sqrt(float(self.salience[pw]) * g_t))
-                ep_count, ep_kappa, ep_follow = float(c2), 1.0, fol
+                ep_count, ep_distinct, ep_kappa, ep_follow = float(c2), float(len(fol)), 1.0, fol
             elif g_t > 0.55:
                 hit1 = mem1.get(token)
                 if hit1 is not None:
                     c1, u1, fol = hit1
                     ep_mu = (u1 / np.float32(c1 + 2.0)).astype(np.float32)
                     ep_sup = np.float32(0.4 * c1 * g_t)
-                    ep_count, ep_kappa, ep_follow = float(c1), 2.0, fol
+                    ep_count, ep_distinct, ep_kappa, ep_follow = float(c1), float(len(fol)), 2.0, fol
 
         # Advance prefix accumulators for t + 1 (or reset if current token is EOS!)
         if token == self.eos:
@@ -686,6 +765,7 @@ class MultiViewTabularEncoder:
             ep_mu=ep_mu,
             ep_support=float(ep_sup),
             ep_count=ep_count,
+            ep_distinct=ep_distinct,
             ep_kappa=ep_kappa,
             ep_follow=ep_follow,
         )
@@ -702,6 +782,9 @@ class MultiViewTabularEncoder:
             parts.append(snap['ep_mu'])
             parts.append(np.array([snap['ep_support']], np.float32))
         return np.concatenate(parts).astype(np.float32), next_state
+
+
+CausalTabularTextEncoder = MultiViewTabularEncoder
 
 
 class TextFeatureEncoder:

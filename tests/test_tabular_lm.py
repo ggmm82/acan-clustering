@@ -125,7 +125,9 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertIsNone(loaded.model.report)
         self.assertTrue(loaded.graph(top=4).get('nodes'))
 
-    def test_multiview_meta_model_unifies_local_global_and_episodic_horizons_and_scales_dynamically(self):
+    def test_unified_tabular_concept_model_discovers_multilevel_graph_and_episodic_recall(self):
+        from acan.core.concepts import ConceptModel
+
         rng = np.random.default_rng(41)
         vocab = 48
         # Build a multi-horizon generative process:
@@ -154,6 +156,7 @@ class TabularNextTokenTest(unittest.TestCase):
         eval_docs = [make_doc(rng) for _ in range(20)]
 
         model = TabularNextTokenModel(vocab, embed_dim=20, max_concepts=256, eos=0, seed=7, multiview=True, auto_dim=False)
+        self.assertIsInstance(model.model, ConceptModel)
         nll0 = float(-np.concatenate([model.logp(d) for d in eval_docs]).mean())
 
         model.fit(step1, calibration_sequences=cal)
@@ -167,7 +170,7 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertLessEqual(nll2, nll1)
 
         desc = model.describe(decode=lambda ids: f'w{ids[0]}')
-        self.assertGreaterEqual(len(desc['view_names']), 4)
+        self.assertGreaterEqual(len(desc['concepts_per_level']), 2)
         self.assertTrue(desc['network']['episodic_active'])
 
         # Verify exact streaming cursor parity with logp and stop-token / no-echo generation contract
@@ -176,7 +179,7 @@ class TabularNextTokenTest(unittest.TestCase):
         dist = cur.distribution()
         self.assertAlmostEqual(float(dist.sum()), 1.0, places=6)
         lp_bulk = float(model.logp(sample_doc, positions=np.array([137]))[0])
-        self.assertAlmostEqual(float(np.log(dist[sample_doc[137]])), lp_bulk, places=4)
+        self.assertAlmostEqual(float(np.log(dist[sample_doc[137]])), lp_bulk, places=5)
         # Episodic recall at distance > 125 tokens predicts the exact document entity!
         self.assertEqual(int(np.argmax(dist)), int(sample_doc[137]))
 
@@ -188,7 +191,8 @@ class TabularNextTokenTest(unittest.TestCase):
         walk = model.explain(sample_doc[:10], sample_doc[10:14], lambda t: f'w{t[0]}')
         self.assertEqual(len(walk['steps']), 4)
         graph = model.graph(top=24, decode=lambda t: f'w{t[0]}')
-        self.assertTrue(len({n['group'] for n in graph['nodes']}) >= 2)
+        self.assertGreaterEqual(len({n['layer'] for n in graph['nodes']}), 2)
+        self.assertTrue(any(e['kind'] == 'porta a' for e in graph['edges']))
 
         # Safe safetensors round-trip (first byte is NOT pickle 0x80)
         with tempfile.TemporaryDirectory() as folder:
@@ -196,6 +200,7 @@ class TabularNextTokenTest(unittest.TestCase):
             model.save(p)
             self.assertNotEqual(p.read_bytes()[:1], b'\x80')
             reloaded = TabularNextTokenModel.load(p)
+        self.assertIsInstance(reloaded.model, ConceptModel)
         np.testing.assert_allclose(reloaded.logp(sample_doc), model.logp(sample_doc), atol=1e-5)
 
     def test_tabular_trainer_archive_round_trip_and_standalone_export(self):

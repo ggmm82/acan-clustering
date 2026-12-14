@@ -278,7 +278,16 @@ def model_card(job, state, net_config, texts, licence, test):
     return '\n'.join(header) + '\n\n' + '\n'.join(lines)
 
 
-TABULAR_RUNTIME = ('concept_algebra.py', 'core/scan.py', 'core/concepts.py', 'lm/tabular_text.py', 'lm/tabular_lm.py')
+TABULAR_RUNTIME = (
+    'concept_algebra.py',
+    'core/scan.py',
+    'core/category_table.py',
+    'core/category_pairs.py',
+    'core/conditional.py',
+    'core/concepts.py',
+    'lm/tabular_text.py',
+    'lm/tabular_lm.py',
+)
 TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN tabular checkpoint: no transformers model class needed."""
 import argparse
 from pathlib import Path
@@ -308,7 +317,7 @@ if __name__ == '__main__':
 
 
 def tabular_runtime_files():
-    """The source files the pickle needs, so the exported folder runs without the ACAN package installed."""
+    """The source files the checkpoint needs, so the exported folder runs without the ACAN package installed."""
     root = Path(__file__).resolve().parents[1]
     files = {'acan/__init__.py': b'"""Standalone ACAN tabular runtime."""\n',
              'acan/core/__init__.py': b'', 'acan/lm/__init__.py': b''}
@@ -319,13 +328,14 @@ def tabular_runtime_files():
 def tabular_card(job, state, config, texts, licence, test):
     """README.md for the standalone tabular package: files, use, measures, sources and limits."""
     nll = state.get('validation_nll')
-    views = config.get('view_names') or []
+    levels = config.get('concepts_per_level') or []
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
-             '# ACAN multi-view tabular next-token model', '',
-             'A unified tabular language model: every position is encoded as a causal multi-view row (from exact local',
-             'order through emergent temporal horizons to the unbounded prefix and episodic cues) whose last L columns',
-             'predict the canonical L^2(pi) semantic vector of the next token, combined by a certainty-gated Meta-Model.', '',
-             '## Files', '', '- `model.pkl`: the fitted multi-view tabular checkpoint (safetensors).',
+             '# ACAN unified tabular next-token model (ConceptModel)', '',
+             'A unified tabular language model: every text position is encoded solely as a causal tabular row',
+             '(local lags, salience-weighted temporal traces, unbounded document prefix, and per-document episodic cues)',
+             'whose last L columns hold the canonical L^2(pi) semantic vector of the next token, learned directly by',
+             'ACAN ConceptModel as a multi-level directed acyclic graph of general and residual concepts.', '',
+             '## Files', '', '- `model.pkl`: the fitted ConceptModel tabular checkpoint (safetensors).',
              '- `tokenizer/`: the tokenizer learned on the training text.',
              '- `acan/`: the standalone ACAN tabular runtime modules.',
              '- `generate.py`: the command-line runtime.', '- `requirements.txt`: numpy, scipy, pandas, safetensors, transformers.', '',
@@ -334,8 +344,8 @@ def tabular_card(job, state, config, texts, licence, test):
              'The same code can be imported:', '', '```python', 'from acan.lm.tabular_lm import TabularNextTokenModel',
              'model = TabularNextTokenModel.load("model.pkl")', '```', '',
              '## Model', '', f"- vocabulary {config.get('vocabulary', '?'):,} tokens",
-             f"- semantic target width L = {config.get('tabular_start_dim', '?')} columns, {config.get('total_concepts', config.get('tabular_max_concepts', '?')):,} active concepts",
-             *([f"- active viewpoints ({len(views)}): {', '.join(views)}"] if views else []),
+             f"- semantic target width L = {config.get('tabular_start_dim', '?')} columns, {config.get('total_concepts', config.get('tabular_max_concepts', '?')):,} discovered concepts",
+             *([f"- hierarchical ConceptModel layers ({len(levels)}): {' -> '.join(str(k) for k in levels)}"] if levels else []),
              f"- trained on {state.get('tokens_trained', 0):,} tokens"]
     if nll is not None:
         lines.append(f'- validation NLL {nll:.4f} nats/token')
@@ -344,7 +354,7 @@ def tabular_card(job, state, config, texts, licence, test):
     lines += ['', '## Training text and licence', '']
     for text in texts:
         lines.append(f"- {text['name']}: licence {text.get('sources') and 'recorded in the project' or 'not recorded'}")
-    lines += ['', '## Limits', '', 'Research multi-view tabular language model learned on the texts listed above;',
+    lines += ['', '## Limits', '', 'Research tabular ConceptModel language model learned on the texts listed above;',
               'it can reproduce pieces of its training text and was not filtered for safety.', '']
     return '\n'.join(lines)
 
@@ -360,6 +370,7 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
     net = desc.get('network') or {}
     enc = getattr(model, 'encoder', None)
     target_dim = int(net.get('dim') or getattr(enc, 'target_dim', 0) or (model.embeddings.shape[1] if model.embeddings is not None else 0))
+    c_levels = list(model.concepts())
     config = dict(
         format='tabular-next',
         runtime='standalone',
@@ -368,8 +379,9 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
         tabular_feature_segments=int(getattr(enc, 'segments', job['config'].get('tabular_feature_segments', 32))),
         tabular_start_dim=target_dim,
         tabular_max_concepts=int(model.max_concepts),
-        total_concepts=int(sum(model.concepts())),
-        view_names=list(desc.get('view_names') or []),
+        total_concepts=int(sum(c_levels)),
+        concepts_per_level=c_levels,
+        horizon_names=list(desc.get('horizon_names') or []),
         semantic=bool(model.semantic or getattr(model, 'multiview', False)),
         multiview=bool(getattr(model, 'multiview', False)),
         factorized=bool(model.factorized),

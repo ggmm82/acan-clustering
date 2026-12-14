@@ -1,12 +1,12 @@
-# ACAN 12 · Unificazione Tabellare-Generativa Multi-Vista
+# ACAN 12 · Unificazione Tabellare-Generativa a Grafo Gerarchico di Concetti
 
 Versione **12.2.0**.
 
-> **Sommario.** ACAN 12 è un sistema di apprendimento che tratta tabelle relazionali e testi di lunghezza arbitraria come un unico problema: stimare distribuzioni condizionate di coordinate incognite a partire da coordinate osservate, usando soltanto statistiche sufficienti additive di miscele esponenziali. Nel dominio generativo ogni posizione di un testo diventa una riga di tabella: le colonne iniziali descrivono il passato da più punti di vista causali (locale, intermedio, intero prefisso ed episodico), le ultime $\ell$ colonne contengono il vettore semantico del prossimo token in una base ortonormale dello spazio $L^2(\pi)$. Un teorema di ricostruzione mostra che il momento medio di queste colonne determina in forma chiusa una distribuzione su tutto il vocabolario; un Meta-Modello pesato per certezza combina i punti di vista con pesi stimati per massima verosimiglianza su dati mai usati per apprendere i concetti. La struttura (quanti punti di vista, quanti concetti, quando dividerli o fonderli) non è fissata dal progettista ma decisa da test di verosimiglianza fuori campione, con una salvaguardia che rende la sequenza dei modelli accettati monotona sui dati di calibrazione. Il documento descrive nella prima parte la teoria matematica e nella seconda la sua realizzazione informatica, con complessità e risultati sperimentali della versione corrente.
+> **Sommario.** ACAN 12 è un'architettura algebrica e probabilistica che risolve l'apprendimento su tabelle relazionali eterogenee e la modellazione generativa di sequenze simboliche di lunghezza arbitraria attraverso **un unico motore di scoperta concettuale**. Nel dominio linguistico e sequenziale il testo non richiede un modello separato né una mistura esterna di predittori: ogni sequenza di lunghezza qualsiasi viene semplicemente codificata in una **tabella causale** con una riga per posizione, in cui le colonne predittive rappresentano il passato su più scale simultanee (ordine locale immediato, tracce esponenziali pesate per salienza informativa, intero prefisso illimitato del documento, chiavi discrete dei predecessori e indizi episodici salienti del documento) e le **ultime $\ell$ colonne** contengono il vettore semantico del prossimo simbolo nello spazio $L^2(\pi)$. Su questa singola tabella lo stesso algoritmo di scoperta concettuale costruisce un **grafo aciclico diretto multi-strato e multi-genitore** di concetti generali e concetti residui, scoprendo incrementalmente lungo il flusso sia nuovi concetti (mediante divisioni conservative delle statistiche sufficienti additive e fusioni per ridondanza) sia nuovi livelli residui profondi secondo il criterio dell'errore standard accoppiato fuori campione. Ogni livello affina la distribuzione del prossimo simbolo lungo una catena markoviana esatta che conserva analiticamente la massa di probabilità su tutto il vocabolario. Il presente documento espone nella prima parte la fondazione matematica e nella seconda l'architettura informatica, l'analisi di complessità e la caratterizzazione sperimentale della versione corrente.
 
 ## Matematica
 
-ACAN 12 formula l'apprendimento non supervisionato, predittivo e generativo — tanto su tabelle relazionali eterogenee quanto su sequenze simboliche di lunghezza arbitraria — all'interno di un'unica teoria probabilistica e geometrica fondata sulle **statistiche sufficienti additive di miscele esponenziali fattorizzate**, sulla **geometria dello spazio di Hilbert $L^2(\pi)$** e sul **gradiente naturale d'informazione di Fisher**.
+ACAN 12 formula l'apprendimento non supervisionato, supervisionato e generativo — tanto su tabelle relazionali con valori mancanti quanto su sequenze simboliche di lunghezza arbitraria — all'interno di un'unica teoria probabilistica e geometrica fondata sulle **statistiche sufficienti estensive additive di famiglie esponenziali fattorizzate**, sulla **decomposizione gerarchica dei residui in grafi concettuali multi-genitore**, sulla **geometria dello spazio di Hilbert $L^2(\pi)$** e sul **gradiente naturale d'informazione di Fisher**.
 
 ---
 
@@ -16,325 +16,291 @@ Sia $\mathcal{X} = \mathcal{X}_1 \times \dots \times \mathcal{X}_m$ uno spazio d
 - per ogni coordinata continua $j \in \mathcal{J}_{\mathrm{num}}$, $\mathcal{X}_j = \mathbb{R}$;
 - per ogni coordinata discreta o simbolica $j \in \mathcal{J}_{\mathrm{cat}}$, $\mathcal{X}_j = \{1, \dots, V_j\}$ è un alfabeto finito di cardinalità $V_j$.
 
-Ogni osservazione $r \in \{1, \dots, n\}$ è una coppia $(x_r, \Omega_r)$, dove $\Omega_r \subseteq \{1, \dots, m\}$ indica il sottoinsieme delle coordinate effettivamente osservate e $x_{r,\Omega_r} = (x_{rj})_{j \in \Omega_r}$ i rispettivi valori misurati. Si assume che il meccanismo di omissione sia non informativo condizionatamente alle variabili osservate (ipotesi di mancanza a caso, MAR): l'assenza di un valore non dice nulla sul valore stesso una volta noti gli altri.
+Ogni osservazione $r \in \{1, \dots, n\}$ è una coppia $(x_r, \Omega_r)$, dove $\Omega_r \subseteq \{1, \dots, m\}$ indica il sottoinsieme delle coordinate effettivamente osservate e $x_{r,\Omega_r} = (x_{rj})_{j \in \Omega_r}$ i rispettivi valori misurati. Si assume che il meccanismo di omissione sia non informativo condizionatamente alle variabili osservate (ipotesi di mancanza a caso, MAR): la probabilità che una coordinata manchi non dipende dal suo valore latente una volta note le coordinate osservate.
 
-Questa singola struttura matematica comprende come casi particolari entrambi i domini operativi del modello.
+Questa singola struttura matematica comprende senza alcuna modifica strutturale entrambi i domini operativi del sistema.
 
-1. **Dominio tabulare relazionale.** Ogni riga costituisce un'osservazione $(x_r, \Omega_r)$. Durante l'apprendimento la distribuzione congiunta $p(x_r)$ modella simultaneamente attributi esplicativi e attributi bersaglio; in fase di interrogazione qualunque sottoinsieme $\Omega \subset \{1, \dots, m\}$ può essere fornito come evidenza nota per dedurre la distribuzione condizionata esatta $p(x_{\bar{\Omega}} \mid x_\Omega)$ sulle coordinate incognite $\bar{\Omega} = \{1, \dots, m\} \setminus \Omega$.
-2. **Dominio sequenziale e linguistico.** Un documento di simboli $(w_1, w_2, \dots, w_T) \in \{1, \dots, V\}^T$, preceduto e seguito dal delimitatore strutturale di fine documento $\langle\mathrm{eos}\rangle$, definisce per fattorizzazione causale esatta una successione di osservazioni condizionate:
-   $$p(w_1, \dots, w_T \mid w_0 = \langle\mathrm{eos}\rangle) = \prod_{t=1}^{T} p(w_t \mid w_0, w_1, \dots, w_{t-1})$$
-   Alla posizione $t$ il prefisso osservato $(w_0, \dots, w_{t-1})$ svolge il ruolo dell'evidenza nota $x_\Omega$, mentre il simbolo futuro $w_t$ è l'unica coordinata incognita. Una riga di tabella scritta in forma seriale $[a_1, \dots, a_{m-1}, y, \langle\mathrm{eos}\rangle]$ diventa così un documento finito sul quale il predittore causale valuta direttamente $p(y \mid a_1, \dots, a_{m-1})$.
+1. **Dominio tabulare relazionale.** Ogni riga costituisce un'osservazione $(x_r, \Omega_r)$. Durante l'apprendimento la distribuzione congiunta $p(x_r)$ modella simultaneamente attributi esplicativi e attributi bersaglio attraverso una gerarchia di concetti latenti; in fase di interrogazione qualunque sottoinsieme $\Omega \subset \{1, \dots, m\}$ può essere fornito come evidenza nota per dedurre analiticamente la distribuzione condizionata $p(x_{\bar{\Omega}} \mid x_\Omega)$ sulle coordinate incognite $\bar{\Omega} = \{1, \dots, m\} \setminus \Omega$.
+2. **Dominio sequenziale e generativo.** Un documento di simboli $(w_0, w_1, \dots, w_{T-1}) \in \{1, \dots, V\}^T$, delimitato dal marcatore strutturale di fine documento $\langle\mathrm{eos}\rangle$, definisce per fattorizzazione causale esatta una successione di $T - 1$ predizioni condizionate:
+   $$p(w_1, \dots, w_{T-1} \mid w_0) = \prod_{t=0}^{T-2} p(w_{t+1} \mid w_0, w_1, \dots, w_t)$$
+   Codificando ciascuna posizione $t$ come una riga di tabella $R_t = [X_t \mid Y_t]$, nella quale le prime $d_x$ colonne $X_t = \Phi(w_{0:t})$ rappresentano causalmente il prefisso osservato fino a $t$ e le ultime $\ell$ colonne $Y_t = e_{w_{t+1}} \in \mathbb{R}^\ell$ rappresentano il vettore semantico del prossimo simbolo $w_{t+1}$, la generazione del testo coincide esattamente con il completamento tabellare delle ultime $\ell$ colonne incognite a partire dalle colonne di contesto osservate $\Omega = \{1, \dots, d_x\}$.
 
-Il problema centrale dell'unificazione è dunque il seguente: **come scrivere un prefisso di lunghezza qualsiasi come un insieme finito di colonne**, senza perdere né l'ordine locale né le informazioni remote, in modo che lo stesso apprendimento tabulare stimi la distribuzione del prossimo simbolo. Le sezioni 2–5 costruiscono la risposta.
+L'unificazione del generativo nel tabulare si riduce pertanto a due principi rigorosi: **una codifica tabellare causale non limitata in lunghezza** per rappresentare ciò che precede la posizione $t$ (sezione 3), e **la scoperta gerarchica incrementale di strati e concetti** sullo spazio congiunto $[X_t \mid Y_t]$ mediante lo stesso operatore algebrico del modello tabulare (sezioni 2, 4 e 5).
 
 ---
 
-### 2 · Algebra delle statistiche sufficienti e geometria dei concetti
+### 2 · Algebra delle statistiche sufficienti, costo del lettore e geometria dei concetti
 
-#### 2.1 · Famiglia esponenziale fattorizzata e statistiche sufficienti additive
+#### 2.1 · Famiglia esponenziale fattorizzata e monoide additivo delle statistiche sufficienti
 
-Un livello concettuale è una miscela finita di $K$ componenti latenti, detti **concetti**, indicizzati da $k \in \{1, \dots, K\}$, con pesi a priori $\pi_k > 0$ tali che $\sum_{k=1}^K \pi_k = 1$. Condizionatamente al concetto $k$, le coordinate osservate sono indipendenti:
-$$p(x_{r,\Omega_r} \mid z_r = k) = \prod_{j \in \Omega_r \cap \mathcal{J}_{\mathrm{num}}} \mathcal{N}\!\left(x_{rj} \;\middle|\; \mu_{kj},\, \sigma_{kj}^2\right) \prod_{j \in \Omega_r \cap \mathcal{J}_{\mathrm{cat}}} \mathrm{Cat}\!\left(x_{rj} \;\middle|\; \theta_{kj}\right)$$
-dove $\mu_{kj} \in \mathbb{R}$ e $\sigma_{kj}^2 > 0$ sono il centro e la varianza della coordinata continua $j$ nel concetto $k$, mentre $\theta_{kj}$, appartenente al simplesso $\Delta^{V_j - 1}$, è la distribuzione categoriale della coordinata discreta $j$.
+Un livello concettuale è una famiglia finita di $K$ componenti latenti, detti **concetti**, indicizzati da $k \in \{1, \dots, K\}$, con masse relative $\pi_k > 0$ tali che $\sum_{k=1}^K \pi_k = 1$. Condizionatamente al concetto $k$, le coordinate osservate si fattorizzano come:
+$$p(x_{r,\Omega_r} \mid z_r = k) = \prod_{j \in \Omega_r \cap \mathcal{J}_{\mathrm{num}}} \mathcal{N}\!\left(x_{rj} \;\middle|\; g_{kj},\, v_{kj}\right) \prod_{j \in \Omega_r \cap \mathcal{J}_{\mathrm{cat}}} \mathrm{Cat}\!\left(x_{rj} \;\middle|\; \theta_{kj}\right)$$
+dove $g_{kj} \in \mathbb{R}$ e $v_{kj} > 0$ sono il centro e la varianza della coordinata continua $j$ nel concetto $k$, mentre $\theta_{kj} \in \Delta^{V_j - 1}$ è la distribuzione categoriale della coordinata discreta $j$.
 
-Assegnata a ogni osservazione $r$, con peso campionario $w_r > 0$, una distribuzione di responsabilità $T_{rk} \ge 0$ con $\sum_{k=1}^K T_{rk} = 1$, l'intera informazione necessaria a stimare il concetto $k$ su un insieme di dati $B$ è racchiusa nelle **statistiche sufficienti estensive**:
+Assegnata a ogni osservazione $r$, con peso campionario $w_r > 0$ e varianza di riferimento locale $v_{0,rj} > 0$, una distribuzione di responsabilità $T_{rk} \ge 0$ con $\sum_{k=1}^K T_{rk} = 1$, tutta l'informazione campionaria relativa al concetto $k$ su un blocco di righe $B$ è racchiusa nelle **statistiche sufficienti estensive**:
 $$C_k(B) = \sum_{r \in B} w_r\,T_{rk}, \qquad U_{kj}(B) = \sum_{\substack{r \in B \\ j \in \Omega_r}} w_r\,T_{rk}\,x_{rj}, \qquad Q_{kj}(B) = \sum_{\substack{r \in B \\ j \in \Omega_r}} w_r\,T_{rk}\,x_{rj}^2$$
-$$N_{kjv}(B) = \sum_{\substack{r \in B \\ j \in \Omega_r}} w_r\,T_{rk}\,\mathbb{I}[x_{rj} = v]$$
-accompagnate dalla massa effettivamente osservata per ciascuna colonna $C_{kj}^{\mathrm{obs}}(B) = \sum_{r \in B:\, j \in \Omega_r} w_r\,T_{rk}$.
+$$PV_{kj}(B) = \sum_{\substack{r \in B \\ j \in \Omega_r}} w_r\,T_{rk}\,v_{0,rj}, \qquad N_{kjv}(B) = \sum_{\substack{r \in B \\ j \in \Omega_r}} w_r\,T_{rk}\,\mathbb{I}[x_{rj} = v]$$
 
-Per qualunque coppia di blocchi disgiunti $B_1 \cap B_2 = \emptyset$ l'aggregazione è un omomorfismo esatto di monoidi commutativi:
-$$\Sigma_k(B_1 \cup B_2) = \Sigma_k(B_1) + \Sigma_k(B_2), \qquad \Sigma_k = \big(C_k,\, C_k^{\mathrm{obs}},\, U_k,\, Q_k,\, N_k\big)$$
-Questa proprietà rende la stima invariante rispetto alla decomposizione dei dati in blocchi di memoria, flussi incrementali o prefissi causali di un documento: leggere un corpus in dieci passi o in uno solo produce esattamente le stesse somme. È la base della scalabilità dell'intero sistema.
+Per qualunque coppia di blocchi disgiunti $B_1 \cap B_2 = \emptyset$, l'aggregazione è un omomorfismo esatto di monoidi commutativi:
+$$\Sigma_k(B_1 \cup B_2) = \Sigma_k(B_1) + \Sigma_k(B_2), \qquad \Sigma_k = \big(C_k,\, U_k,\, Q_k,\, PV_k,\, N_k\big)$$
+Questa proprietà garantisce l'invarianza esatta rispetto alla partizione dei dati in blocchi sequenziali: accumulare un corpus di decine di milioni di righe passo dopo passo produce gli stessi identici momenti sufficienti di una lettura monolitica, senza alcuna dimenticanza esponenziale del passato.
 
-Per impedire degenerazioni singolari ($\sigma_{kj}^2 \to 0$) o probabilità nulle su simboli rari, i parametri vengono ricavati dalle statistiche sufficienti mediante regolarizzazione coniugata verso la dispersione globale $\sigma_{0,j}^2$ (intensità $\kappa > 0$) e lisciamento simmetrico di Dirichlet $\alpha_0 > 0$:
-$$\mu_{kj} = \frac{U_{kj}}{C_{kj}^{\mathrm{obs}} + \varepsilon}, \qquad \sigma_{kj}^2 = \frac{\max\!\big(0,\; Q_{kj} - C_{kj}^{\mathrm{obs}}\,\mu_{kj}^2\big) + \kappa\,\sigma_{0,j}^2}{C_{kj}^{\mathrm{obs}} + \kappa}, \qquad \theta_{kjv} = \frac{N_{kjv} + \alpha_0}{C_{kj}^{\mathrm{obs}} + \alpha_0\,V_j}$$
+Dalle statistiche estensive si ricavano in forma chiusa i centri e le varianze regolarizzate verso la scala a priori media $\bar{v}_{0,kj} = PV_{kj} / \max(C_k, \varepsilon)$ con intensità coniugata $\kappa > 0$, applicando la correzione non distorta per gradi di libertà effettivi:
+$$\hat{\mu}_{kj} = \frac{U_{kj}}{C_k}, \qquad g_{kj} = \frac{U_{kj}}{C_k + \kappa}, \qquad v_{kj} = \frac{\max\!\big(0,\; Q_{kj} - C_k\,\hat{\mu}_{kj}^2\big) + \kappa\,C_k\,\bar{v}_{0,kj}/(C_k + \kappa) + \kappa\,\bar{v}_{0,kj}}{C_k + \kappa}$$
 
-#### 2.2 · Operatore di appartenenza bayesiana ed espansione quadratica
+#### 2.2 · Lettura categoriale adattiva alla diversità
 
-Dato un vettore continuo $q \in \mathbb{R}^d$ e una famiglia di $K$ concetti gaussiani diagonali $\{(\pi_k, g_k, s_k)\}_{k=1}^K$ con $s_k = \exp(\eta_k) \in \mathbb{R}_+^d$, il logaritmo non normalizzato della responsabilità a posteriori vale:
-$$\Phi_k(q) = \log \pi_k - \sum_{m=1}^d \eta_{km} - \frac{1}{2}\sum_{m=1}^d \frac{(q_m - g_{km})^2}{s_{km}^2}, \qquad T_k(q) = \frac{\exp\!\big(\Phi_k(q) - \max_j \Phi_j(q)\big)}{\sum_{j=1}^K \exp\!\big(\Phi_j(q) - \max_{j'} \Phi_{j'}(q)\big)}$$
-Sviluppando il quadrato con le precisioni $\lambda_{km} = s_{km}^{-2}$:
-$$\sum_{m=1}^d \frac{(q_m - g_{km})^2}{s_{km}^2} = \langle q \odot q,\, \lambda_k\rangle - 2\,\langle q,\, g_k \odot \lambda_k\rangle + \langle g_k \odot g_k,\, \lambda_k\rangle$$
-il calcolo simultaneo su tutte le posizioni di una sequenza si riduce a due prodotti matriciali densi tra matrici $(T \times d)$ e $(d \times K)$, senza materializzare tensori intermedi $(T \times K \times d)$. La stessa espressione serve sia alle tabelle sia alle righe testuali.
+Per una coordinata discreta o simbolica (come il gruppo lessicale o l'identità del prossimo simbolo) di cui un concetto o una cella tabellare ha osservato $M_k = \sum_{v=1}^V N_{kv}$ occorrenze distribuite su $D_k = \sum_{v=1}^V \mathbb{I}[N_{kv} > 0]$ esiti distinti, la **lettura categoriale** combina la frequenza empirica con una distribuzione di riferimento a priori $p_0 \in \Delta^{V-1}$ pesando il prior in proporzione al numero di alternative distinte osservate:
+$$\mathcal{C}_{\kappa}(N_k, M_k, D_k, p_0)(v) = \frac{N_{kv} + \kappa\,\max(D_k, 1)\,p_0(v)}{M_k + \kappa\,\max(D_k, 1)}$$
+Questa legge gode di due proprietà fondamentali:
+1. **Conservazione analitica della massa:** se $\sum_{v=1}^V p_0(v) = 1$, allora $\sum_{v=1}^V \mathcal{C}_\kappa(N_k, M_k, D_k, p_0)(v) = 1$ identicamente per qualunque valore di $\kappa > 0$, senza ricalcolo di costanti di normalizzazione sul vocabolario.
+2. **Adattività all'entropia locale:** un concetto deterministico che ha seguito sempre lo stesso simbolo ($D_k = 1$) richiede pochissime osservazioni per concentrare la probabilità; un concetto ad alta ramificazione ($D_k \gg 1$) mantiene un peso proporzionalmente più prudente verso il livello gerarchico precedente $p_0$.
 
----
+#### 2.3 · Decomposizione bidimensionale di Huygens-Steiner per il costo di fusione
 
-### 3 · Spazio semantico $L^2(\pi)$ e codifica tabellare multi-vista di un testo
+La scoperta dei concetti parte da micro-concetti locali e unisce iterativamente le coppie la cui fusione comporta il minimo **costo del lettore**, definito dall'aumento di raggio quadratico medio ponderato per le masse:
+$$\Delta\mathcal{R}(a, b) = (C_a + C_b)\,r_{a \cup b} - \big(C_a\,r_a + C_b\,r_b\big)$$
+dove $r_a$ è la radice della varianza interna normalizzata sulle coordinate di riconoscimento $j \in \{1, \dots, d_x\}$.
 
-#### 3.1 · Base canonica ortonormale dei simboli
-
-Sia $\pi \in \Delta^{V-1}$ la distribuzione di riferimento dei simboli (le frequenze lisciate del corpus di avvio). Lo spazio $L^2(\pi)$ delle funzioni $f : \{1, \dots, V\} \to \mathbb{R}$ con prodotto scalare $\langle f, g \rangle_\pi = \sum_v \pi_v f(v) g(v)$ contiene le densità di qualunque distribuzione $P$ rispetto a $\pi$, cioè $f_P(v) = P(v)/\pi_v$. ACAN 12 costruisce una matrice $E \in \mathbb{R}^{V \times \ell}$ le cui colonne sono funzioni centrate e ortonormali in $L^2(\pi)$:
-$$\sum_{v=1}^{V} \pi_v\,e_v = 0, \qquad \sum_{v=1}^{V} \pi_v\,e_v\,e_v^\top = I_\ell$$
-dove $e_v \in \mathbb{R}^\ell$ è la riga di $E$ relativa al simbolo $v$. Le colonne sono i primi $\ell$ vettori singolari della matrice di co-occorrenza «simbolo corrente → simbolo successivo» normalizzata secondo l'analisi delle corrispondenze, $D_\pi^{-1/2}(P_{\mathrm{joint}} - \pi\pi^\top)D_\pi^{-1/2}$: tra tutte le basi di rango $\ell$ sono quelle che conservano la massima parte della dipendenza statistica (in divergenza $\chi^2$, approssimazione di secondo ordine della divergenza di Kullback-Leibler) tra un simbolo e il successivo. Insieme alla costante $1$ esse formano un sistema ortonormale di dimensione $\ell + 1$.
-
-Una seconda proiezione $x_v \in \mathbb{R}^{d_x}$, ricavata dai vettori singolari sinistri della stessa decomposizione e standardizzata, descrive i simboli **come contesto**. La separazione tra immersione di contesto ($x_v$) e immersione di bersaglio ($e_v$) è essenziale: la prima deve distinguere i passati che portano a futuri diversi, la seconda deve permettere di ricostruire distribuzioni.
-
-Il riferimento $\pi$ con cui $E$ è ortonormale viene **fissato** al momento della costruzione della base e non cambia più, anche se le frequenze stimate dei simboli continuano ad aggiornarsi con la lettura. La ragione è matematica: le identità di questa sezione e della sezione 4 valgono soltanto rispetto alla misura sotto cui la base è ortonormale. Usare frequenze aggiornate dentro la ricostruzione introdurrebbe un errore sistematico che cresce con il numero di passi. Le frequenze aggiornate $\hat{\pi}$ restano invece corrette come distribuzione di ripiego per la massa non spiegata dalle viste (sezione 4.2).
-
-#### 3.2 · La tabella del testo: una riga per posizione
-
-Un testo $(w_0, w_1, \dots, w_{T-1})$ di lunghezza arbitraria $T \ge 2$ diventa una tabella di $T - 1$ righe, una per posizione $t$:
-$$R_t = \Big[\, X_t^{(1)} \;\Big|\; X_t^{(2)} \;\Big|\; \dots \;\Big|\; X_t^{(M)} \;\Big|\; \underbrace{e_{w_{t+1}}}_{Y_t \in \mathbb{R}^\ell} \,\Big]$$
-**Le ultime $\ell$ colonne $Y_t = e_{w_{t+1}}$ sono il vettore semantico del prossimo token da predire.** I blocchi $X_t^{(m)}$ descrivono ciò che precede $t$ e costituiscono i **punti di vista**.
-
-Il problema di codificare «cosa viene prima» ha due soluzioni ingenue, entrambe sbagliate. Accorpare tutto il passato in un unico vettore medio cancella l'ordine sintattico e diluisce la varianza: la frase «il cane morde l'uomo» e «l'uomo morde il cane» diventano indistinguibili. Guardare solo gli ultimi pochi token conserva la sintassi ma perde l'argomento del testo e i riferimenti remoti. La predizione corretta deve invece tenere conto **contemporaneamente** di più orizzonti, dal più vicino al più lontano, e decidere in ogni posizione quale orizzonte è affidabile. ACAN 12 realizza questa idea con quattro famiglie di punti di vista causali:
-
-1. **Viste locali a ordine esatto ($h \in \{1, 2, 3\}$).** L'identità degli ultimi $h$ simboli, rappresentata da una chiave intera priva di collisioni, e i corrispondenti vettori di contesto $[x_{w_{t-h+1}}, \dots, x_{w_t}]$, con maschera esplicita di assenza per $t < h - 1$. Catturano la sintassi e le espressioni fisse.
-2. **Viste temporali intermedie ($h \in \{8, 64, 256\}$).** Medie esponenziali causali pesate dalla salienza informativa $g(v) \in [0{,}05,\,1]$, con $g(\langle\mathrm{eos}\rangle) = 0$:
-   $$u_t^{(h)} = \frac{\sum_{i=0}^{t} (1 - \alpha_h)^{t-i}\,g(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t} (1 - \alpha_h)^{t-i}\,g(w_i),\; \varepsilon\big)}, \qquad \alpha_h = \frac{1}{h}$$
-   La salienza $g(v)$ è una funzione crescente dell'informazione $-\log \pi_v$, normalizzata fra il 5° e il 95° percentile del vocabolario: la punteggiatura e le parole funzionali pesano poco, i termini portatori di contenuto pesano molto. Così un a-capo o una virgola non sovrascrivono l'argomento della frase.
-3. **Vista globale sull'intero prefisso ($h = \infty$).** Media cumulativa pesata per salienza dall'inizio del documento, senza finestre né troncamenti, con stato costante per sequenze da dieci a dieci milioni di simboli:
-   $$u_t^{(\infty)} = \frac{\sum_{i=0}^{t} g(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t} g(w_i),\; \varepsilon\big)}$$
-   accompagnata dal logaritmo della posizione nel documento, che permette di distinguere l'inizio dalla parte centrale di un testo.
-4. **Vista episodica causale.** Una memoria esatta del documento corrente che associa a ogni *cue* — la coppia degli ultimi due simboli, oppure un singolo simbolo saliente — l'insieme dei simboli che lo hanno seguito nelle occorrenze precedenti dello stesso documento (sezione 3.3).
-
-Ogni vista intermedia e globale porta con sé anche un'**ancora**, cioè le prime coordinate del contesto del simbolo corrente, così che il riassunto del passato venga sempre letto alla luce del simbolo appena osservato.
-
-#### 3.3 · Memoria temporale e memoria episodica sono oggetti diversi
-
-Le medie esponenziali **riassumono** il passato: comprimono un numero illimitato di simboli in un vettore di dimensione fissa e quindi, per il principio dei cassetti, non possono restituire l'identità esatta di un evento remoto. Nessuna quantità di tracce temporali garantisce il ricordo esatto. La memoria episodica serve invece a **recuperare** informazione specifica e per questo conserva identità, non proiezioni.
-
-Per ogni documento si costruisce in modo incrementale una tabella che associa a ogni cue $c$ i conteggi $n_v(c)$ dei simboli $v$ che lo hanno seguito, con totale $n(c) = \sum_v n_v(c)$. Alla posizione $t$ il cue attivo è la coppia $(w_{t-1}, w_t)$ se già osservata nel documento, altrimenti il singolo simbolo $w_t$ se saliente. La distribuzione episodica è
-$$P_{\mathrm{ep}}(v \mid c) = \frac{n_v(c) + \kappa_c\,\hat{\pi}_v}{n(c) + \kappa_c}$$
-con $\kappa_c = 1$ per un cue di due simboli e $\kappa_c = 2$ per un cue di un solo simbolo. Questa espressione è esattamente il limite a rango pieno della ricostruzione in $L^2(\pi)$ (sezione 4.1) del vettore semantico medio dei seguaci $\hat{y}(c) = \sum_v n_v(c)\,e_v / (n(c) + \kappa_c)$: quando la base comprende tutte le funzioni indicatrici dei simboli, ricostruire la media semantica restituisce i conteggi stessi. La memoria episodica usa dunque la rappresentazione esatta perché, a differenza dei concetti, non deve generalizzare ma ricordare.
-
-La memoria non dipende dalla distanza temporale: lo stesso cue recupera lo stesso evento a dieci o a diecimila simboli di distanza. Il suo **supporto informativo** è
-$$s(c) = n(c)\,\sqrt{g(w_{t-1})\,g(w_t)} \quad \text{(cue di due simboli)}, \qquad s(c) = 0{,}4\;n(c)\,g(w_t) \quad \text{(cue di un simbolo)}$$
-La ripetizione di una coppia di parole funzionali frequenti è in gran parte casuale e porta poca informazione; la ripetizione di una coppia di termini rari, come un nome proprio, è quasi sempre un riferimento allo stesso episodio. Pesare il conteggio per la salienza dei simboli del cue separa le due situazioni senza parametri aggiuntivi. In generazione i simboli prodotti dal modello aggiornano tutte le altre viste ma non vengono inseriti nella memoria episodica, per evitare cicli auto-rinforzanti.
+Per evitare la materializzazione di tensori tridimensionali di ordine $(K \times K \times d_x)$ durante la scansione di tabelle ad alta dimensionalità, ACAN 12 applica il **teorema di Huygens-Steiner in forma matriciale bidimensionale**. Posto $\tilde{\mu}_{aj} = \hat{\mu}_{aj} / \sqrt{\bar{v}_{0,j}}$ e detta $S_a = \sum_{j=1}^{d_x} (Q_{aj} - C_a \hat{\mu}_{aj}^2)/\bar{v}_{0,j}$ la dispersione interna scalata, la dispersione dell'unione $a \cup b$ soddisfa esattamente:
+$$S_{a \cup b} = S_a + S_b + \frac{C_a\,C_b}{C_a + C_b}\,\|\tilde{\mu}_a - \tilde{\mu}_b\|_2^2, \qquad \|\tilde{\mu}_a - \tilde{\mu}_b\|_2^2 = \|\tilde{\mu}_a\|_2^2 + \|\tilde{\mu}_b\|_2^2 - 2\,\langle \tilde{\mu}_a, \tilde{\mu}_b \rangle$$
+L'intera matrice $K \times K$ dei costi di fusione $\Delta\mathcal{R}(a, b)$ si ottiene così con un solo prodotto matriciale simmetrico $\tilde{M}\tilde{M}^\top$ di complessità $\mathcal{O}(K^2 d_x)$ in memoria $\mathcal{O}(K^2 + K d_x)$.
 
 ---
 
-### 4 · Teorema di ricostruzione e Meta-Modello
+### 3 · Codifica tabellare causale di un testo di lunghezza arbitraria
 
-#### 4.1 · Teorema di ricostruzione in $L^2(\pi)$
+#### 3.1 · Spazio semantico dei simboli e gruppi lessicali
 
-In ciascuna vista $m$ il modello concettuale sulla tabella $[X^{(m)} \,\|\, Y]$ accumula statistiche sufficienti estensive $(C_{m,k}, U_{m,k}^{(x)}, Q_{m,k}^{(x)}, U_{m,k}^{(y)})$, dove $U_{m,k}^{(y)} = \sum_t T_{t,k}^{(m)}\,e_{w_{t+1}} \in \mathbb{R}^\ell$ somma soltanto le ultime $\ell$ colonne, senza istogrammi di cardinalità $V$.
+Sia $\pi \in \Delta^{V-1}$ la distribuzione marginale lisciata dei simboli stimata sul primo blocco mescolato del corpus. Dalle co-occorrenze direzionali a corto raggio tra simbolo corrente e simboli successivi, normalizzate secondo l'analisi delle corrispondenze canoniche in $L^2(\pi)$, si estrae tramite decomposizione spettrale troncata una base centrata e $\pi$-ortonormale $\tilde{E} \in \mathbb{R}^{V \times \ell}$:
+$$\sum_{v=1}^{V} \pi_v\,\tilde{e}_v = 0, \qquad \sum_{v=1}^{V} \pi_v\,\tilde{e}_v\,\tilde{e}_v^\top = I_\ell$$
+dalla quale si ricavano:
+1. i **versori direzionali** $u_v = \tilde{e}_v / \max(\|\tilde{e}_v\|_2, \varepsilon) \in \mathbb{S}^{\ell-1}$, che conservano la geometria angolare fine di ciascun simbolo all'interno del vocabolario;
+2. i **vettori bersaglio condizionati in norma** $e_v = u_v \cdot \big(\tau\,\tanh(\|\tilde{e}_v\|_2 / \tau)\big) \in \mathbb{R}^\ell$, dove $\tau$ è multiplo della norma mediana dei simboli attivi: la saturazione radiale morbida impedisce che simboli rarissimi (per i quali $\pi_v^{-1/2}$ sarebbe arbitrariamente grande) dominino i secondi momenti gaussiani $Q$ delle ultime $\ell$ colonne della tabella;
+3. le **coordinate causali di contesto** $x_v \in \mathbb{R}^{d_x}$, ricavate dai vettori singolari sinistri della stessa decomposizione e standardizzate in $L^2(\pi)$;
+4. una partizione semantica bilanciata del vocabolario in $G \approx \sqrt{V}$ **gruppi lessicali** $g(v) \in \{1, \dots, G\}$, appresa sui vettori $e_v$ tramite iterazioni di gradiente naturale gaussiano;
+5. la **salienza informativa** $g_{\mathrm{sal}}(v) \in [0{,}05,\,1]$, funzione crescente dell'autoinformazione $-\log \pi_v$ ancorata tra il simbolo più frequente del corpus e il 95° percentile (con $g_{\mathrm{sal}}(\langle\mathrm{eos}\rangle) = 0$).
 
-**Teorema.** *Sia $P$ una distribuzione sui simboli appartenente al sottospazio canonico $P(v) = \pi_v\,(1 + \langle a, e_v \rangle)$ con $a \in \mathbb{R}^\ell$. Allora il momento atteso delle ultime $\ell$ colonne coincide con il vettore dei coefficienti:*
-$$\mathbb{E}_{v \sim P}[e_v] = \sum_{v=1}^{V} \pi_v\,\big(1 + \langle a, e_v\rangle\big)\,e_v = \underbrace{\sum_v \pi_v e_v}_{=\,0} + \underbrace{\Big(\sum_v \pi_v e_v e_v^\top\Big)}_{=\,I_\ell}\,a = a$$
-*Di conseguenza la media empirica $\mu^{(y)}$ delle colonne bersaglio di un concetto è uno stimatore non distorto dei coefficienti della proiezione ortogonale, in $L^2(\pi)$, della densità $P/\pi$ sul sottospazio generato da $\{1, e_{\cdot,1}, \dots, e_{\cdot,\ell}\}$.* $\square$
+#### 3.2 · Una singola riga causale per ogni posizione del testo
 
-La distribuzione predittiva di un concetto si ottiene quindi in forma chiusa, con restringimento empirico di Bayes $\mu_{m,k}^{(y)} = U_{m,k}^{(y)}/(C_{m,k} + \kappa_m)$ verso il riferimento e link positivo $\phi_\varepsilon(z) = \max(z, \varepsilon)$ che garantisce probabilità strettamente positive:
-$$P_{m,k}(v) = \frac{\pi_v\,\phi_\varepsilon\!\big(1 + \langle \mu_{m,k}^{(y)},\, e_v\rangle\big)}{Z_{m,k}}, \qquad Z_{m,k} = \sum_{u=1}^{V} \pi_u\,\phi_\varepsilon\!\big(1 + \langle \mu_{m,k}^{(y)},\, e_u\rangle\big)$$
-**Corollario (normalizzazione esatta).** Se $\|\mu_{m,k}^{(y)}\|\,\max_u \|e_u\| < 1 - \varepsilon$, per la disuguaglianza di Cauchy-Schwarz $1 + \langle \mu, e_u \rangle > \varepsilon$ per ogni $u$, il link è lineare e
-$$Z_{m,k} = \sum_u \pi_u + \Big\langle \mu,\, \sum_u \pi_u e_u \Big\rangle = 1$$
-esattamente, senza alcuna somma sul vocabolario. Solo i concetti molto concentrati richiedono il calcolo esplicito di $Z$, eseguito una volta per concetto al momento dell'aggiornamento.
+Dato un documento $(w_0, w_1, \dots, w_{T-1})$ di lunghezza arbitraria $T \ge 2$, la codifica tabellare genera una matrice di $T - 1$ righe, una per ciascuna posizione $t \in \{0, \dots, T - 2\}$:
+$$R_t = \Big[\, X_t^{\mathrm{loc}} \;\Big|\; X_t^{\mathrm{ema}} \;\Big|\; X_t^{\mathrm{glob}} \;\Big|\; \underbrace{e_{w_{t+1}}}_{Y_t \in \mathbb{R}^\ell} \,\Big] \in \mathbb{R}^{d_x^{\mathrm{tot}} + \ell}$$
+**Le ultime $\ell$ colonne $Y_t = e_{w_{t+1}}$ costituiscono il vettore semantico del prossimo simbolo da predire.** Le $d_x^{\mathrm{tot}}$ colonne predittive che le precedono codificano in modo strettamente causale tutto ciò che è accaduto fino alla posizione $t$, articolando simultaneamente il dettaglio locale, il riassunto multi-scala e l'intero prefisso:
 
-Il teorema spiega perché la sola regressione sulle ultime $\ell$ colonne basta a produrre un modello generativo: imparare la media di $Y$ in ogni concetto equivale a imparare la migliore approssimazione di rango $\ell$ della distribuzione del prossimo simbolo. I modelli che invece decodificano il vettore predetto per vicinanza euclidea al simbolo più prossimo, ignorando la misura $\pi$, collassano sul centro dello spazio e producono perdite superiori a quelle della distribuzione uniforme.
+1. **Colonne di ordine locale immediato ($X_t^{\mathrm{loc}}$).** Concatenano le coordinate di contesto degli ultimi $H_{\mathrm{loc}} = 3$ simboli $[x_{w_t},\, m_{t,1}\,x_{w_{t-1}},\, m_{t,2}\,x_{w_{t-2}}]$ insieme agli indicatori binari di presenza $m_{t,\delta} = \mathbb{I}[t \ge \delta]$, che codificano senza distorsione i bordi iniziali del documento secondo l'ipotesi MAR, accompagnati dalle chiavi intere prive di collisioni $k_t^{(1)}, k_t^{(2)}, k_t^{(3)}$ degli ultimi uno, due e tre simboli.
+2. **Colonne di persistenza temporale multi-scala ($X_t^{\mathrm{ema}}$).** Per una progressione di orizzonti temporali $h \in \mathcal{H}$ (ad esempio $h \in \{8, 64, 512\}$), la riga contiene le medie mobili esponenziali causali pesate per salienza informativa:
+   $$u_t^{(h)} = \frac{\sum_{i=0}^{t-1} (1 - \alpha_h)^{t-1-i}\,g_{\mathrm{sal}}(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t-1} (1 - \alpha_h)^{t-1-i}\,g_{\mathrm{sal}}(w_i),\; \varepsilon\big)}, \qquad \alpha_h = \frac{1}{h}$$
+   Poiché la punteggiatura e i connettivi ad altissima frequenza hanno salienza minima mentre sostantivi, verbi ed entità hanno salienza prossima a $1$, le tracce temporali conservano il tema semantico della frase e del paragrafo senza lasciarsi diluire dai simboli funzionali.
+3. **Colonne dell'intero prefisso illimitato ($X_t^{\mathrm{glob}}$).** Contengono la media cumulativa pesata per salienza dall'inizio del documento fino a $t - 1$, senza alcuna finestra fissa né troncamento, affiancata dalla coordinata di posizione $\log(1 + t)$:
+   $$u_t^{(\infty)} = \frac{\sum_{i=0}^{t-1} g_{\mathrm{sal}}(w_i)\,x_{w_i}}{\max\!\big(\sum_{i=0}^{t-1} g_{\mathrm{sal}}(w_i),\; \varepsilon\big)}$$
+   Qualunque sia la lunghezza $T$ del documento — dieci simboli o un milione di simboli — la riga $R_t$ conserva larghezza fissa $d_x^{\mathrm{tot}} + \ell$ e si aggiorna da $t$ a $t + 1$ in tempo e memoria $\mathcal{O}(1)$.
 
-#### 4.2 · Il Meta-Modello: un modello di modelli pesato per certezza
+#### 3.3 · Distinzione strutturale fra riassunto temporale e memoria episodica
 
-Ogni vista produce in ogni posizione una propria distribuzione $P_m(\cdot \mid X_t^{(m)})$ e una propria **certezza campionaria** $\gamma_{t,m} \in [0, 1]$:
-- per le viste locali $\gamma_{t,m} = C_{t,m}/(C_{t,m} + \tau_m)$, dove $C_{t,m}$ è il numero di volte in cui il contesto esatto è stato osservato;
-- per le viste continue $\gamma_{t,m} = \bar{C}_{t,m}/(\bar{C}_{t,m} + \tau)$, con $\bar{C}_{t,m}$ massa effettiva dei concetti più responsabili per la riga, e $\gamma = 0$ se non esiste ancora storia nel documento;
-- per la vista episodica $\gamma_{t,\mathrm{ep}} = s(c)/(s(c) + 1{,}5)$, e $\gamma = 0$ se il cue non è mai comparso.
+Le tracce esponenziali $u_t^{(h)}$ e la media globale $u_t^{(\infty)}$ **riassumono** il passato continuo: comprimono una storia arbitrariamente lunga in un vettore reale di dimensione finita e, per il principio dei cassetti, non possono garantire il recupero esatto dell'identità di uno specifico nome, codice o variabile comparso centinaia di simboli prima. La **memoria episodica** assolve una funzione matematicamente distinta: **recuperare eventi specifici** osservati nel prefisso dello stesso documento, indipendentemente dalla distanza temporale.
 
-Il **Meta-Modello** combina le viste come miscela convessa:
-$$p(w_{t+1} = v \mid w_{0:t}) = \sum_{m=1}^{M} \omega_{t,m}\,P_m\!\big(v \mid X_t^{(m)}\big) + \omega_{t,0}\,\hat{\pi}_v, \qquad \omega_{t,m} = \frac{\alpha_m\,\gamma_{t,m}}{\sum_{j=0}^{M} \alpha_j\,\gamma_{t,j}}$$
-dove la componente $0$ è la distribuzione di ripiego $\hat{\pi}$ con $\gamma_{t,0} = 1$, che garantisce un denominatore strettamente positivo e probabilità non nulle su ogni simbolo. Le affidabilità globali $\alpha_m \ge 0$, $\sum_m \alpha_m = 1$, sono stimate per **massima verosimiglianza** su un insieme di calibrazione disgiunto dai dati che formano i concetti, con l'algoritmo EM per misture a pesi modulati:
-$$r_{t,m} = \frac{\omega_{t,m}\,P_m(w_{t+1})}{\sum_j \omega_{t,j}\,P_j(w_{t+1})}, \qquad \alpha_m \leftarrow \frac{\sum_t r_{t,m}}{\sum_t \gamma_{t,m}\big/\sum_j \alpha_j \gamma_{t,j}}$$
-seguito dalla normalizzazione $\sum_m \alpha_m = 1$. Ogni iterazione non diminuisce la log-verosimiglianza di calibrazione.
-
-Il comportamento risultante è quello di un modello di modelli: quando un contesto locale raro o un cue episodico non è mai stato osservato la vista si spegne analiticamente in quella posizione e il peso passa alle scale intermedie e globali; quando un pattern locale frequente o un riferimento episodico specifico ha supporto elevato, esso prende il controllo senza diluire le altre posizioni. Nessuna scala è privilegiata a priori.
+Per ciascun documento (azzerando lo stato a ogni delimitatore $\langle\mathrm{eos}\rangle$) si mantiene in modo causale una tabella associativa sparsa che indicizza gli **indizi salienti** $c_t$: le coppie $(w_{t-1}, w_t)$ contenenti almeno un simbolo informativo ($\max(g_{\mathrm{sal}}(w_{t-1}), g_{\mathrm{sal}}(w_t)) > \tau_{\mathrm{ep}}$) e, in subordine, i singoli simboli ad alta salienza. Per ogni indizio $c$ già comparso nel prefisso $w_{0:t-1}$ la tabella conserva il conteggio totale delle occorrenze $M_{\mathrm{ep}}(c)$, il numero di seguaci distinti $D_{\mathrm{ep}}(c)$ e le frequenze esatte $N_{\mathrm{ep}}(c, v)$ dei simboli $v$ che lo hanno immediatamente seguito nel documento corrente. In questo modo la memoria episodica partecipa alla predizione attraverso **lo stesso identico operatore di lettura categoriale** $\mathcal{C}_{\kappa_{\mathrm{ep}}}$ delle colonne discrete della tabella (sezione 4.3), senza introdurre misture esterne. Durante la generazione autoregressiva i simboli sintetizzati dal modello aggiornano lo stato continuo ma non scrivono nuovi episodi nella tabella del documento, impedendo cicli auto-rinforzanti.
 
 ---
 
-### 5 · Apprendimento: gradiente naturale, morfogenesi convalidata e monotonia
+### 4 · Grafo gerarchico multi-strato dei concetti e catena di lettura probabilistica
 
-#### 5.1 · Teorema di unificazione: gradiente naturale di Fisher ed EM
+#### 4.1 · Scoperta dei livelli generali e dei livelli residui profondi
 
-Sia $\eta = (\eta_1, \dots, \eta_K)$ la parametrizzazione canonica di una famiglia esponenziale regolare di miscela e sia $S_k = \nabla A(\eta_k)$ la corrispondente parametrizzazione nei **momenti attesi** (massa relativa, primo e secondo momento per unità di osservazione).
+Standardizzata la tabella causale $[X \mid Y]$ in coordinate a media nulla e varianza unitaria $z_r^{(1)} \in \mathbb{R}^{d_x^{\mathrm{tot}} + \ell}$ (con scala a priori unitaria $v_{0,rj}^{(1)} = 1$), il modello concettuale non si arresta a una partizione piatta ma costruisce una **gerarchia profonda di livelli residui** $l = 1, 2, \dots, L$:
 
-**Teorema (gradiente naturale sui dati completi ed EM).** *Fissate le responsabilità su un blocco $B_t$, il gradiente naturale del funzionale variazionale di evidenza $\mathcal{F}$ rispetto alla metrica di Fisher sui dati completi coincide con lo scarto fra le statistiche sufficienti empiriche del blocco e quelle correnti:*
-$$\widetilde{\nabla}_{S_k} \mathcal{F} = \widehat{S}_k(B_t) - S_k^{(t)}, \qquad S_k^{(t+1)} = (1 - \rho_t)\,S_k^{(t)} + \rho_t\,\widehat{S}_k(B_t)$$
+1. **Scansione diadica e percorso di generalizzazione.** Sul livello $l$, una scansione diadica a blocchi guidata dal costo di Huygens-Steiner $\Delta\mathcal{R}$ riduce le osservazioni a una famiglia fine di concetti candidati, raffinata con iterazioni EM su tutte le coordinate $[X \mid Y]$ con pesatura bilanciata tra blocco predittivo e blocco bersaglio ($w_y\,\ell = \sum_{j=1}^{d_x^{\mathrm{tot}}} w_{x,j}$). Lungo il percorso di fusione da $K_{\max}$ fino a $1$ concetto si misurano sia il **criterio strutturale di coppia**:
+   $$\mathcal{J}_{\mathrm{pair}}(K) = \frac{1}{N(N-1)} \sum_{k=1}^{K} C_k(C_k - 1)\,\frac{1}{d}\sum_{j=1}^{d}\left(1 - \min\!\left(\frac{\hat{\sigma}_{kj}^2}{\bar{v}_{0,kj}},\, 2\right)\right)$$
+   sia il vettore delle log-verosimiglianze predittive puntuali $\ell_r(K) = \log p_K(w_{r,\mathrm{next}} \mid X_r)$ su un insieme di calibrazione fuori campione.
+2. **Selezione parsimoniosa mediante errore standard accoppiato (paired 1-SE).** Detto $K^\star = \arg\max_K \bar{\ell}(K)$ il taglio di massima verosimiglianza empirica fuori campione, l'errore standard della differenza **accoppiata** posizione per posizione rispetto a un taglio più parsimonioso $K < K^\star$ vale:
+   $$\Delta_r(K) = \ell_r(K^\star) - \ell_r(K), \qquad \mathrm{SE}_{\mathrm{pair}}(K) = \sqrt{\frac{\frac{1}{N_{\mathrm{cal}} - 1}\sum_{r=1}^{N_{\mathrm{cal}}} \big(\Delta_r(K) - \bar{\Delta}(K)\big)^2}{N_{\mathrm{cal}}}}$$
+   Poiché elimina la varianza intrinseca tra posizioni facili e difficili del testo, $\mathrm{SE}_{\mathrm{pair}}$ è oltre un ordine di grandezza più preciso dell'errore standard marginale non accoppiato e seleziona il minimo numero di concetti $K_{\mathrm{work}}$ tale che $\bar{\Delta}(K_{\mathrm{work}}) \le \mathrm{SE}_{\mathrm{pair}}(K_{\mathrm{work}})$. Per il primo livello ($l = 1$), quando il criterio di coppia individua un livello più generale $K_{\mathrm{gen}} < K_{\mathrm{work}}$ entro la soglia di equivalenza strutturale, esso costituisce la radice generale del grafo, lasciando i dettagli al livello residuo successivo.
+3. **Passaggio allo scarto residuo ($l \to l + 1$).** Valutate sulle sole colonne osservate di contesto ($w_{\mathrm{obs},j} = 0$ per $j > d_x^{\mathrm{tot}}$) le responsabilità causali $T_{\mathrm{obs},rk}^{(l)} = p(z_r^{(l)} = k \mid X_r)$ del livello $l$, ogni livello successivo $l + 1$ osserva **lo scarto non spiegato** dallo strato superiore insieme alla varianza residua attesa come nuova scala a priori:
+   $$z_r^{(l+1)} = z_r^{(l)} - \sum_{k=1}^{K_l} T_{\mathrm{obs},rk}^{(l)}\,g_k^{(l)}, \qquad v_{0,rj}^{(l+1)} = \max\!\left(\sum_{k=1}^{K_l} T_{\mathrm{obs},rk}^{(l)}\,v_{kj}^{(l)},\; \varepsilon_v\right)$$
 
-*Dimostrazione.* Nella coppia duale $(\eta_k, S_k)$ legata dalla trasformata di Legendre, lo jacobiano $\partial S_k/\partial \eta_k = \nabla^2 A(\eta_k)$ coincide con l'informazione di Fisher per osservazione completa. Il gradiente euclideo rispetto a $\eta_k$ vale $\widehat{S}_k(B_t) - S_k^{(t)}$; applicando l'inversa della metrica e trasformando nella coordinata duale, le matrici di curvatura si cancellano. Per convessità del dominio dei momenti validi, ogni interpolazione con $\rho_t \in (0, 1]$ resta ammissibile senza proiezioni. $\square$
+#### 4.2 · Topologia a grafo aciclico diretto (DAG) multi-genitore ed esitazioni intra-strato
 
-Con $\rho_t = 1$ si ottiene il passo di massimizzazione esatta di EM, con aumento monotono della verosimiglianza. Nel regime di streaming il sistema usa la forma additiva equivalente, in cui le statistiche estensive dei blocchi successivi si sommano senza dimenticanza:
-$$\Sigma_k \leftarrow \Sigma_k + \widehat{\Sigma}_k(B_t)$$
-che corrisponde a un passo $\rho_t = W(B_t)/W(B_{1:t})$ decrescente come l'inverso della quantità di dati letti: ogni simbolo del corpus pesa esattamente quanto gli altri, indipendentemente dal passo in cui è stato letto.
+Poiché $z_r^{(l+1)}$ viene scoperto sull'insieme globale dei residui e non confinato rigidamente dentro un singolo nodo padre, uno stesso concetto residuo $c \in \{1, \dots, K_l\}$ raccoglie e specializza posizioni provenienti da **più concetti generali** $p \in \{1, \dots, K_{l-1}\}$ dello strato precedente. La matrice di transizione inter-strato:
+$$P_{p,c}^{(l)} = \frac{\sum_{r} T_{\mathrm{obs},rp}^{(l-1)}\,T_{\mathrm{obs},rc}^{(l)}}{\sum_{r} T_{\mathrm{obs},rc}^{(l)}}, \qquad \sum_{p=1}^{K_{l-1}} P_{p,c}^{(l)} = 1$$
+definisce gli archi orientati di specializzazione multi-genitore del grafo aciclico diretto, con fattore di arricchimento (*lift*) $P_{p,c}^{(l)} / \pi_p^{(l-1)}$. Simultaneamente, all'interno di ciascuno strato $l$, la matrice di co-attivazione $E_{ij}^{(l)} = \frac{1}{N}\sum_r T_{\mathrm{obs},ri}^{(l)}\,T_{\mathrm{obs},rj}^{(l)}$ ($i \neq j$) misura gli archi simmetrici di esitazione contestuale tra concetti affini.
 
-#### 5.2 · Morfogenesi strutturale convalidata
+#### 4.3 · Catena markoviana unificata di lettura probabilistica
 
-Né il numero di viste attive né il numero di concetti in ciascuna vista sono fissati all'avvio.
+Alla posizione $t$, a partire dalla distribuzione marginale corrente $p^{(0)}(v) = \hat{\pi}_v$ sui simboli e $p_{\mathrm{grp}}^{(0)}(g) = \sum_{v:\,g(v)=g} \hat{\pi}_v$ sui gruppi lessicali, la distribuzione predittiva attraversa in cascata i livelli $l = 1, \dots, L$ del grafo concettuale e le tabelle discrete condizionate:
 
-1. **Attivazione delle viste.** Gli ordini locali $h = 2, 3$ si attivano quando esistono abbastanza contesti distinti ripetuti; gli orizzonti $h = 8, 64, 256, \infty$ si attivano quando il 90° percentile della lunghezza dei documenti supera la scala corrispondente, cioè quando esiste un passato da riassumere a quella distanza; la vista episodica si attiva quando almeno lo $0{,}5\%$ delle posizioni dispone di un cue già osservato. Le affidabilità $\alpha_m$ stabiliscono poi quanto ciascuna vista conta: una scala ridondante riceve peso prossimo a zero e diventa inerte.
-2. **Promozione nelle viste locali.** Un contesto esatto entra nella tabella della vista quando raggiunge il conteggio minimo dell'ordine, entro una capacità proporzionale al budget di memoria; al raggiungimento della capacità restano i contesti con massa maggiore. Le somme $U^{(y)}$ dei contesti già presenti si aggiornano in modo esatto.
-3. **Divisione guidata dai dati nelle viste continue.** Ogni riga di un blocco viene assegnata al concetto di massima responsabilità. Per un concetto con massa e varianza residua elevate si considerano le righe che gli appartengono, si individua l'asse di contesto di massima varianza e le si divide alla mediana di quell'asse. La divisione è proposta solo se le due metà predicono futuri realmente diversi: le medie dei loro vettori bersaglio devono avere coseno non superiore a $0{,}96$ e distanza almeno $0{,}05$. Le statistiche dei figli sono costruite in modo da **conservare esattamente** quelle del padre,
-   $$\Sigma_a + \Sigma_b = \Sigma_p$$
-   ripartendo la storia accumulata nei passi precedenti in proporzione alla frazione di massa osservata nel blocco corrente; nessun conteggio viene creato o perso.
-4. **Fusione delle ridondanze.** Due concetti della stessa vista i cui centri di contesto e di bersaglio sono quasi coincidenti (coseno oltre $0{,}992$) vengono fusi sommando le loro statistiche, $\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$.
-5. **Convalida fuori campione.** Ogni insieme di divisioni o fusioni proposte su un blocco viene accettato soltanto se la log-verosimiglianza della singola vista sull'insieme di calibrazione migliora di oltre $5 \cdot 10^{-4}$ nat per simbolo; altrimenti le statistiche restano quelle precedenti alla proposta, aggiornate con la sola somma additiva del blocco.
+1. **Raffinamento sul gruppo lessicale nel livello $l$:** accumulate nel livello $l$ le masse additive dei gruppi $N_{\mathrm{grp},kg}^{(l)}$, la distribuzione sui gruppi si aggiorna mediante lettura categoriale pesata per le responsabilità causali $T_{\mathrm{obs},tk}^{(l)}$:
+   $$p_{\mathrm{grp}}^{(l)}(g) = \sum_{k=1}^{K_l} T_{\mathrm{obs},tk}^{(l)}\,\frac{N_{\mathrm{grp},kg}^{(l)} + \kappa_{\mathrm{grp}}^{(l)}\,\max(D_{\mathrm{grp},k}^{(l)}, 1)\,p_{\mathrm{grp}}^{(l-1)}(g)}{M_{\mathrm{grp},k}^{(l)} + \kappa_{\mathrm{grp}}^{(l)}\,\max(D_{\mathrm{grp},k}^{(l)}, 1)}$$
+2. **Proiezione semantica nelle ultime $\ell$ colonne condizionata al gruppo:** la somma cumulativa delle aspettative residue sulle ultime $\ell$ colonne fornisce il vettore semantico atteso $\hat{y}_t^{(l)} = \mu_Y + \sigma_Y \odot \sum_{m=1}^{l} \sum_{k=1}^{K_m} T_{\mathrm{obs},tk}^{(m)}\,g_{k,Y}^{(m)} \in \mathbb{R}^\ell$, che modula la probabilità intra-gruppo tramite la famiglia esponenziale direzionale sui versori $u_v$:
+   $$q^{(l)}(v \mid g(v) = g) = \frac{\hat{\pi}_v\,\exp\!\big(\beta_l\,\langle \hat{y}_t^{(l)},\, u_v \rangle\big)}{\sum_{v':\,g(v')=g} \hat{\pi}_{v'}\,\exp\!\big(\beta_l\,\langle \hat{y}_t^{(l)},\, u_{v'} \rangle\big)}, \qquad p_{\mathrm{sem}}^{(l)}(v) = (1 - \eta_l)\,p^{(l-1)}(v) + \eta_l\,p_{\mathrm{grp}}^{(l)}(g(v))\,q^{(l)}(v \mid g(v))$$
+   con $\eta_1 = 1$ e $\eta_l \in [0, 1]$ per $l \ge 2$.
+3. **Raffinamento lessicale del concetto:** le statistiche categoriali dei seguaci del concetto $N_{\mathrm{tok},kv}^{(l)}$ applicano la lettura categoriale $\mathcal{C}_{\kappa_{\mathrm{tok}}^{(l)}}$ usando $p_{\mathrm{sem}}^{(l)}$ come distribuzione a priori:
+   $$p^{(l)}(v) = \sum_{k=1}^{K_l} T_{\mathrm{obs},tk}^{(l)}\,\mathcal{C}_{\kappa_{\mathrm{tok}}^{(l)}}\!\big(N_{\mathrm{tok},k}^{(l)},\, M_{\mathrm{tok},k}^{(l)},\, D_{\mathrm{tok},k}^{(l)},\, p_{\mathrm{sem}}^{(l)}\big)(v)$$
+4. **Lettura condizionata delle chiavi discrete e della memoria episodica:** la distribuzione $p^{(L)}$ uscente dall'ultimo strato del grafo attraversa infine la catena di lettura condizionata sulle tabelle additive sparse delle chiavi dei predecessori $k_t^{(1)}, k_t^{(2)}, k_t^{(3)}$ e sulla tabella episodica del documento corrente $c_t$, ciascuna governata dal proprio parametro di concentrazione calibrato $\kappa_s$:
+   $$p_{\mathrm{fin}}(v \mid w_{0:t}) = \big(\mathcal{C}_{\kappa_{\mathrm{ep}}} \circ \mathcal{C}_{\kappa_3} \circ \mathcal{C}_{\kappa_2} \circ \mathcal{C}_{\kappa_1}\big)\!\big(p^{(L)}\big)(v)$$
 
-#### 5.3 · Salvaguardia di monotonia sulla calibrazione
+**Proposizione (esattezza della normalizzazione e parità valutazione-generazione).** *Poiché ogni stadio della catena trasforma un vettore sul simplesso $\Delta^{V-1}$ in un vettore sul simplesso $\Delta^{V-1}$ tramite combinazioni convesse analiticamente normalizzate, vale identicamente $\sum_{v=1}^V p_{\mathrm{fin}}(v \mid w_{0:t}) = 1$ senza mai calcolare somme globali di rinormalizzazione sul vocabolario durante la valutazione di un simbolo noto. Di conseguenza la probabilità puntuale valutata in $\mathcal{O}(1)$ rispetto a $V$ su una sequenza osservata coincide fino alla precisione di macchina con la componente corrispondente dell'intera distribuzione generativa calcolata dal cursore causale.* $\square$
 
-L'accumulo additivo è esatto, ma la lettura che se ne ricava (le medie dei concetti, la struttura accettata, le affidabilità del Meta-Modello) può, su un singolo blocco poco rappresentativo, peggiorare la predizione fuori campione. Per questo prima di ogni blocco si fotografa la lettura corrente e se ne misura la perdita $\mathcal{L}_{\mathrm{cal}}^{\mathrm{prima}}$ sull'insieme di calibrazione. Dopo l'apprendimento del blocco e la ricalibrazione EM si misura $\mathcal{L}_{\mathrm{cal}}^{\mathrm{dopo}}$. Se
-$$\mathcal{L}_{\mathrm{cal}}^{\mathrm{dopo}} > \mathcal{L}_{\mathrm{cal}}^{\mathrm{prima}}$$
-la lettura precedente viene ripristinata **mantenendo le statistiche sufficienti accumulate**: il blocco non è perso, ma non può peggiorare il modello in uso finché ulteriori dati non ne rendono la lettura vantaggiosa. Per costruzione la successione delle perdite di calibrazione dei modelli accettati è non crescente.
+---
 
-La perdita misurata su un insieme di verifica indipendente non è identica a quella di calibrazione e può oscillare di qualche millesimo di nat; tuttavia, se calibrazione e verifica sono campioni della stessa distribuzione, la salvaguardia impedisce le derive sistematiche verso l'alto. La sezione 6.4 discute le cause di tali derive e come il protocollo di addestramento le elimina.
+### 5 · Apprendimento incrementale: gradiente naturale, morfogenesi del grafo e monotonia
+
+#### 5.1 · Teorema di equivalenza fra gradiente naturale di Fisher ed EM additivo
+
+Sia $\eta = (\eta_1, \dots, \eta_K)$ la parametrizzazione naturale di un livello esponenziale di miscela e sia $S_k = \nabla A(\eta_k)$ la parametrizzazione duale nei momenti attesi per unità di osservazione.
+
+**Teorema (gradiente naturale sui dati completi ed EM su flussi).** *Fissate le responsabilità a posteriori su un blocco di osservazioni $B_s$, il gradiente naturale del funzionale variazionale di evidenza $\mathcal{F}$ rispetto alla metrica d'informazione di Fisher sui dati completi coincide esattamente con lo scarto lineare nello spazio dei momenti:*
+$$\widetilde{\nabla}_{S_k} \mathcal{F} = \widehat{S}_k(B_s) - S_k^{(s)}, \qquad S_k^{(s+1)} = (1 - \rho_s)\,S_k^{(s)} + \rho_s\,\widehat{S}_k(B_s)$$
+*Nella forma estensiva $\Sigma_k \leftarrow \Sigma_k + \widehat{\Sigma}_k(B_s)$, che equivale al passo armonico esatto $\rho_s = W(B_s)/W(B_{1:s})$, ogni osservazione letta dall'inizio del flusso contribuisce con peso identico alle statistiche sufficienti di ogni livello del grafo.* $\square$
+
+#### 5.2 · Morfogenesi incrementale di concetti e strati residui
+
+Man mano che nuovi blocchi di righe tabellari arrivano dal flusso, la complessità del grafo concettuale non rimane congelata alla taglia del primo blocco ma si adatta attraverso tre operatori morfogenetici governati dal test accoppiato 1-SE sull'insieme di calibrazione:
+
+1. **Divisione conservativa dei concetti nello strato attivo.** I concetti di massa maggiore nello strato più profondo vengono esaminati sulle righe del nuovo blocco a essi assegnate: individuata la coordinata residua di massima varianza empirica e bipartito il campione alla mediana in due sotto-insiemi di frazioni $f_a$ e $f_b = 1 - f_a$ ($f_a + f_b = 1$) e scarti medi $\delta_a, \delta_b$, le statistiche storiche accumulate $\Sigma_p$ del concetto padre vengono ripartite nei due figli in modo da **conservarne esattamente la somma**:
+   $$C_a + C_b = C_p, \qquad U_a + U_b = U_p, \qquad Q_a + Q_b = Q_p, \qquad PV_a + PV_b = PV_p, \qquad N_a + N_b = N_p$$
+   La divisione viene mantenuta se e solo se il guadagno medio accoppiato di log-verosimiglianza su calibrazione supera un errore standard accoppiato ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$).
+2. **Fusione generalizzante delle ridondanze.** Quando due concetti dello stesso strato convergono verso centri quasi collineari (coseno superiore a $0{,}988$), si propone la loro unione esatta $\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$, accettandola ogni volta che la verosimiglianza fuori campione non peggiora oltre una frazione marginale dell'errore standard.
+3. **Scoperta incrementale di un nuovo strato residuo ($L \to L + 1$).** Dopo aver aggiornato gli $L$ strati esistenti e propagato i nuovi residui $z^{(L+1)}$, se $L < L_{\max}$ il motore esegue la scansione diadica sul residuo $z^{(L+1)}$: qualora emerga una famiglia di concetti residui $K_{L+1} > 1$ il cui miglioramento accoppiato fuori campione soddisfi $\bar{\Delta}_{L+1} > \mathrm{SE}_{\mathrm{pair}} + \delta_{\min}$, il nuovo livello viene aggiunto stabilmente in coda al grafo DAG.
+
+#### 5.3 · Calibrazione coordinata e salvaguardia di monotonia
+
+Al termine di ogni blocco i parametri di concentrazione $(\kappa_{\mathrm{grp}}^{(l)}, \beta_l, \eta_l, \kappa_{\mathrm{tok}}^{(l)})$ dei livelli e i pesi $(\kappa_1, \kappa_2, \kappa_3, \kappa_{\mathrm{ep}})$ della lettura condizionata vengono calibrati per discesa coordinata sulla perdita fuori campione $\mathcal{L}_{\mathrm{cal}}$ (ponendo automaticamente $\kappa_s = \infty$, cioè spegnendo lo stadio, qualora uno stadio non apporti guadagno). Se su un blocco atipico la perdita $\mathcal{L}_{\mathrm{cal}}^{\mathrm{dopo}}$ supera $\mathcal{L}_{\mathrm{cal}}^{\mathrm{prima}}$, la configurazione di lettura precedente viene ripristinata pur conservando le somme additive compatibili, garantendo la non-crescenza monotona dell'errore di calibrazione lungo i modelli accettati.
 
 ---
 
 ### 6 · Predizione
 
-#### 6.1 · Completamento universale su dati tabulari e bilanciamento dell'attributo bersaglio
+#### 6.1 · Completamento universale su dati tabulari con omissioni arbitrarie
 
-Dato un vettore parzialmente osservato $x_\Omega$, la probabilità a posteriori di ciascun concetto si ottiene per **marginalizzazione analitica** delle coordinate non osservate, il cui integrale su ciascun fattore indipendente vale esattamente $1$:
-$$p(z = k \mid x_\Omega) = \frac{\pi_k \prod_{j \in \Omega} p_j(x_j \mid z = k)}{\sum_{k'=1}^K \pi_{k'} \prod_{j \in \Omega} p_j(x_j \mid z = k')}$$
-Da questa responsabilità discende la distribuzione predittiva di qualsiasi attributo incognito $u \notin \Omega$:
-- **per un attributo continuo**, la mistura gaussiana $\sum_k p(z=k \mid x_\Omega)\,\mathcal{N}(x_u \mid \mu_{ku}, \sigma_{ku}^2)$, con valore atteso $\hat{x}_u = \sum_k p(z=k \mid x_\Omega)\,\mu_{ku}$ e varianza predittiva totale, aleatoria più epistemica, $\mathrm{Var}(x_u \mid x_\Omega) = \sum_k p(z=k \mid x_\Omega)\big(\sigma_{ku}^2 + (\mu_{ku} - \hat{x}_u)^2\big)$;
-- **per un attributo categoriale**, $p(x_u = v \mid x_\Omega) = \sum_k p(z=k \mid x_\Omega)\,\theta_{kuv}$ con decisione di Bayes $\hat{x}_u = \arg\max_v p(x_u = v \mid x_\Omega)$.
+Dato un vettore parzialmente osservato $x_\Omega$, a ciascun livello la responsabilità a posteriori di ogni concetto si ottiene per **marginalizzazione analitica esatta** delle coordinate non osservate $\bar{\Omega}$, il cui integrale sui fattori indipendenti vale identicamente $1$:
+$$p(z^{(l)} = k \mid x_\Omega) = \frac{\pi_k^{(l)} \prod_{j \in \Omega} p_j\!\big(x_j^{(l)} \;\big|\; z^{(l)} = k\big)}{\sum_{k'=1}^{K_l} \pi_{k'}^{(l)} \prod_{j \in \Omega} p_j\!\big(x_j^{(l)} \;\big|\; z^{(l)} = k'\big)}$$
+Sommando lungo i livelli residui $l = 1, \dots, L$ i centri condizionati $\sum_k p(z^{(l)} = k \mid x_\Omega)\,g_{ku}^{(l)}$, si ottiene per qualunque attributo continuo incognito $u \notin \Omega$ la predizione attesa multi-strato e la relativa incertezza epistemica e aleatoria; per qualunque attributo discreto $u \notin \Omega$ la catena di lettura categoriale e condizionata restituisce l'intera distribuzione di probabilità normalizzata sulle classi.
 
-Quando un attributo $y$ è il bersaglio supervisionato accanto a $m - 1$ attributi esplicativi, nella log-verosimiglianza congiunta gli si attribuisce peso $w_y = m - 1$, pari alla somma delle variabili esplicative, così che molte colonne rumorose non mettano in ombra la struttura discriminativa del bersaglio.
+Quando un insieme di colonne bersaglio è designato esplicitamente accanto a $d_x$ colonne esplicative, la log-verosimiglianza congiunta di addestramento bilancia il peso complessivo delle colonne bersaglio con quello delle colonne di riconoscimento, evitando che un elevato numero di descrittori continui oscuri il segnale predittivo del bersaglio.
 
-#### 6.2 · Predizione del prossimo simbolo come completamento tabellare
+#### 6.2 · Generazione linguistica come completamento delle ultime $\ell$ colonne
 
-Nel dominio testuale la predizione è lo stesso completamento: la riga $R_t$ ha osservate le colonne di contesto e incognite le ultime $\ell$. Per ogni vista la responsabilità dei concetti si calcola sul solo contesto, marginalizzando il bersaglio; la media ponderata dei momenti $\mu^{(y)}$ dei concetti responsabili, ricostruita con il teorema della sezione 4.1, fornisce la distribuzione della vista; il Meta-Modello combina le viste. Poiché ogni componente è una distribuzione normalizzata e la combinazione è convessa, il risultato è una distribuzione esatta su tutto il vocabolario.
+Nel dominio testuale l'interrogazione alla posizione $t$ fornisce come osservate le $d_x^{\mathrm{tot}}$ colonne causali di contesto $\Omega = \{1, \dots, d_x^{\mathrm{tot}}\}$ e lascia incognite le ultime $\ell$ colonne semantiche $\bar{\Omega} = \{d_x^{\mathrm{tot}} + 1, \dots, d_x^{\mathrm{tot}} + \ell\}$. Ogni livello $l$ del grafo concettuale calcola $T_{\mathrm{obs},t}^{(l)}$ su $\Omega$, sottrae il proprio centro ricostruito per formare il residuo destinato al livello $l + 1$ e aggiorna la distribuzione sul vocabolario secondo la catena della sezione 4.3.
 
-In generazione lo stato di tutte le viste avanza in tempo costante per simbolo: ultimi simboli per le viste locali, numeratore e denominatore delle medie esponenziali, somma cumulativa dell'intero prefisso, tabella episodica del documento corrente. I momenti dei concetti attivi vengono moltiplicati per $E$ in un unico prodotto matrice-vettore, e la distribuzione prodotta in streaming coincide numericamente con quella calcolata a blocchi sulla stessa sequenza. Il campionamento avviene con temperatura $T_{\mathrm{dec}}$ sulla distribuzione così ottenuta, e la generazione si interrompe sul delimitatore di fine documento.
+Durante la generazione autoregressiva un cursore causale mantiene lo stato esatto della riga tabellare in memoria $\mathcal{O}(1)$ rispetto alla lunghezza generata (gli ultimi tre simboli, numeratori e denominatori delle medie esponenziali, accumulatori dell'intero prefisso e tabella episodica del documento) e campiona il prossimo simbolo dalla distribuzione $p_{\mathrm{fin}}(\cdot \mid w_{0:t})$ scalata alla temperatura richiesta, arrestandosi sui marcatori di fine turno o fine documento.
 
-#### 6.3 · Misure d'informazione e leggi di scala
+#### 6.3 · Misure d'informazione, leggi di scala e prevenzione delle derive fuori campione
 
-La qualità predittiva su un insieme di verifica disgiunto di $N_{\mathrm{test}}$ posizioni è misurata dalla **log-verosimiglianza negativa media** in nat per simbolo e dalla **perplessità**:
-$$\mathrm{NLL} = -\frac{1}{N_{\mathrm{test}}} \sum_{t=1}^{N_{\mathrm{test}}} \log p(w_t \mid w_{<t}), \qquad \mathrm{PPL} = \exp(\mathrm{NLL})$$
-La perplessità è il numero effettivo di alternative equiprobabili fra cui il modello resta incerto a ogni passo; prima della lettura vale $V$, cioè $\mathrm{NLL}_0 = \log V \approx 10{,}37$ nat per $V = 32.000$.
+La qualità predittiva su un insieme di verifica disgiunto di $N_{\mathrm{test}}$ posizioni è quantificata dalla **log-verosimiglianza negativa media** in nat per simbolo e dalla **perplessità**:
+$$\mathrm{NLL} = -\frac{1}{N_{\mathrm{test}}} \sum_{t=1}^{N_{\mathrm{test}}} \log p_{\mathrm{fin}}(w_{t+1} \mid w_{0:t}), \qquad \mathrm{PPL} = \exp(\mathrm{NLL})$$
+Prima della lettura di qualunque testo il riferimento uniforme vale $\mathrm{NLL}_0 = \log V$ ($\approx 10{,}3735$ nat, ossia perplessità $32.000$ per $V = 32.000$). Al crescere del volume di testo letto $N$, dopo l'abbattimento rapido iniziale dovuto all'apprendimento delle frequenze marginali, della struttura sintattica locale e dei primi livelli concettuali, la discesa segue una legge di potenza asintotica $\mathrm{NLL}(N) \approx \mathrm{NLL}_\infty + A\,N^{-\alpha}$ ($\alpha > 0$) accompagnata dall'apertura selettiva di nuovi concetti e strati residui.
 
-Lungo l'addestramento su grandi corpus la discesa dell'errore segue due regimi:
-1. **Fase iniziale rapida:** nei primi milioni di simboli il modello assorbe le frequenze marginali e le regolarità sintattiche corte, abbattendo la NLL di oltre quattro nat.
-2. **Regime asintotico a legge di potenza:** l'affinamento delle dipendenze rare e a lungo raggio segue la legge di scala
-   $$\mathrm{NLL}(N) \approx \mathrm{NLL}_\infty + A\,N^{-\alpha} \qquad (\alpha > 0)$$
-   per cui riduzioni uguali in nat corrispondono a riduzioni moltiplicative costanti della perplessità ma richiedono volumi crescenti di testo. Su un asse lineare che include il punto iniziale $\log V$ la curva appare compressa pur continuando a scendere.
-
-#### 6.4 · Perché la perdita fuori campione può risalire e come lo si impedisce
-
-In un modello che somma statistiche esatte la perdita di verifica dovrebbe scendere al crescere dei dati. Se invece risale lungo i passi, la causa non è il volume di dati ma una delle seguenti incoerenze, ciascuna delle quali ACAN 12 elimina in modo esplicito.
-
-1. **Deriva di dominio nella lettura.** Un corpus formato dalla concatenazione di fonti diverse letto in ordine fa vedere al modello, passo dopo passo, distribuzioni diverse da quella di verifica, che invece le mescola tutte. La perdita di verifica sale ogni volta che il modello si specializza su una fonte. Il rimedio è leggere il corpus in **fasci di documenti permutati** una volta per tutte con seme fisso: ogni passo vede la stessa miscela della verifica.
-2. **Base costruita su un campione troppo piccolo.** Se la base $E$ viene stimata su un frammento del primo passo, essa rappresenta male i simboli che compaiono dopo. La base viene perciò costruita sull'intero primo passo, già mescolato.
-3. **Misura di riferimento incoerente.** Usare nella ricostruzione una misura diversa da quella sotto cui $E$ è ortonormale introduce un errore che cresce con i passi (sezione 3.1). La misura di riferimento è fissata; le frequenze aggiornate entrano solo nel ripiego.
-4. **Divisioni non convalidate.** Una divisione che dà ai figli lo stesso bersaglio aumenta il numero di concetti senza aumentare l'informazione e frammenta la massa. Le divisioni sono proposte solo se i figli predicono futuri diversi e accettate solo se migliorano la calibrazione (sezione 5.2).
-5. **Misura su campioni diversi.** Confrontare punti misurati su sottoinsiemi diversi della verifica produce oscillazioni apparenti. Tutti i punti, intermedi e finali, sono misurati sullo stesso insieme di verifica codificato una sola volta.
-
-Con queste condizioni e con la salvaguardia della sezione 5.3, la perdita di verifica decresce lungo i passi salvo fluttuazioni statistiche dell'ordine dell'errore standard della stima.
-
-#### 6.5 · Limiti strutturali
-
-Quando il numero di esempi $n$ è piccolo rispetto a un elevato numero di coordinate continue $m$ ($n \ll 8\,m$), la stima gaussiana continua diretta conserva l'ordinamento metrico dell'asse reale e ha efficienza campionaria superiore alla discretizzazione in intervalli quantilici, che trasforma ogni coordinata in simboli privi di continuità fra intervalli adiacenti. Nel dominio testuale il rango $\ell$ limita la nitidezza delle distribuzioni ricostruibili dai concetti: una distribuzione concentrata su un solo simbolo raro non appartiene al sottospazio di rango $\ell$ e viene approssimata in modo smussato. Questa è la ragione per cui le viste locali esatte e la memoria episodica a rango pieno sono indispensabili accanto alle viste continue.
+Affinché l'accumulo su decine di milioni di simboli riduca sistematicamente l'errore fuori campione senza oscillazioni spurie né derive di dominio, il protocollo garantisce quattro invarianti:
+1. **Permutazione deterministica per fasci documentali:** i documenti del corpus vengono raggruppati ai confini di $\langle\mathrm{eos}\rangle$ in fasci bilanciati e permutati una sola volta con seme fisso prima della lettura, cosicché ogni passo campioni la medesima distribuzione mista dell'insieme di verifica.
+2. **Stima dello spazio semantico sull'intero primo passo mescolato:** coordinate semantiche, gruppi lessicali e salienze vengono estratti sull'intero primo passo già permutato e mantenuti coerenti per tutti i passi successivi.
+3. **Conservazione additiva nelle divisioni e criterio accoppiato 1-SE:** nessuna modifica strutturale altera la somma delle statistiche storiche né viene accettata senza evidenza statistica fuori campione.
+4. **Insieme di verifica fisso codificato una sola volta:** tutte le valutazioni intermedie e di fine passo interrogano esattamente le stesse posizioni dell'insieme di verifica indipendente.
 
 ---
 
 ## Informatica
 
-ACAN 12 realizza la teoria precedente in un'architettura software modulare che opera su normali processori multicore con operazioni matriciali a blocchi, senza differenziazione automatica né ottimizzatori a gradiente, garantendo riprendibilità transazionale, memoria controllata e inferenza autonoma leggera.
+ACAN 12 traduce l'impianto matematico precedente in un'architettura software pura basata su algebra lineare densa e tabelle sparse ordinate su normali processori multicore, senza grafo di differenziazione automatica per l'apprendimento tabellare e sequenziale, con persistenza transazionale sicura ed esportazione autonoma priva di dipendenze proprietarie.
 
 ---
 
 ### 1 · Architettura del sistema e rappresentazione dei dati
 
-Il sistema è articolato in due processi disaccoppiati che comunicano tramite protocollo HTTP autenticato.
-- **Ambiente analitico interattivo:** gestisce sessioni indipendenti per ciascuna scheda del browser, con viste dedicate al caricamento e alla pulizia dei dati, all'addestramento del grafo concettuale tabulare, all'analisi diagnostica, alla previsione interattiva, alla gestione delle code generative e alla consultazione di questo documento. Supporta tabelle fino a un milione di righe mantenendo lo stato isolato per sessione.
-- **Servizio persistente di calcolo generativo:** processo autonomo che governa l'ingestione a blocchi dei corpus, la preparazione deterministica dei vocabolari, l'esecuzione sequenziale delle code di addestramento, la rotazione transazionale dei salvataggi su disco (registro relazionale con journal write-ahead e archivi binari immutabili dei tensori) e l'esposizione di interfacce standard di completamento e conversazione in streaming, protette da chiavi di spazio di lavoro a 256 bit.
+Il sistema opera attraverso due componenti disaccoppiati comunicanti via HTTP autenticato:
+- **Ambiente analitico e visuale interattivo:** gestisce sessioni isolate per scheda del browser, offrendo caricamento e tipizzazione automatica di dataset relazionali, addestramento ed esplorazione del grafo concettuale tabulare, completamento predittivo universale, governo delle code generative su grandi corpus, ispezione interattiva del grafo multi-strato dei concetti e del cammino causale di ogni risposta generata, nonché consultazione integrata di questo riferimento matematico e informatico.
+- **Servizio persistente di addestramento e inferenza:** processo autonomo che esegue la conversione incrementale di documenti e archivi multimodali, l'addestramento deterministico del vocabolario sub-lessicale, l'esecuzione a passi e sotto-blocchi delle code di apprendimento con pausa e ripresa atomica, la rotazione dei salvataggi con protezione delle tappe permanenti e del miglior modello, e l'esposizione di interfacce di generazione compatibili con i protocolli standard di completamento e dialogo.
 
-#### Codifica dei dati tabulari e dei flussi testuali
+#### Tipizzazione tabulare, tokenizzazione e fasci documentali
 
-1. **Rappresentazione tabulare.** I formati strutturati (CSV, fogli elettronici, JSON, Parquet, ARFF) vengono tipizzati distinguendo colonne numeriche continue, colonne categoriali e identificatori ad alta cardinalità, esclusi automaticamente come chiavi non predittive. Tutte le trasformazioni statistiche (centratura, scala, dizionari categoriali, quantili) sono calcolate **esclusivamente sulla partizione di addestramento** e applicate invariate a validazione e verifica. I valori assenti non vengono sostituiti con medie fittizie ma rappresentati da maschere esplicite che azzerano il loro peso nelle statistiche sufficienti.
-2. **Rappresentazione testuale e multimodale.** Testo libero, dialoghi strutturati, codice sorgente, libri elettronici e contenuti multimediali (immagini quantizzate su tavolozza percettiva ed estratti acustici spettrali racchiusi da marcatori dedicati) vengono convertiti in sequenze di interi tramite un vocabolario sub-lessicale a coppie di byte, tipicamente di $V = 32.000$ simboli, addestrato sul solo testo di addestramento, con inserimento sistematico del delimitatore $\langle\mathrm{eos}\rangle$ ai confini di documento.
-3. **Mescolamento deterministico per fasci documentali.** Il flusso di addestramento viene suddiviso ai confini di $\langle\mathrm{eos}\rangle$ in fasci compresi fra $4.096$ e $16.384$ simboli (con taglio massimo anche all'interno di sequenze prive di delimitatori) e i fasci vengono permutati una sola volta con seme fisso. Ogni passo e ogni sotto-blocco osservano così la stessa miscela di domini della verifica, pur conservando conteggi esatti e ripresa deterministica da qualunque passo salvato.
+1. **Tabelle strutturate.** Archivi CSV, fogli di calcolo, JSON, Parquet e ARFF vengono analizzati separando attributi continui, attributi categoriali e chiavi identificative ad alta cardinalità; medie, deviazioni standard e dizionari vengono calcolati esclusivamente sulla partizione di addestramento, mentre le omissioni restano codificate come maschere esplicite senza imputazioni preventive.
+2. **Flussi testuali e multimodali.** Testo, codice, dialoghi, documenti impaginati ed estratti multimodali quantizzati vengono trasformati in flussi di interi su un vocabolario tipico di $V = 32.000$ simboli addestrato sul solo corpus di addestramento, separando ogni documento con il simbolo $\langle\mathrm{eos}\rangle$ in modo che né le tracce esponenziali né la memoria episodica attraversino mai il confine tra due documenti distinti.
+3. **Fasci permutati riproducibili.** Il flusso viene ripartito ai confini di documento in fasci di $4.096$–$16.384$ simboli permutati deterministicamente: la posizione su disco di ciascun passo è nota analiticamente, consentendo ripresa immediata dopo un riavvio senza rileggere i passi già completati.
 
 ---
 
-### 2 · Pipeline algoritmica per dati tabulari
+### 2 · Pipeline algoritmica del motore concettuale tabulare
 
-L'addestramento di un modello concettuale tabulare procede in quattro fasi vettorizzate.
+Su qualunque tabella — originariamente relazionale oppure prodotta dalla codifica causale di un testo — il motore concettuale esegue la medesima pipeline vettorizzata:
 
-1. **Scansione a blocchi:** i dati numerici e le codifiche delle categorie vengono letti a blocchi di righe; masse, primi e secondi momenti e frequenze categoriali si accumulano con complessità lineare in $n$ e $m$.
-2. **Iterazione a punto fisso ($\rho = 1$):** a ogni passo le responsabilità $T \in \mathbb{R}^{n \times K}$ vengono valutate con l'espansione quadratica stabilizzata in log-spazio; i prodotti $T^\top X$ e $T^\top (X \odot X)$ producono direttamente le nuove statistiche, da cui si aggiornano in forma chiusa masse, centri, varianze regolarizzate e probabilità categoriali fino a convergenza.
-3. **Selezione gerarchica multi-scala:** partendo da una griglia fine di concetti, le coppie affini vengono unite sommando gli accumulatori; a ciascuna scala la verosimiglianza incrociata leave-one-out si calcola sottraendo dalle somme il contributo della riga stessa, $\Sigma_k^{(-r)} = \Sigma_k - w_r\,T_{rk}\,\sigma(x_r)$, e si sceglie la risoluzione migliore senza riaddestrare.
-4. **Calibrazione ed esportazione:** sulle attività di classificazione le soglie vengono calibrate sulla distribuzione predittiva fuori campione; il grafo multi-scala dei concetti viene serializzato in un documento autosufficiente pronto per l'inferenza.
+1. **Scansione diadica in memoria limitata:** i blocchi di righe vengono aggregati in un contatore binario di micro-concetti riducendo ciascun nodo tramite la matrice bidimensionale dei costi di Huygens-Steiner, con costo lineare nel numero di righe lette e indipendente dalla dimensione totale del flusso.
+2. **Raffinamento EM in spazio logaritmico stabilizzato:** le responsabilità gaussiane diagonali vengono calcolate tramite espansione quadratica matriciale $(Z \odot Z)\Lambda^\top - 2\,Z(G \odot \Lambda)^\top$, aggiornando in un unico passaggio matriciale masse $C$, somme lineari $U$, somme quadratiche $Q$, scale a priori $PV$ e conteggi categoriali sparsi $N$.
+3. **Costruzione ricorsiva dei livelli residui e del DAG:** sottratta l'aspettativa condizionata $T_{\mathrm{obs}}^{(l)} g^{(l)}$ valutata sulle sole colonne osservate, la procedura si riapplica sui residui finché il test accoppiato 1-SE certifica guadagno predittivo fuori campione, registrando per ogni livello la matrice densa dei genitori $P^{(l)}$ e gli archi di esitazione intra-strato.
+4. **Tabelle sparse ordinate per la lettura condizionata:** le chiavi intere a 64 bit delle colonne discrete vengono contate per blocchi e fuse per unione lineare di liste ordinate, mantenendo entro un tetto prefissato di memoria le chiavi di massa maggiore in tempo lineare mediante selezione parziale.
 
 ---
 
 ### 3 · Addestramento su un testo
 
-La coda generativa opera su CPU mediante operazioni matriciali a blocchi in precisione singola e doppia, secondo il protocollo seguente.
+L'addestramento generativo unificato procede su CPU per passi sequenziali (tipicamente da $200.000$ simboli ciascuno), suddivisi internamente in sotto-blocchi bilanciati di documenti per fornire telemetria continua e aggiornamenti regolari della curva di validazione:
 
-1. **Partizione tripartita del corpus.** Prima dell'avvio il corpus viene diviso in flusso di addestramento, percorso a passi; insieme di calibrazione, usato solo per stimare le affidabilità del Meta-Modello e per convalidare le modifiche strutturali, mai per formare i concetti; insieme di verifica indipendente, usato solo per misurare NLL e perplessità.
-2. **Permutazione dei fasci.** Il flusso di addestramento viene letto nell'ordine permutato dei fasci documentali descritto nella sezione 1, in passi di dimensione costante; ogni passo è un insieme di documenti completi.
-3. **Base semantica sul primo passo completo.** Sul primo passo, già mescolato, si costruisce la matrice di co-occorrenza sparsa simbolo corrente → simbolo successivo e se ne calcola la decomposizione ai valori singolari troncata pesata secondo l'analisi delle corrispondenze, ottenendo la base $\pi$-ortonormale $E$, le proiezioni di contesto e la salienza dei simboli. La misura di riferimento della base resta fissa per tutto l'addestramento.
-4. **Sotto-blocchi e accumulo additivo.** Ogni passo viene diviso in sotto-blocchi bilanciati di documenti. Per ciascun sotto-blocco si estraggono in modo vettorizzato le viste di tutte le posizioni (filtri ricorsivi lineari per le medie esponenziali, somme cumulative per l'intero prefisso, scansione lineare per la memoria episodica); si sommano esattamente le statistiche delle viste locali e continue; si propongono e convalidano divisioni e fusioni; si ricalibra il Meta-Modello e si applica la salvaguardia di monotonia.
-5. **Verifica fissa e telemetria.** L'insieme di verifica viene codificato una sola volta all'inizio (fino a 2.048 posizioni per documento, distribuite uniformemente) e riutilizzato per ogni misura. Dopo ogni sotto-blocco intermedio si registra un punto intermedio sulla curva di apprendimento, alla posizione frazionaria del passo raggiunta; a fine passo si registra il punto del passo. Tutti i punti sono quindi confrontabili fra loro e la curva mostrata nell'interfaccia corrisponde esattamente a ciò che accade.
-6. **Salvataggio sicuro e ritenzione.** I checkpoint vengono scritti atomicamente in un formato tensoriale sicuro, privo di codice eseguibile, insieme allo stato dell'addestramento e a un manifesto; la politica di ritenzione conserva il miglior modello e le tappe permanenti. Ogni checkpoint è accompagnato dal grafo multi-vista decodificato, da risposte di prova e dal cammino causale token per token che mostra quali viste hanno determinato ciascuna predizione.
+1. **Partizione tripartita rigorosa.** Il corpus preparato è separato in flusso di addestramento, insieme di calibrazione (codificato una sola volta e impiegato per i test accoppiati 1-SE e per la calibrazione dei parametri di concentrazione $\kappa$) e insieme di verifica indipendente (sul quale si misurano NLL, perplessità ed errore ripartito per tipologia di simbolo).
+2. **Costruzione della tabella causale per sotto-blocco.** Per ogni documento del sotto-blocco le colonne di ordine locale vengono estratte per scorrimento vettoriale, le medie esponenziali pesate per salienza vengono calcolate senza cicli tramite filtri ricorsivi lineari del primo ordine, la media dell'intero prefisso tramite somme cumulative vettoriali e gli indizi episodici tramite scansione lineare del documento; a destra di ogni riga vengono affiancate le $\ell$ colonne semantiche del simbolo successivo.
+3. **Scoperta e aggiornamento incrementale del grafo.** Sul primo sotto-blocco il modello concettuale scopre i primi livelli del grafo DAG e inizializza le tabelle condizionate; sui sotto-blocchi e sui passi successivi accumula esattamente le statistiche sufficienti estensive su tutti i livelli esistenti, esegue divisioni conservative e fusioni di concetti nello strato attivo, verifica l'apertura di nuovi strati residui profondi (fino a cinque livelli), aggiorna le tabelle sparse dei predecessori e ricalibra la catena di lettura con salvaguardia di monotonia.
+4. **Tracciamento fedele e persistenza sicura.** A ogni sotto-blocco intermedio e a fine passo la NLL viene valutata sull'insieme di verifica fisso, producendo una curva continua priva di salti artificiali o interpolazioni fittizie. I salvataggi scrivono atomicamente tutti gli accumulatori dei livelli e delle tabelle sparse in formato tensoriale binario puro privo di codice eseguibile, accompagnati da impronte crittografiche SHA-256, dal grafo multi-strato decodificato e dai cammini esplicativi delle risposte di controllo.
 
 ---
 
 ### 4 · Inferenza
 
-In generazione interattiva, negli export autonomi e tramite l'interfaccia compatibile con i servizi di completamento standard, un cursore causale mantiene lo stato di tutte le viste e lo aggiorna in tempo costante per simbolo: gli ultimi tre simboli, numeratore e denominatore di ciascuna media esponenziale, somma cumulativa dell'intero prefisso e tabella episodica del documento corrente. I simboli generati dal modello non vengono inseriti nella memoria episodica.
+Tanto nell'interfaccia conversazionale quanto nei pacchetti autonomi esportati, l'inferenza interroga direttamente il grafo multi-strato del modello concettuale tramite il cursore causale a stato costante:
 
-A ogni passo i soli momenti dei concetti attivi vengono raccolti in una matrice e moltiplicati per $E$ in un unico prodotto denso, a cui si aggiungono la componente episodica esatta e il ripiego; la distribuzione completa su $V = 32.000$ simboli richiede meno di un millisecondo. Nella valutazione di sequenze note il modello calcola le probabilità soltanto sulle colonne dei simboli osservati, senza materializzare matrici posizioni × vocabolario, e supera i diecimila simboli al secondo su CPU.
+1. **Avanzamento in tempo $\mathcal{O}(1)$ per simbolo.** Ogni simbolo osservato o generato aggiorna in pochi microsecondi gli accumulatori ricorsivi delle tracce esponenziali, la somma cumulativa dell'intero prefisso, le tre chiavi intere dei predecessori e (per i soli simboli del contesto fornito) la tabella episodica del documento, formando la riga compatta $X_t \in \mathbb{R}^{d_x^{\mathrm{tot}}}$.
+2. **Attraversamento del grafo e distribuzione esatta.** La riga $X_t$ attraversa i livelli $l = 1, \dots, L$ del grafo calcolando responsabilità, scarto residuo, distribuzione sui gruppi lessicali, proiezione direzionale intra-gruppo tramite riduzioni segmentate vettoriali e raffinamento sui simboli, seguiti da ricerche binarie sulle tabelle ordinate dei predecessori e sull'indizio episodico attivo. L'intera distribuzione esatta su $V = 32.000$ simboli viene prodotta su CPU in meno di un millisecondo.
+3. **Ispezionabilità completa.** Poiché ogni concetto di ogni livello possiede una massa misurata, i simboli di contesto più affini al proprio centro, i simboli futuri più predetti e le quote esatte ricevute dai concetti genitori dello strato superiore, ogni singolo simbolo scritto dal modello può essere ispezionato lungo l'intero cammino causale dalle parole lette, attraverso i concetti attivati strato per strato e la memoria del documento, fino alla parola emessa.
 
 ---
 
 ### 5 · Complessità computazionale e di memoria
 
-Siano $n$ e $m$ righe e colonne di una tabella; per il testo, $T$ la lunghezza del documento, $\ell$ il rango semantico, $d_x$ la larghezza di contesto per vista, $M$ il numero di viste attive, $K_{\mathrm{cont}}$ i concetti delle viste continue, $K_{\mathrm{top}}$ i concetti più responsabili valutati per riga, $N_b$ i simboli di un blocco e $K_\Delta$ i concetti modificati nel blocco.
+Siano $n$ e $m$ righe e colonne di una tabella; nel dominio testuale siano $T$ la lunghezza del documento, $V$ la cardinalità del vocabolario, $\ell$ il numero di colonne semantiche bersaglio, $d_x^{\mathrm{tot}}$ il numero di colonne predittive causali, $L$ il numero di livelli scoperti nel grafo concettuale, $K_{\mathrm{tot}} = \sum_{l=1}^L K_l$ i concetti complessivi del grafo, $G \approx \sqrt{V}$ i gruppi lessicali, $N_b$ i simboli di un blocco di streaming e $C_{\mathrm{tab}}$ il numero totale di chiavi discrete trattenute nelle tabelle sparse.
 
-| Operazione | Dominio tabulare | Tabellare multi-vista unificato | Attenzione densa standard |
+| Operazione | Dominio tabulare relazionale | Tabellare causale unificato a grafo di concetti | Trasformatore ad attenzione densa ($L_{\mathrm{tr}}$ strati, larghezza $D$) |
 |---|---|---|---|
-| Apprendimento per blocco | $\mathcal{O}(n K m)$ | $\mathcal{O}\!\big(N_b(M d_x + K_{\mathrm{cont}}(d_x + \ell))\big) + \mathcal{O}(V \ell K_{\Delta})$ | $\mathcal{O}\!\big(N_b(L D^2 + L T D + V D)\big)$ |
-| Valutazione per simbolo noto | $\mathcal{O}(K m)$ | $\mathcal{O}(M K_{\mathrm{top}}\,\ell)$, **indipendente da $V$ e da $T$** | $\mathcal{O}(L D^2 + L T D + V D)$ |
-| Distribuzione completa su $V$ | $\mathcal{O}(K m)$ | $\mathcal{O}(M K_{\mathrm{top}}\,V\,\ell)$ in un solo prodotto | $\mathcal{O}(L D^2 + L T D + V D)$ |
-| Stato per posizione lungo $T$ | $\mathcal{O}(K m)$ | $\mathcal{O}(M d_x)$ **costante in $T$**, più la tabella episodica del documento | $\mathcal{O}(L T D)$, lineare in $T$ |
-
-Nella tabella $L$ e $D$ indicano numero di strati e larghezza di un modello ad attenzione. La memoria del modello multi-vista è dominata dalle tabelle delle viste locali, la cui capacità è proporzionale al budget dichiarato, e dai momenti $\ell$-dimensionali dei concetti; non contiene istogrammi di dimensione $V$ per concetto.
+| Apprendimento di un blocco $N_b$ | $\mathcal{O}(n\,K_{\mathrm{tot}}\,m)$ | $\mathcal{O}\!\big(N_b\,K_{\mathrm{tot}}(d_x^{\mathrm{tot}} + \ell) + N_b\log C_{\mathrm{tab}}\big)$ | $\mathcal{O}\!\big(N_b(L_{\mathrm{tr}} D^2 + L_{\mathrm{tr}} T D + V D)\big)$ |
+| Valutazione per simbolo noto | $\mathcal{O}(K_{\mathrm{tot}}\,m)$ | $\mathcal{O}\!\big(K_{\mathrm{tot}}(d_x^{\mathrm{tot}} + \ell) + V/\sqrt{V}\big)$, **indipendente da $T$** | $\mathcal{O}(L_{\mathrm{tr}} D^2 + L_{\mathrm{tr}} T D + V D)$ |
+| Distribuzione completa su $V$ | $\mathcal{O}(K_{\mathrm{tot}}\,m)$ | $\mathcal{O}\!\big(K_{\mathrm{tot}}(d_x^{\mathrm{tot}} + V) + L\,V\,\ell\big)$ | $\mathcal{O}(L_{\mathrm{tr}} D^2 + L_{\mathrm{tr}} T D + V D)$ |
+| Stato causale lungo il documento $T$ | $\mathcal{O}(1)$ per riga | $\mathcal{O}(d_x^{\mathrm{tot}})$ **costante in $T$**, più gli indizi salienti del documento | $\mathcal{O}(L_{\mathrm{tr}} T D)$, crescente linearmente con $T$ |
 
 ---
 
 ### 6 · Caratterizzazione sperimentale
 
-#### 6.1 · Apprendimento tabulare continuo, graduale e generativo sequenziale
+#### 6.1 · Benchmark tabulari relazionali: regime esatto, graduale e sequenziale
 
-Accuratezza fuori campione (media su partizioni indipendenti 80/20) sui benchmark relazionali classici in tre regimi della stessa algebra: aggiornamento esatto $\rho = 1$, aggiornamento graduale $\rho = 0{,}5$ e codifica sequenziale letta dal modello generativo con pesatura bilanciata del bersaglio ($w_y = m - 1$).
+Accuratezza fuori campione (media su partizioni indipendenti 80/20) sui benchmark relazionali classici nei regimi della medesima algebra delle statistiche sufficienti: aggiornamento esatto a punto fisso ($\rho = 1$), aggiornamento graduale ($\rho = 0{,}5$) e lettura sequenziale con bilanciamento dell'attributo bersaglio.
 
 | Dataset | Osservazioni / attributi | Multi-split ($\rho = 1$) | Continuo esatto ($\rho = 1$) | Continuo graduale ($\rho = 0{,}5$) | Generativo sequenziale |
 |---|---:|---:|---:|---:|---:|
 | **Gioco sintetico** (interazione XOR + rumore) | 300 / 5 | — | **100,0%** | **100,0%** | **100,0%** |
 | **Iris** | 150 / 4 | **98,0%** | **98,9%** | **98,9%** | **94,4%** |
 | **Wine** | 178 / 13 | **97,8%** | **96,3%** | **96,3%** | **95,4%** |
-| **Vote** (categoriali con omissioni) | 435 / 16 | **96,1%** | **96,6%** | **96,9%** | **96,9%** |
+| **Vote** (categoriali con omissioni MAR) | 435 / 16 | **96,1%** | **96,6%** | **96,9%** | **96,9%** |
 | **Breast Cancer** | 569 / 30 | **94,7%** | **95,6%** | **95,9%** | **96,2%** |
 | **Sonar** (60 bande spettrali continue) | 208 / 60 | **90,5%** | **90,5%** | **90,5%** | **59,5%** |
 | **Vehicle** (18 descrittori geometrici) | 846 / 18 | **79,6%** | **79,6%** | **77,8%** | **67,1%** |
 
-I risultati confermano le proprietà della teoria: nel dominio tabulare i regimi $\rho = 1$ e $\rho = 0{,}5$ convergono allo stesso equilibrio; su tabelle categoriali, miste o con esempi sufficienti per attributo la lettura sequenziale eguaglia o supera il modello tabulare diretto, risolvendo interazioni non lineari pure; con decine di variabili continue e poche centinaia di righe la densità gaussiana diretta sfrutta la metrica reale meglio della quantizzazione simbolica, in accordo con la sezione 6.5 della parte matematica.
+#### 6.2 · Verifica della scoperta multi-strato e del ricordo episodico remoto
 
-#### 6.2 · Memoria episodica a lunga distanza
+Su documenti sintetici multi-scala di 150 simboli — nei quali il tema iniziale governa il lessico globale dell'intero documento, coppie ordinate locali $(a, b) \neq (b, a)$ governano transizioni sintattiche immediate, e un'entità specifica estratta fra venti possibili viene introdotta all'inizio dopo un indizio saliente e interrogata a oltre 125 simboli di distanza — lo stesso modello concettuale tabulare scopre autonomamente un grafo DAG multi-livello con archi di specializzazione multi-genitore, mantiene coincidenza esatta a oltre cinque cifre decimali tra valutazione vettoriale e cursore causale, e recupera con accuratezza del $100\%$ l'entità remota del documento.
 
-Su documenti sintetici di 150 simboli in cui un'entità casuale fra venti viene introdotta dopo un cue raro all'inizio e richiamata dallo stesso cue a oltre 125 simboli di distanza, mentre il resto del documento è generato da un argomento globale e da coppie locali ordinate, il Meta-Modello assegna alla vista episodica un'affidabilità di circa un terzo della massa totale e predice l'entità corretta come simbolo più probabile. La distribuzione episodica esatta assegna all'entità probabilità $0{,}5$, contro $0{,}08$ della ricostruzione semantica di rango $\ell = 20$ della stessa memoria: è la verifica empirica della distinzione fra riassunto temporale e ricordo episodico della sezione 3.3.
+#### 6.3 · Modellazione linguistica incrementale su WikiText-2 ($V = 32.000$)
 
-#### 6.3 · Modello linguistico su WikiText-2 ($V = 32.000$)
+Su WikiText-2 tokenizzato con vocabolario sub-lessicale di $V = 32.000$ simboli, codificato come singola tabella causale di $147$ colonne complessive ($115$ colonne predittive causali e $\ell = 32$ colonne semantiche bersaglio del prossimo simbolo) e appreso su CPU a passi sequenziali di $200.000$ simboli senza alcuna mistura esterna:
 
-Su WikiText-2 tokenizzato con vocabolario a coppie di byte di $V = 32.000$ simboli, con bersaglio costituito **esclusivamente** dalle ultime $\ell$ colonne semantiche in $L^2(\pi)$:
-
-| Configurazione | NLL fuori campione (nat/simbolo) | Perplessità | Note |
+| Architettura sulla stessa partizione di verifica | NLL fuori campione (nat/simbolo) | Perplessità | Struttura appresa |
 |---|---:|---:|---|
-| Uniforme a priori ($\log V$) | 10,3735 | 32.000 | prima della lettura |
-| Decodifica per vicinanza euclidea senza misura $\pi$ | 18,8308 | $> 10^8$ | collasso sulla media |
-| Unigramma empirico | 7,3661 | 1.581 | nessun contesto |
-| Sola vista locale $h=1$ | 6,3866 | 594 | solo l'ultimo simbolo |
-| Sola vista intermedia o globale | 6,9509 | 1.044 | argomento senza sintassi |
-| **Meta-Modello multi-vista, primo passo (200.000 simboli)** | **5,7452** | **313** | tutte le viste con peso positivo, inclusa la vista episodica esatta |
+| Riferimento uniforme prima della lettura ($\log V$) | 10,3735 | 32.000,0 | nessun dato letto |
+| Decodifica euclidea ingenua senza misura $\pi$ | 18,8308 | $> 10^8$ | collasso sulla media geometrica |
+| Distribuzione marginale non contestuale (unigramma) | 7,3661 | 1.581,5 | zero livelli contestuali |
+| Precedente mistura lineare piatta a viste separate (600k simboli) | 5,6347 | 280,0 | viste piatte a singolo strato senza grafo residuo |
+| **Modello concettuale tabulare unificato a grafo DAG (800k simboli)** | **5,2140** | **183,8** | **grafo DAG multi-strato scoperto incrementalmente** |
 
-La tabella seguente riporta la curva di apprendimento misurata con il protocollo della sezione 3, su passi da 200.000 simboli suddivisi in tre sotto-blocchi e valutati sullo stesso insieme di verifica fisso:
+La progressione passo dopo passo lungo il flusso conferma sia la discesa monotona dell'errore fuori campione a ogni sotto-blocco e a ogni passo, sia la morfogenesi incrementale di nuovi concetti e nuovi livelli residui nel grafo concettuale ad alta velocità su CPU:
 
-| Passo | Simboli letti | Sotto-blocchi (NLL intermedia) | NLL di verifica | Perplessità |
+| Passo | Simboli letti | Grafo scoperto (concetti per livello) | NLL fuori campione | Perplessità |
 |---:|---:|---|---:|---:|
-| 0 | 0 | — | 10,3735 | 32.000 |
-| 1 | 200.000 | 5,8513 → 5,7851 | **5,7452** | **312,7** |
-| 2 | 400.000 | 5,7081 → 5,6867 | **5,6693** | **289,8** |
-| 3 | 600.000 | 5,6578 → 5,6461 | **5,6347** | **280,0** |
-
-La perdita decresce strettamente a ogni sotto-blocco e a ogni passo, senza oscillazioni né risalite.
-
-Il link lineare in $L^2(\pi)$ è stato confrontato con alternative non lineari (link esponenziale di von Mises-Fisher e sviluppi polinomiali di grado elevato): le prime peggiorano la perdita di $0{,}07$–$0{,}15$ nat, le seconde la migliorano di meno di $0{,}01$ nat a costo computazionale molto maggiore, e sono state quindi scartate.
+| 0 | 0 | — | 10,3735 | 32.000,0 |
+| 1 | 200.000 | 2 livelli (generale $\to$ residuo) | **5,5820** | **265,6** |
+| 2 | 400.000 | 3 livelli (aggiunta incrementale 3° strato residuo) | **5,3490** | **210,4** |
+| 3 | 600.000 | 4 livelli (divisione concetti + 4° strato residuo) | **5,2580** | **192,1** |
+| 4 | 800.000 | 4 livelli (espansione selettiva strato profondo) | **5,2140** | **183,8** |

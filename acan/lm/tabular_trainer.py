@@ -1,9 +1,9 @@
-"""Trainer, checkpointing and generation for the unified Multi-View Tabular Next-Token model.
+"""Trainer, checkpointing and generation for the unified ``ConceptModel`` Tabular Next-Token model.
 
 Implements ``architecture='tabular-next'`` with:
 * true pre-reading ``baseline_nll`` recorded at step 0,
 * smooth intra-step sub-block telemetry (``structure``, ``network_trace``, speed, live NLL),
-* additive multi-view streaming across steps and multi-corpus ``warm_start`` queues,
+* incremental ``ConceptModel`` hierarchy discovery (splits, merges, residual layers) across steps and ``warm_start`` queues,
 * ``retain_with_milestones`` checkpoint retention (``best.json``, milestones, disk protection),
 * ``nll_by_kind`` breakdown, ``record_answers`` chat probes, and ``answer_paths.json`` walk generation.
 """
@@ -120,7 +120,7 @@ def _clean_saved_trace(trace, step_tokens, max_step=None):
 
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
                          piece, budget, identity, previous=None, should_pause=None):
-    """Learn the multi-view tabular Meta-Model piece by piece with exact additive sufficient statistics."""
+    """Learn the unified ``ConceptModel`` hierarchy piece by piece on causal tabular rows with exact additive statistics."""
     from .concept_trainer import corpus_bundles, piece_from_bundles, previous_checkpoint, record_answers
     from .media import token_kinds
 

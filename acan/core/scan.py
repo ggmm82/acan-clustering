@@ -188,3 +188,98 @@ def scan_part(arguments):
     part = Scan(model, bins).push(model.encoder.transform(frame))
     part.model = part.radius = None                              # only the sums travel back
     return part
+
+
+def huygens_pair_costs(C, U_rec, Q_rec, PV_rec):
+    """2D BLAS reader_cost over all concept pairs (m x m) via Huygens-Steiner variance decomposition."""
+    n_rec = max(U_rec.shape[1], 1)
+    safe = np.maximum(C[:, None], 1e-12)
+    mu = U_rec / safe
+    scatter = np.maximum(Q_rec - C[:, None] * (mu * mu), 0.0)
+    pr = np.maximum(PV_rec / safe, 1e-9)
+    active = pr > CONSTANT
+    inv_pr = np.where(active, 1.0 / np.maximum(pr, CONSTANT), 0.0)
+    own_rad = np.sqrt(((scatter / safe) * inv_pr).sum(axis=1) / n_rec + (~active).sum(axis=1) / n_rec)
+
+    mean_pr = np.maximum(PV_rec.sum(axis=0) / max(float(C.sum()), 1e-12), 1e-9)
+    act_m = mean_pr > CONSTANT
+    inv_sqrt = np.where(act_m, 1.0 / np.sqrt(np.maximum(mean_pr, CONSTANT)), 0.0)
+    c_const = float((~act_m).sum())
+    sc_scaled = (scatter * (inv_sqrt * inv_sqrt)[None, :]).sum(axis=1)
+    mu_scaled = mu * inv_sqrt[None, :]
+    mu_norm2 = (mu_scaled * mu_scaled).sum(axis=1)
+    dist2 = np.maximum(mu_norm2[:, None] + mu_norm2[None, :] - 2.0 * (mu_scaled @ mu_scaled.T), 0.0)
+    c_sum = np.maximum(C[:, None] + C[None, :], 1e-12)
+    reduced = (C[:, None] * C[None, :]) / c_sum
+    rad_ab = np.sqrt(np.maximum(((sc_scaled[:, None] + sc_scaled[None, :] + reduced * dist2) / c_sum + c_const) / n_rec, 0.0))
+    cost = reader_cost(C[:, None], own_rad[:, None], C[None, :], own_rad[None, :], rad_ab)
+    np.fill_diagonal(cost, np.inf)
+    return cost
+
+
+def scan_numeric_matrix(x, pv, rec_mask, bins=48, max_rows=12288, seed=0):
+    """Dyadic binary-counter scan over numeric rows using exact Huygens-Steiner reader_cost merges."""
+    rng = np.random.default_rng(seed)
+    idx = rng.permutation(len(x))[:min(len(x), max_rows)] if len(x) > max_rows else rng.permutation(len(x))
+    xs = np.asarray(x[idx], np.float64)
+    pvs = np.asarray(pv[idx], np.float64) if pv.ndim == 2 else np.broadcast_to(pv, xs.shape).copy()
+    rec = np.flatnonzero(rec_mask)
+
+    def reduce_block(C, U, Q, PV, target):
+        C, U, Q, PV = C.copy(), U.copy(), Q.copy(), PV.copy()
+        while len(C) > target:
+            m = len(C)
+            cost = huygens_pair_costs(C, U[:, rec], Q[:, rec], PV[:, rec])
+            iu, ju = np.triu_indices(m, 1)
+            ord_p = np.argsort(cost[iu, ju])
+            n_merge = min(m - target, max(1, (m - target + 1) // 2))
+            used = np.zeros(m, bool)
+            keep = np.ones(m, bool)
+            cnt = 0
+            for p_i in ord_p:
+                a, b = int(iu[p_i]), int(ju[p_i])
+                if not used[a] and not used[b]:
+                    used[a] = used[b] = True
+                    C[a] += C[b]
+                    U[a] += U[b]
+                    Q[a] += Q[b]
+                    PV[a] += PV[b]
+                    keep[b] = False
+                    cnt += 1
+                    if cnt >= n_merge:
+                        break
+            C, U, Q, PV = C[keep], U[keep], Q[keep], PV[keep]
+        return C, U, Q, PV
+
+    counter = []
+    step_sz = max(2, bins * 2)
+    for st in range(0, len(xs), step_sz):
+        xb, pvb = xs[st:st + step_sz], pvs[st:st + step_sz]
+        node = reduce_block(np.ones(len(xb)), xb, xb * xb, pvb, min(bins, len(xb)))
+        lvl = 0
+        while lvl < len(counter) and counter[lvl] is not None:
+            o = counter[lvl]
+            counter[lvl] = None
+            node = reduce_block(
+                np.concatenate([o[0], node[0]]),
+                np.concatenate([o[1], node[1]]),
+                np.concatenate([o[2], node[2]]),
+                np.concatenate([o[3], node[3]]),
+                bins,
+            )
+            lvl += 1
+        if lvl >= len(counter):
+            counter.extend([None] * (lvl + 1 - len(counter)))
+        counter[lvl] = node
+    parts = [n for n in counter if n is not None]
+    if not parts:
+        d = x.shape[1]
+        return dict(C=np.ones(1), U=np.zeros((1, d)), Q=np.ones((1, d)), PV=np.ones((1, d)))
+    C = np.concatenate([p[0] for p in parts])
+    U = np.concatenate([p[1] for p in parts])
+    Q = np.concatenate([p[2] for p in parts])
+    PV = np.concatenate([p[3] for p in parts])
+    if len(C) > bins * 2:
+        C, U, Q, PV = reduce_block(C, U, Q, PV, bins * 2)
+    return dict(C=C, U=U, Q=Q, PV=PV)
+
