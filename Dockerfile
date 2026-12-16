@@ -1,5 +1,8 @@
-# syntax=docker/dockerfile:1
-FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+# Built by the builder of the daemon with its own Dockerfile frontend: the external frontend image
+# (docker/dockerfile) and the BuildKit image of buildx would both be pulled from Docker Hub.
+# BASE_IMAGE may come from a mirror of the same digest when Docker Hub rate-limits the runner.
+ARG BASE_IMAGE=python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+FROM ${BASE_IMAGE}
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MPLCONFIGDIR=/tmp/matplotlib PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
 COPY requirements/docker.lock /app/requirements/docker.lock
