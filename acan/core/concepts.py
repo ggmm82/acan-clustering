@@ -1080,9 +1080,13 @@ class ConceptModel:
         return result
 
     # ---- incremental multi-level graph on streaming tables ----------------------
-    _WIDE_KAPPAS = KAPPA_GRID + (512., 1024., 2048., 4096.)
+    _WIDE_KAPPAS = KAPPA_GRID + (512.,)
     _INV_SCALES = (0., 1., 2.5, 5.)
     _LEVEL_ETAS = (0., .25, .5, 1.)
+    _STREAM_SINGLETON_DISTINCT = 256     # a context richer than this forgets the continuations seen once
+    _STREAM_CONCEPT_CEILING = 512        # hard ceiling of concepts per level
+    _STREAM_MAX_DEPTH = 8                # deepest residual level of the graph
+    _STREAM_GRAPH_FLOOR = 0.20           # least share of the distribution the graph keeps after the chain
 
     @staticmethod
     def _accum_cat_matrix(t, codes, k, width):
@@ -1116,6 +1120,29 @@ class ConceptModel:
         logits += np.log(c / c.sum())[None, :]
         return _softmax(logits)[0], g, v
 
+    def _stream_route_cached(self, lv, z):
+        """``_stream_route_level`` on the recognition weights with the level constants kept in the plan."""
+        plan = self._stream_level_plan(lv)
+        route = plan.get('route')
+        if route is None:
+            s = lv['s']
+            c = np.maximum(s['C'], 1e-12)
+            pr_v = np.maximum(s['PV'] / c[:, None], 1e-9)
+            g, v = centre_variance(c[:, None], s['U'], s['Q'], pr_v, self.kappa, np)
+            v = np.maximum(v, 1e-3)
+            a = 1. / v
+            w = self._stream_w_obs
+            const = (w[None, :] * (g * g * a + np.log(v) + LOG_2PI)).sum(1)
+            route = dict(
+                g=g, v=v, a=np.ascontiguousarray(a), ga=np.ascontiguousarray(g * a),
+                const=const, log_prior=np.log(c / c.sum()), w=w,
+            )
+            plan['route'] = route
+        w = route['w']
+        logits = -.5 * (((z * z) * w) @ route['a'].T - 2. * (z * w) @ route['ga'].T + route['const'][None, :])
+        logits += route['log_prior'][None, :]
+        return _softmax(logits)[0], route['g'], route['v']
+
     def _stream_pair_cp(self, s):
         c = np.maximum(s['C'], 1e-12)
         var = unbiased(np.maximum(s['Q'] / c[:, None] - (s['U'] / c[:, None]) ** 2, 0.), c[:, None], np)
@@ -1142,21 +1169,59 @@ class ConceptModel:
             p_in[rows] = probs[np.arange(len(rows)), pos]
         return np.maximum(p_in, 1e-300)
 
+    def _stream_level_plan(self, lv):
+        """Cached reading constants of one level: masses, distinct counts and smoothing.
+
+        ``Ng``, ``Nv`` and the calibrated dampings only change when the level is updated or calibrated,
+        while the readout asks for their row sums on every single symbol.  Keeping them here makes the
+        per-symbol cost proportional to the n-gram cells that are actually read instead of rescanning
+        the whole level (7.8 million cells of ``Nv`` at ``V = 32.000``) for each generated token.
+        """
+        plan = lv.get('_plan')
+        if plan is not None:
+            return plan
+        c = np.maximum(lv['s']['C'], 1e-12)
+        dx = self._stream_dx
+        plan = {'gy_std': np.ascontiguousarray(lv['s']['U'][:, dx:] / c[:, None])}
+        Ng, Nv = lv.get('Ng'), lv.get('Nv')
+        if Ng is not None:
+            mg = Ng.sum(1).astype(np.float64)
+            dg = (Ng > 1e-6).sum(1).astype(np.float64)
+            wg = float(lv['gk']) * np.maximum(dg, 1.)
+            deng = np.maximum(mg + wg, 1e-12)
+            plan.update(
+                mg=mg, dg=dg, wg=wg, deng=deng, wg_norm=np.ascontiguousarray(wg / deng),
+                Ng_norm=np.ascontiguousarray(Ng.astype(np.float64) / deng[:, None]),
+            )
+        if Nv is not None:
+            mv = Nv.sum(1).astype(np.float64)
+            dv = (Nv > 1e-6).sum(1).astype(np.float64)
+            wv = float(lv['tk']) * np.maximum(dv, 1.)
+            denv = np.maximum(mv + wv, 1e-12)
+            plan.update(
+                mv=mv, dv=dv, wv=wv, denv=denv, wv_norm=np.ascontiguousarray(wv / denv),
+                inv_denv=np.ascontiguousarray(1. / denv),
+                inv_denv32=np.ascontiguousarray(1. / denv).astype(np.float32),
+            )
+        lv['_plan'] = plan
+        return plan
+
+    @staticmethod
+    def _stream_level_plan_drop(lv):
+        lv.pop('_plan', None)
+
     def _stream_level_probs(self, lv, t_obs, y_codes, g_codes, prior_v, prior_g, y_cum_prev):
         dx = self._stream_dx
-        c = np.maximum(lv['s']['C'], 1e-12)
-        gy_std = lv['s']['U'][:, dx:] / c[:, None]
-        y_cum = y_cum_prev + (t_obs @ gy_std) * self._stream_std[dx:]
+        plan = self._stream_level_plan(lv)
+        y_cum = y_cum_prev + (t_obs @ plan['gy_std']) * self._stream_std[dx:]
         y_sem = y_cum + self._stream_mean[dx:]
 
         Ng, Nv = lv['Ng'], lv['Nv']
-        mg = Ng.sum(1).astype(np.float64)
-        dg = (Ng > 1e-6).sum(1).astype(np.float64)
-        wg = lv['gk'] * np.maximum(dg, 1.)
-        deng = np.maximum(mg + wg, 1e-12)
         ug, inv_g = np.unique(g_codes, return_inverse=True)
-        ng_hit = Ng[:, ug].T.astype(np.float64)[inv_g]
-        pg_new = np.maximum((t_obs * ng_hit) @ (1. / deng) + (t_obs @ (wg / deng)) * prior_g, 1e-300)
+        ng_hit = (t_obs @ plan['Ng_norm'])[:, ug]
+        pg_new = np.maximum(
+            ng_hit[np.arange(len(y_codes)), inv_g] + (t_obs @ plan['wg_norm']) * prior_g, 1e-300
+        )
 
         eta = lv['eta']
         if eta > 0.:
@@ -1167,27 +1232,23 @@ class ConceptModel:
             p_base = prior_v
 
         if Nv is not None:
-            mv = Nv.sum(1).astype(np.float64)
-            dv = (Nv > 1e-6).sum(1).astype(np.float64)
-            wv = lv['tk'] * np.maximum(dv, 1.)
-            denv = np.maximum(mv + wv, 1e-12)
             uy, inv_y = np.unique(y_codes, return_inverse=True)
             nv_hit = Nv[:, uy].T.astype(np.float64)[inv_y]
-            pv_new = np.maximum((t_obs * nv_hit) @ (1. / denv) + (t_obs @ (wv / denv)) * p_base, 1e-300)
+            pv_new = np.maximum(
+                (t_obs * nv_hit) @ plan['inv_denv'] + (t_obs @ plan['wv_norm']) * p_base, 1e-300
+            )
         else:
             pv_new = np.maximum(p_base, 1e-300)
         return pv_new, pg_new, y_cum
 
     def _stream_calibrate_level(self, lv, t_cal, y_cal, g_cal, prior_v, prior_g, y_cum_prev, is_first=False, fast=False):
         dx = self._stream_dx
-        c = np.maximum(lv['s']['C'], 1e-12)
-        gy_std = lv['s']['U'][:, dx:] / c[:, None]
-        y_cum = y_cum_prev + (t_cal @ gy_std) * self._stream_std[dx:]
+        plan = self._stream_level_plan(lv)
+        y_cum = y_cum_prev + (t_cal @ plan['gy_std']) * self._stream_std[dx:]
         y_sem = y_cum + self._stream_mean[dx:]
 
         Ng, Nv = lv['Ng'], lv['Nv']
-        mg = Ng.sum(1).astype(np.float64)
-        dg = (Ng > 1e-6).sum(1).astype(np.float64)
+        mg, dg = plan['mg'], plan['dg']
         ug, inv_g = np.unique(g_cal, return_inverse=True)
         hg = t_cal * Ng[:, ug].T.astype(np.float64)[inv_g]
 
@@ -1219,8 +1280,7 @@ class ConceptModel:
         lv['gk'], lv['inv_scale'], lv['eta'] = best_cfg
         best_pv = best_base
         if Nv is not None:
-            mv = Nv.sum(1).astype(np.float64)
-            dv = (Nv > 1e-6).sum(1).astype(np.float64)
+            mv, dv = plan['mv'], plan['dv']
             uy, inv_y = np.unique(y_cal, return_inverse=True)
             hv = t_cal * Nv[:, uy].T.astype(np.float64)[inv_y]
             best_tk = lv['tk']
@@ -1235,6 +1295,7 @@ class ConceptModel:
                     best_vnll, best_tk, best_pv = nll, float(tk), pv
             lv['tk'] = best_tk
             best_nll = best_vnll
+        self._stream_level_plan_drop(lv)
         return best_nll, best_pv, best_pg, y_cum
 
     def _stream_discover_level(self, z_tr, pv_tr, y_tr, g_tr, z_cal, y_cal, g_cal, prior_vc, prior_gc, y_cum_c,
@@ -1371,11 +1432,12 @@ class ConceptModel:
             self._stream_tables[idx] = self._stream_tables[idx] + Table.count(keys[seen], y_codes[seen], V)
             cap = caps[idx] if idx < len(caps) else caps[-1]
             tab = self._stream_tables[idx]
-            if cap and len(tab.keys) > cap:
-                keep_ix = np.argpartition(-tab.C, cap - 1)[:cap]
-                alive = np.zeros(len(tab.C), bool)
-                alive[keep_ix] = True
-                self._stream_tables[idx] = tab.keep(alive)
+            if len(tab.keys) and cap and len(tab.keys) >= cap:
+                # At its ceiling the table forgets the continuations seen once of its richest contexts
+                # before it drops whole keys, and then keeps only the heaviest keys.
+                pruned = tab.trimmed(int(cap), self._STREAM_SINGLETON_DISTINCT)
+                if pruned is not tab:
+                    self._stream_tables[idx] = pruned
 
         reading = ConditionalReading(V)
         reading.prior = self._stream_pi.copy()
@@ -1433,14 +1495,21 @@ class ConceptModel:
                 reading.levels.append((f'k{idx + 1}', tab, float(kw)))
         self.category_regions = {'y': reading}
 
+        graph_p = pv_c
         p_fin = pv_c.copy()
+        retained = np.ones(len(pv_c), np.float64)
         n_disc = len(self._stream_tables)
         for (m_s, n_s, d_s), kw in zip(stats[:n_disc], self._stream_cw):
             if np.isfinite(kw):
+                w_s = float(kw) * np.maximum(d_s, 1.)
+                retained = retained * (w_s / np.maximum(m_s + w_s, 1e-12))
                 p_fin = categorical_reading(n_s, m_s, d_s, p_fin, kw, np)
         if has_ep and np.isfinite(self._stream_ep_kappa):
             m_e, n_e, d_e = cal['ep']
+            w_e = float(self._stream_ep_kappa) * np.maximum(d_e, 1.)
+            retained = retained * (w_e / np.maximum(m_e + w_e, 1e-12))
             p_fin = categorical_reading(n_e, m_e, d_e, p_fin, self._stream_ep_kappa, np)
+        p_fin = self._stream_blend_graph(p_fin, graph_p, retained)
         return float(-np.log(np.maximum(p_fin, 1e-300)).mean())
 
     def _stream_refresh_graph(self, sample_X):
@@ -1515,9 +1584,10 @@ class ConceptModel:
                 cur.update(old)
             else:
                 cur['gk'], cur['tk'], cur['inv_scale'], cur['eta'] = old['gk'], old['tk'], old['inv_scale'], old['eta']
+            self._stream_level_plan_drop(cur)
 
     def fit_streaming_table(self, X, Y_sem, y_codes, *, vocabulary, groups=None, unit_embeddings=None,
-                            discrete_keys=(), ep_stats=None, cal_table=None, max_level_concepts=96,
+                            discrete_keys=(), ep_stats=None, cal_table=None, max_level_concepts=192,
                             discrete_caps=(65536, 350000, 300000), immediate_cols=0, progress=None):
         """Discover the initial multi-level ConceptModel DAG on a streaming causal table ``[X | Y_sem]``."""
         X = np.asarray(X, np.float32)
@@ -1545,7 +1615,7 @@ class ConceptModel:
         self._stream_dx = int(X.shape[1])
         self._stream_dy = int(Y_sem.shape[1])
         self._stream_dtot = self._stream_dx + self._stream_dy
-        self._stream_max_k = max(8, min(int(max_level_concepts), int(self.max_concepts), 128))
+        self._stream_max_k = max(8, min(int(max_level_concepts), int(self.max_concepts), self._STREAM_CONCEPT_CEILING))
         self.rows = int(len(X))
         self.stream_events = []
 
@@ -1705,9 +1775,10 @@ class ConceptModel:
                 lv['Ng'] += self._accum_cat_matrix(t_tr, g_tr, len(lv['s']['C']), self._stream_n_groups)
                 if lv['Nv'] is not None:
                     lv['Nv'] += self._accum_cat_matrix(t_tr, y_codes, len(lv['s']['C']), V)
+                self._stream_level_plan_drop(lv)
 
-                # Incremental concept morphogenesis on the active deepest level: conservative split + reader_cost merge
-                if allow_growth and li == len(self._stream_levels) - 1 and len(cur_z) >= 256:
+                # Incremental concept morphogenesis on every level: conservative split + reader_cost merge
+                if allow_growth and len(cur_z) >= 256:
                     t_cb, _, _ = self._stream_route_level(lv['s'], cur_zc, self._stream_w_obs)
                     _, pvb, _, _ = self._stream_calibrate_level(
                         lv, t_cb, yc, gc, pv_c, pg_c, y_cum_c, is_first=is_first, fast=True
@@ -1776,6 +1847,7 @@ class ConceptModel:
                             if float(diff.mean()) > se:
                                 added_now = len(ex_Ng)
                                 lv.update(cand_lv)
+                                self._stream_level_plan_drop(lv)
                                 split_added += added_now
                                 lpb = np.log(np.maximum(pva, 1e-300))
 
@@ -1817,6 +1889,7 @@ class ConceptModel:
                                 se_m = float(diff_m.std(ddof=1) / np.sqrt(max(len(diff_m) - 1, 1)))
                                 if float(diff_m.mean()) >= -.15 * se_m:
                                     lv.update(m_lv)
+                                    self._stream_level_plan_drop(lv)
                                     merged_removed += n_m
 
                 t_obs_tr, g_lv, v_lv = self._stream_route_level(lv['s'], cur_z, self._stream_w_obs)
@@ -1827,7 +1900,7 @@ class ConceptModel:
                 cur_zc = cur_zc - t_obs_c @ g_lv
 
             # 3. Incremental discovery of a deeper residual layer (Level L+1) when residuals still improve out-of-sample NLL
-            max_depth = min(int(self.max_levels), 5)
+            max_depth = min(int(self.max_levels), self._STREAM_MAX_DEPTH)
             next_try = int(getattr(self, '_stream_next_layer_try', 0))
             if allow_growth and len(self._stream_levels) < max_depth and len(cur_z) >= 512 and self.rows >= next_try:
                 _, work_new = self._stream_discover_level(
@@ -1910,6 +1983,21 @@ class ConceptModel:
         )
         return float(-np.log(np.maximum(p, 1e-300)).mean())
 
+    @classmethod
+    def _stream_blend_graph(cls, p_chain, p_graph, retained):
+        """Convex blend that keeps at least ``_STREAM_GRAPH_FLOOR`` of the graph distribution.
+
+        ``retained`` is the share ``prod_i w_i / (m_i + w_i)`` of the graph prior that survives the
+        conditional chain. When it falls under the floor the chain is blended with the graph itself:
+        the external tables refine the graph instead of replacing it, and every stage remains a convex
+        combination of distributions on the simplex.
+        """
+        floor = float(cls._STREAM_GRAPH_FLOOR)
+        if floor <= 0.:
+            return p_chain
+        lam = np.clip((floor - retained) / np.maximum(1. - retained, 1e-12), 0., 1.)
+        return (1. - lam) * p_chain + lam * p_graph
+
     def streaming_target_probs(self, X, y_codes, *, discrete_keys=(), ep_stats=None):
         """Exact target probabilities along the ConceptModel residual hierarchy + ConditionalReading chain."""
         y_codes = np.asarray(y_codes, np.int64)
@@ -1923,30 +2011,39 @@ class ConceptModel:
         pg = self._stream_pi_g[g_codes].copy()
         y_cum = np.zeros((len(y_codes), self._stream_dy), np.float64)
         for lv in self._stream_levels:
-            t_obs, g_lv, _ = self._stream_route_level(lv['s'], cur_z, self._stream_w_obs)
+            t_obs, g_lv, _ = self._stream_route_cached(lv, cur_z)
             pv, pg, y_cum = self._stream_level_probs(lv, t_obs, y_codes, g_codes, pv, pg, y_cum)
             cur_z = cur_z - t_obs @ g_lv
 
+        graph_p = pv
+        retained = np.ones(len(y_codes), np.float64)
         for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
             if np.isfinite(kw) and idx < len(discrete_keys) and len(tab.keys):
                 m_s, n_s, d_s = tab.lookup(np.asarray(discrete_keys[idx], np.uint64), y_codes)
+                w_s = float(kw) * np.maximum(d_s, 1.)
+                retained = retained * (w_s / np.maximum(m_s + w_s, 1e-12))
                 pv = categorical_reading(n_s, m_s, d_s, pv, kw, np)
         if ep_stats is not None and np.isfinite(self._stream_ep_kappa):
             m_e, n_e, d_e = ep_stats
+            w_e = float(self._stream_ep_kappa) * np.maximum(d_e, 1.)
+            retained = retained * (w_e / np.maximum(m_e + w_e, 1e-12))
             pv = categorical_reading(n_e, m_e, d_e, pv, self._stream_ep_kappa, np)
+        pv = self._stream_blend_graph(pv, graph_p, retained)
         return np.maximum(pv, 1e-300)
 
     def _stream_full_within_group(self, y_sem_1d, scale):
         if scale <= 0. or self._stream_unit_emb is None:
             return self._stream_group_pu
-        logits_1d = (self._stream_unit_emb @ y_sem_1d) * scale + self._stream_group_log_pu
+        logits_1d = self._stream_unit_emb @ (y_sem_1d * float(scale))
+        logits_1d += self._stream_group_log_pu
         ls = logits_1d[self._stream_grp_order]
         g_max = np.full(self._stream_n_groups, -np.inf, np.float64)
         g_max[self._stream_grp_nonempty] = np.maximum.reduceat(ls, self._stream_grp_cuts)
         ex = np.exp(logits_1d - g_max[self._stream_groups])
         g_sum = np.zeros(self._stream_n_groups, np.float64)
         g_sum[self._stream_grp_nonempty] = np.add.reduceat(ex[self._stream_grp_order], self._stream_grp_cuts)
-        return ex / np.maximum(g_sum[self._stream_groups], 1e-300)
+        ex /= np.maximum(g_sum[self._stream_groups], 1e-300)
+        return ex
 
     def streaming_distribution(self, x_row, *, discrete_keys=(), ep_followers=None, ep_count=0., ep_distinct=0.,
                                temperature=1., return_walk=False):
@@ -1964,19 +2061,14 @@ class ConceptModel:
         walk = []
 
         for place, lv in enumerate(self._stream_levels):
-            t_obs, g_lv, _ = self._stream_route_level(lv['s'], cur_z, self._stream_w_obs)
+            t_obs, g_lv, _ = self._stream_route_cached(lv, cur_z)
             t1 = t_obs[0]
-            c = np.maximum(lv['s']['C'], 1e-12)
-            gy_std = lv['s']['U'][:, dx:] / c[:, None]
-            y_cum = y_cum + (t1 @ gy_std) * self._stream_std[dx:]
+            plan = self._stream_level_plan(lv)
+            y_cum = y_cum + (t1 @ plan['gy_std']) * self._stream_std[dx:]
             y_sem = y_cum + self._stream_mean[dx:]
 
-            Ng, Nv = lv['Ng'], lv['Nv']
-            mg = Ng.sum(1).astype(np.float64)
-            dg = (Ng > 1e-6).sum(1).astype(np.float64)
-            wg = lv['gk'] * np.maximum(dg, 1.)
-            deng = np.maximum(mg + wg, 1e-12)
-            pg = np.maximum(t1 @ (Ng.astype(np.float64) / deng[:, None]) + float(t1 @ (wg / deng)) * pg, 1e-300)
+            Nv = lv['Nv']
+            pg = np.maximum(t1 @ plan['Ng_norm'] + float(t1 @ plan['wg_norm']) * pg, 1e-300)
 
             eta = lv['eta']
             if eta > 0.:
@@ -1987,12 +2079,12 @@ class ConceptModel:
                 p_base = pv
 
             if Nv is not None:
-                mv = Nv.sum(1).astype(np.float64)
-                dv = (Nv > 1e-6).sum(1).astype(np.float64)
-                wv = lv['tk'] * np.maximum(dv, 1.)
-                denv = np.maximum(mv + wv, 1e-12)
-                carry = float(t1 @ (wv / denv))
-                own = (t1 / denv).astype(np.float32) @ Nv
+                carry = float(t1 @ plan['wv_norm'])
+                keep = t1 > t1.max() * 1e-12        # a row dropped here moves a probability by at most t1[k]
+                if int(keep.sum()) < len(t1):
+                    own = (t1[keep] * plan['inv_denv'][keep]).astype(np.float32) @ Nv[keep]
+                else:
+                    own = (t1 * plan['inv_denv']).astype(np.float32) @ Nv
                 pv = np.maximum(own.astype(np.float64) + carry * p_base, 1e-300)
             else:
                 pv = np.maximum(p_base, 1e-300)
@@ -2001,6 +2093,8 @@ class ConceptModel:
                 walk.append(dict(level=place + 1, t=t1.copy(), dist=pv.copy()))
             cur_z = cur_z - t_obs @ g_lv
 
+        graph_p = pv.copy()
+        retained = 1.0
         for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
             if np.isfinite(kw) and idx < len(discrete_keys) and len(tab.keys):
                 k_val = np.uint64(discrete_keys[idx])
@@ -2010,17 +2104,20 @@ class ConceptModel:
                         t_ids, cnts = tab.followers(pos)
                         w = kw * max(float(tab.D[pos]), 1.)
                         den = float(tab.C[pos]) + w
+                        retained *= w / den
                         pv = pv * (w / den)
                         pv[t_ids] += cnts.astype(np.float64) / den
 
         if ep_followers and ep_count > 0. and np.isfinite(self._stream_ep_kappa):
             w_ep = self._stream_ep_kappa * max(float(ep_distinct), 1.)
             den_ep = float(ep_count) + w_ep
+            retained *= w_ep / den_ep
             pv = pv * (w_ep / den_ep)
             f_idx = np.fromiter(ep_followers.keys(), dtype=np.int64, count=len(ep_followers))
             f_cnt = np.fromiter(ep_followers.values(), dtype=np.float64, count=len(ep_followers))
             np.add.at(pv, f_idx, f_cnt / den_ep)
 
+        pv = self._stream_blend_graph(pv, graph_p, retained)
         pv = np.maximum(pv, 1e-300)
         pv /= pv.sum()
 

@@ -158,21 +158,7 @@ class _CausalTabularCursor:
         if self.encoder is None:
             self.ids.append(token)
             return
-        if not remember and self.encoder.episodic:
-            saved_mem2 = {
-                k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}]
-                for k, v in self.state['mem2'].items()
-            }
-            saved_mem1 = {
-                k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}]
-                for k, v in self.state['mem1'].items()
-            }
-            snap, next_state = self.encoder.step_views(self.state, token)
-            if token != self.encoder.eos:
-                next_state['mem2'] = saved_mem2
-                next_state['mem1'] = saved_mem1
-        else:
-            snap, next_state = self.encoder.step_views(self.state, token)
+        snap, next_state = self.encoder.step_views(self.state, token, record=remember)
         self.snap = snap
         self.state = next_state
         self.ids.append(token)
@@ -496,7 +482,7 @@ class TabularNextTokenModel:
             if progress is not None:
                 progress(dict(phase='rows', rows=len(tr['y']) // 2, total=len(tr['y'])))
             cal = self._cached_cal_table(calibration_sequences)
-            max_lv_k = max(16, min(96, self.max_concepts // 4 if self.max_concepts >= 64 else self.max_concepts))
+            max_lv_k = max(16, min(192, self.max_concepts // 4 if self.max_concepts >= 64 else self.max_concepts))
             self.model.fit_streaming_table(
                 tr['X'], tr['Y'], tr['y'],
                 vocabulary=self.vocabulary,
@@ -759,29 +745,72 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None):
+    @staticmethod
+    def _penalised(distribution, seen, penalty=1.0, ngram=0, stop_set=()):
+        """Rewrite a distribution before the draw: repeated symbols weigh ``1/penalty``, repeated n-grams are barred.
+
+        The short tables of a trained checkpoint are self-reinforcing: reading the symbols it has just
+        written, the argmax can lock into a loop of two or three words. ``penalty`` damps every symbol
+        already in the context and ``ngram`` (0 = off) removes the continuation that would repeat an
+        n-gram already emitted, never removing a stop symbol.
+        """
+        probs = np.maximum(np.asarray(distribution, dtype=np.float64).reshape(-1), 0.0).copy()
+        if penalty > 1.0 and seen:
+            repeats = np.unique(np.asarray(seen, np.int64))
+            repeats = repeats[(repeats >= 0) & (repeats < len(probs))]
+            probs[repeats] /= penalty
+        if ngram > 0 and len(seen) >= ngram:
+            tail = tuple(seen[-(ngram - 1):]) if ngram > 1 else ()
+            banned = {
+                int(seen[i + ngram - 1])
+                for i in range(len(seen) - ngram + 1)
+                if tuple(seen[i:i + ngram - 1]) == tail
+            }
+            banned -= {int(t) for t in (stop_set or ()) if t is not None}
+            if banned:
+                allowed = np.ones(len(probs), bool)
+                allowed[np.asarray(sorted(banned), np.int64)] = False
+                if allowed.any() and float(probs[allowed].sum()) > 0.0:
+                    probs[~allowed] = 0.0
+        total = float(probs.sum())
+        if total <= 0.0 or not np.isfinite(total):
+            return distribution
+        return probs / total
+
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None,
+                 repetition_penalty=1.15, no_repeat_ngram=3):
         """Generate tokens causally.
 
         * ``generate(ids, count, stop=..., temperature=..., seed=...)`` (service / OpenAI / probe contract):
           returns **only** the newly generated token IDs (up to ``count``, stopping on ``stop``).
         * ``generate(prompt, steps=N)`` or ``generate(prompt)`` (tabular unit-test contract):
           returns ``list(prompt) + new_tokens``.
+
+        ``repetition_penalty`` (1.0 = off) damps the symbols already in the context and ``no_repeat_ngram``
+        (0 = off) bars the n-grams that were already emitted, so that the deterministic argmax of a
+        checkpoint does not lock into the self-reinforcing loops of its short tables.
         """
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
         stop_set = {int(t) for t in (stop or ()) if t is not None}
         temp = float(temperature) if temperature is not None else 0.0
         rng = np.random.default_rng(int(seed))
+        penalty = max(float(repetition_penalty or 1.0), 1.0)
+        ngram = max(int(no_repeat_ngram or 0), 0)
 
         prompt_list = [int(t) for t in prompt]
         cur = self.cursor(prompt_list) if cursor is None else cursor
         produced = []
+        seen = list(prompt_list)
         for _ in range(max(0, n_new)):
             dist = cur.distribution()
+            if penalty > 1.0 or ngram:
+                dist = self._penalised(dist, seen, penalty, ngram, stop_set)
             tok = _draw_token(dist, temperature=temp, rng=rng)
             if stop_set and tok in stop_set:
                 break
             produced.append(tok)
+            seen.append(tok)
             cur.observe(tok, remember=False)
         return (prompt_list + produced) if return_with_prompt else produced
 
@@ -1202,9 +1231,9 @@ class TabularNextTokenModel:
 
             for idx, tab in enumerate(cm._stream_tables):
                 tensors[f'tab.{idx}.keys_i64'] = np.ascontiguousarray(tab.keys.view(np.int64), dtype=np.int64)
-                tensors[f'tab.{idx}.C'] = np.ascontiguousarray(tab.C, dtype=np.int64)
+                tensors[f'tab.{idx}.C'] = np.ascontiguousarray(tab.C)
                 tensors[f'tab.{idx}.cells'] = np.ascontiguousarray(tab.cells, dtype=np.int64)
-                tensors[f'tab.{idx}.counts'] = np.ascontiguousarray(tab.counts, dtype=np.int64)
+                tensors[f'tab.{idx}.counts'] = np.ascontiguousarray(tab.counts)
 
         meta_bytes = json.dumps(meta, ensure_ascii=False).encode('utf-8')
         tensors['tabular_concept_model.meta'] = np.frombuffer(meta_bytes, dtype=np.uint8).copy()
@@ -1349,7 +1378,9 @@ class TabularNextTokenModel:
         import struct
         np_to_st = {
             np.dtype('uint8'): 'U8', np.dtype('int8'): 'I8',
+            np.dtype('uint16'): 'U16', np.dtype('int16'): 'I16',
             np.dtype('int32'): 'I32', np.dtype('int64'): 'I64',
+            np.dtype('uint32'): 'U32', np.dtype('uint64'): 'U64',
             np.dtype('float32'): 'F32', np.dtype('float64'): 'F64',
             np.dtype('bool'): 'BOOL',
         }
@@ -1385,8 +1416,8 @@ class TabularNextTokenModel:
     def _load_safetensors_native(path):
         import struct
         st_to_np = {
-            'U8': '<u1', 'I8': '<i1', 'I32': '<i4', 'I64': '<i8',
-            'F32': '<f4', 'F64': '<f8', 'BOOL': '|b1',
+            'U8': '<u1', 'I8': '<i1', 'U16': '<u2', 'I16': '<i2', 'I32': '<i4', 'I64': '<i8',
+            'U32': '<u4', 'U64': '<u8', 'F32': '<f4', 'F64': '<f8', 'BOOL': '|b1',
         }
         with open(path, 'rb') as stream:
             n_hdr = struct.unpack('<Q', stream.read(8))[0]

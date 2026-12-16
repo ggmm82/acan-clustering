@@ -635,8 +635,13 @@ class MultiViewTabularEncoder:
             mem1={},
         )
 
-    def step_views(self, state, token):
-        """Advance causal streaming state by one ``token`` in ``O(1)`` time and return structured view snapshot."""
+    def step_views(self, state, token, record=True):
+        """Advance causal streaming state by one ``token`` in ``O(1)`` time and return structured view snapshot.
+
+        With ``record=False`` the step neither copies nor extends the episodic tables of the document:
+        a symbol produced by the model updates the continuous state only, so the cost of the step stays
+        independent of the document length (the memory is read, never duplicated).
+        """
         token = int(token)
         if token < 0 or token >= self.vocabulary:
             raise ValueError('Token fuori vocabolario nello stato streaming.')
@@ -647,8 +652,11 @@ class MultiViewTabularEncoder:
         glob_num = state['glob_num'].copy()
         glob_den = float(state['glob_den'])
         pos = int(state['pos_in_doc'])
-        mem2 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem2'].items()}
-        mem1 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem1'].items()}
+        if record:
+            mem2 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem2'].items()}
+            mem1 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem1'].items()}
+        else:
+            mem2, mem1 = state['mem2'], state['mem1']
 
         ex_t = self.context_embeddings[token]
         anchor = ex_t[:self.anchor_dim]
@@ -656,7 +664,7 @@ class MultiViewTabularEncoder:
         g_t = float(self.salience[token])
 
         # Update episodic dictionary with completed transition into current known token w_t
-        if self.episodic and len(hist) >= 1:
+        if record and self.episodic and len(hist) >= 1:
             pw = hist[-1]
             if len(hist) >= 2:
                 w_prev2 = hist[-2]
