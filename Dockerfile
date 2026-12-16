@@ -1,4 +1,5 @@
-# syntax=docker/dockerfile:1
+# Built by the builder of the daemon with its own Dockerfile frontend: the external frontend image
+# (docker/dockerfile) and the BuildKit image of buildx would both be pulled from Docker Hub.
 FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MPLCONFIGDIR=/tmp/matplotlib PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
