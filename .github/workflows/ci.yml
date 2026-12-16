@@ -173,9 +173,18 @@ jobs:
         if: needs.resolve.outputs.reuse != 'true'
         env:
           DOCKER_BUILDKIT: '1'
+          BASE_IMAGE: python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
         run: |
+          # Docker Hub rate-limits the shared address of a hosted runner (429 on 16/12/2026): when it
+          # refuses the digest, the same content-addressed base image is taken from a public mirror.
+          base="$BASE_IMAGE"
+          digest="${BASE_IMAGE##*@}"
+          docker pull --quiet "$base" || for mirror in mirror.gcr.io/library/python public.ecr.aws/docker/library/python; do
+            if docker pull --quiet "${mirror}@${digest}"; then base="${mirror}@${digest}"; break; fi
+          done
           docker build \
             --file Dockerfile.generative \
+            --build-arg "BASE_IMAGE=${base}" \
             --build-arg "ACAN_BUILD_REVISION=${{ github.sha }}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
@@ -266,8 +275,17 @@ jobs:
         if: needs.resolve.outputs.reuse != 'true'
         env:
           DOCKER_BUILDKIT: '1'
+          BASE_IMAGE: python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
         run: |
+          # Docker Hub rate-limits the shared address of a hosted runner (429 on 16/12/2026): when it
+          # refuses the digest, the same content-addressed base image is taken from a public mirror.
+          base="$BASE_IMAGE"
+          digest="${BASE_IMAGE##*@}"
+          docker pull --quiet "$base" || for mirror in mirror.gcr.io/library/python public.ecr.aws/docker/library/python; do
+            if docker pull --quiet "${mirror}@${digest}"; then base="${mirror}@${digest}"; break; fi
+          done
           docker build \
+            --build-arg "BASE_IMAGE=${base}" \
             --build-arg "ACAN_BUILD_REVISION=${{ github.sha }}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
