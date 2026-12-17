@@ -641,7 +641,7 @@ class ConceptModel:
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
 
-    def partial_fit(self, frame, labels=(), step=.5, calibration=None):
+    def partial_fit(self, frame, labels=(), step=.5, calibration=None, judged=None):
         """One online natural-EM step on a new block, keeping the concepts learned so far.
 
         ``step`` is the rate of the natural-EM update ``S' = (1-step) S + step batch``; ``None``
@@ -657,6 +657,9 @@ class ConceptModel:
         more than its paired standard error, the rule that selects the levels in ``fit``.
         Statistics stay additive and conservative: a split divides the accumulated sums exactly
         (the two children add back to the parent) and a union adds them, so nothing learned is lost.
+        ``judged`` — the label of an observed target and its values for the calibration rows —
+        makes the proposals judged on the log-likelihood of those values instead of the
+        unsupervised reading of the features.
         """
         if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
             return self.fit(frame, labels)
@@ -674,7 +677,7 @@ class ConceptModel:
         if (calibration is not None and len(calibration)
                 and (not self.growth_every or grown is None or self.rows - grown >= self.growth_every)):
             self._growth_rows = self.rows
-            statistics = self._grow(statistics, data, t, reading, calibration, weights)
+            statistics = self._grow(statistics, data, t, reading, calibration, weights, judged=judged)
         self._set_statistics(statistics)
         return self
 
@@ -747,7 +750,12 @@ class ConceptModel:
     def _head_rows(self):
         return [head for head in getattr(self, 'observed_targets', {}).values() if 'counts' in head]
 
-    def _head_read(self, head, columns=None, graph=None):
+    def _head_parents(self):
+        """The parent matrices of the levels above the working one, from the general down."""
+        return [np.asarray(level.get('parents'), np.float64)
+                for level in (getattr(self, 'levels', None) or ())[1:]]
+
+    def _head_read(self, head, columns=None, graph=None, parents=None):
         """Read the target along the graph: every level leans on the reading of the level above.
 
         Level 1 leans on the frequency of the table; a concept of a deeper level leans on the
@@ -774,13 +782,48 @@ class ConceptModel:
         shallow = head.get('shallow') or []
         graph = bool(head.get('graph', True)) if graph is None else bool(graph)
         if shallow and graph:
-            parents = [np.asarray(level.get('parents'), np.float64)
-                       for level in (getattr(self, 'levels', None) or ())[1:]]
+            parents = self._head_parents() if parents is None else parents
             for i, part in enumerate(shallow):
                 reading = categorical_reading(pick(part['counts']), part['mass'], part['distinct'],
                                               prior, kappa, np)
                 prior = parents[i].T @ reading
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
+
+    @staticmethod
+    def _head_candidate(head, operation, first=None, second=None, fraction=None):
+        """A copy of an observed head after a growth operation, without changing the model."""
+        child = dict(head)
+        counts = np.array(head['counts'], dtype=np.float64, copy=True)
+        if operation == 'split':
+            born = counts[first] * (1. - fraction)
+            counts[first] = counts[first] * fraction
+            counts = np.vstack([counts, born[None]])
+        elif operation == 'append':
+            counts = np.vstack([counts, np.zeros((1, counts.shape[1]))])
+        elif operation == 'merge':
+            counts[first] = counts[first] + counts[second]
+            counts = np.delete(counts, second, axis=0)
+        child['counts'] = counts
+        child['mass'] = counts.sum(1, keepdims=True)
+        child['distinct'] = (counts > 1e-9).sum(1, keepdims=True)
+        return child
+
+    def _head_score(self, statistics, data, weights, head, targets, rows, parents=None):
+        """Log-probability of the target of each of ``rows``, from a structure and an observed head."""
+        part = tuple(block[rows] for block in data[:3])
+        t = self._route(statistics, part, weights)[0]
+        reading = self._head_read(head, targets, parents=parents)
+        return np.log(np.maximum(np.einsum('ij,ji->i', t, reading), 1e-300))
+
+    def _candidate_parents(self, operation, first=None, second=None, column=None, masses=None):
+        """The parents of every level above the working one after an operation, without acting it."""
+        parents = self._head_parents()
+        if not parents:
+            return None
+        last = self._parents_after(operation, first, second=second, column=column, masses=masses)
+        if last is None:
+            return None
+        return list(parents[:-1]) + [last]
 
     def _head_refresh(self, index):
         """Re-read the head rows whose followers changed, keeping the same kappa."""
@@ -841,9 +884,15 @@ class ConceptModel:
         of its own rows over the concepts above. The graph keeps its edges and the reading along
         the graph its parents.
         """
+        parents = self._parents_after(operation, first, second=second, column=column, masses=masses)
+        if parents is not None:
+            self.levels[-1]['parents'] = parents
+
+    def _parents_after(self, operation, first, second=None, column=None, masses=None):
+        """The parent matrix of the working level after an operation, without changing the model."""
         levels = getattr(self, 'levels', None) or []
         if len(levels) < 2 or levels[-1].get('parents') is None:
-            return
+            return None
         parents = np.array(levels[-1]['parents'], dtype=np.float64, copy=True)
         if operation == 'append':
             if column is None:
@@ -859,16 +908,20 @@ class ConceptModel:
             if total > 1e-12:
                 parents[:, keep] = (masses[keep]*parents[:, keep] + masses[drop]*parents[:, drop]) / total
             parents = np.delete(parents, drop, axis=1)
-        levels[-1]['parents'] = parents
+        return parents
 
-    def _grow(self, statistics, data, weight, reading, calibration, weights):
+    def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None):
         """Propose births, splits and unions to the working level, judged on calibration rows.
 
         The calibration rows took no part in any estimate, so a proposal is kept when their paired
         log-likelihood gains more than its paired standard error; a union, which buys parsimony,
         is kept when it loses no more than a tenth of that standard error. Births are proposed on
         the rows the working level reads worst, splits on the concepts whose block rows disagree
-        most with their own variance, unions on the most aligned centres.
+        most with their own variance, unions on the most aligned centres. With ``judged`` — the
+        label of an observed target and its values for the calibration rows — the proposals are
+        judged on the log-likelihood of what the model is for, those target values, splits rank
+        the concepts that read their own targets worst, and every candidate carries its own head
+        and parents so the comparison is exact.
         """
         cal = self._seen(self.encoder.transform(calibration))[0]
         rows = np.arange(len(cal[0]))
@@ -876,7 +929,14 @@ class ConceptModel:
             return statistics
         if len(rows) > self.calibration_rows:
             rows = rows[np.unique(np.linspace(0, len(rows) - 1, self.calibration_rows).round().astype(int))]
-        base = self._score(statistics, cal, weights, rows)
+        head, targets = None, None
+        if judged is not None:
+            candidate = getattr(self, 'observed_targets', {}).get(judged[0])
+            values = np.asarray(judged[1], np.int64)
+            if candidate is not None and 'counts' in candidate and len(values) == len(cal[0]):
+                head, targets = candidate, values[rows]
+        base = None if head is not None else self._score(statistics, cal, weights, rows)
+        target_base = None if head is None else self._head_score(statistics, cal, weights, head, targets, rows)
         x, mask, hard = data[0], data[1], weight.argmax(1)
 
         # 1. Birth: the rows read worst ask for a concept of their own.
@@ -889,29 +949,48 @@ class ConceptModel:
             factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
             born = {key: value*factor for key, value in born.items()}
             cand = {key: np.concatenate([value, born[key]]) for key, value in statistics.items()}
-            score = self._score(cand, cal, weights, rows)
-            if self._paired_accepts(score - base):
-                statistics, base = cand, score
-                above = self._above_membership(data, weights)
-                self._parents_grow('append', None, column=None if above is None else above[novel].mean(0))
+            above = self._above_membership(data, weights)
+            column = None if above is None else above[novel].mean(0)
+            if head is None:
+                gain = self._score(cand, cal, weights, rows) - base
+            else:
+                cand_head = self._head_candidate(head, 'append')
+                cand_parents = self._candidate_parents('append', column=column)
+                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
+                gain = score - target_base
+            if self._paired_accepts(gain):
+                statistics = cand
+                if head is None:
+                    base = self._score(statistics, cal, weights, rows)
+                else:
+                    target_base = score
+                self._parents_grow('append', None, column=column)
                 self._head_append(1)
 
-        # 2. Split: split the concepts whose block rows disagree most with their own variance.
+        # 2. Split: the concepts whose block rows disagree most with their own variance (or, with a
+        # judged target, the concepts that read their own targets worst).
         counts = np.bincount(hard, minlength=len(statistics['C']))
-        excess = np.zeros(len(counts))
+        priority = np.full(len(counts), -np.inf)
         if len(statistics['C']) < self.max_concepts:
-            centre, variance = self._parameters(statistics)[:2]
-            members, seen = {}, mask.sum(1) > 0
-            for row in np.flatnonzero(seen):
-                members.setdefault(int(hard[row]), []).append(row)
-            for ci, here in members.items():
-                if len(here) < self.split_rows:
-                    continue
-                here = np.asarray(here)
-                excess[ci] = float(np.median(((x[here]-centre[ci])**2/variance[ci]*mask[here]).sum(1)/mask[here].sum(1)))
+            if head is None:
+                centre, variance = self._parameters(statistics)[:2]
+                members, seen = {}, mask.sum(1) > 0
+                for row in np.flatnonzero(seen):
+                    members.setdefault(int(hard[row]), []).append(row)
+                for ci, here in members.items():
+                    if len(here) < self.split_rows:
+                        continue
+                    here = np.asarray(here)
+                    priority[ci] = float(np.median(((x[here]-centre[ci])**2/variance[ci]*mask[here]).sum(1)/mask[here].sum(1)))
+            else:
+                home = self._route(statistics, tuple(block[rows] for block in cal[:3]), weights)[0].argmax(1)
+                for ci in np.unique(home):
+                    if counts[ci] < self.split_rows:
+                        continue
+                    priority[ci] = -float(target_base[home == ci].mean())
         tried = 0
-        for ci in np.argsort(-excess):
-            if tried >= self.growth_candidates or excess[ci] <= 0.:
+        for ci in np.argsort(-priority):
+            if tried >= self.growth_candidates or not np.isfinite(priority[ci]):
                 break
             if counts[ci] < self.split_rows or len(statistics['C']) >= self.max_concepts:
                 continue
@@ -930,9 +1009,19 @@ class ConceptModel:
             share = np.maximum(mask[left].sum(0), 1e-12)
             shift = (x[left]*mask[left]).sum(0)/share - statistics['U'][ci]/max(float(statistics['C'][ci]), 1e-12)
             cand = self._split_statistics(statistics, ci, fraction, shift)
-            score = self._score(cand, cal, weights, rows)
-            if self._paired_accepts(score - base):
-                statistics, base = cand, score
+            if head is None:
+                gain = self._score(cand, cal, weights, rows) - base
+            else:
+                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction)
+                cand_parents = self._candidate_parents('split', ci)
+                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
+                gain = score - target_base
+            if self._paired_accepts(gain):
+                statistics = cand
+                if head is None:
+                    base = self._score(statistics, cal, weights, rows)
+                else:
+                    target_base = score
                 self._parents_grow('split', ci)
                 self._head_split(ci, fraction)
 
@@ -946,10 +1035,20 @@ class ConceptModel:
                         if cosine[a, b] > self.merge_cosine), reverse=True)
         for _, keep, drop in pairs[:self.growth_candidates]:
             cand = self._merge_statistics(statistics, keep, drop)
-            score = self._score(cand, cal, weights, rows)
-            if self._paired_accepts(score - base, tolerance=-.1):
+            if head is None:
+                gain = self._score(cand, cal, weights, rows) - base
+            else:
+                cand_head = self._head_candidate(head, 'merge', keep, drop)
+                cand_parents = self._candidate_parents('merge', keep, drop, masses=statistics['C'])
+                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
+                gain = score - target_base
+            if self._paired_accepts(gain, tolerance=-.1):
                 self._parents_grow('merge', keep, drop, masses=statistics['C'])
-                statistics, base = cand, score
+                statistics = cand
+                if head is None:
+                    base = self._score(statistics, cal, weights, rows)
+                else:
+                    target_base = score
                 self._head_merge(keep, drop)
                 break                                            # indices moved: the next block proposes again
         return statistics

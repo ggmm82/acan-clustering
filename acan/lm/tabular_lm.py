@@ -313,7 +313,9 @@ class TabularNextTokenModel:
         for unrecognized rows, a split of a heterogeneous concept, the union of two collinear
         ones), judged on rows the block never saw; the lexical head follows the new concepts,
         so the reading stays the same law, and whenever the structure is proposed its
-        smoothing is chosen again on the same held-out rows as the counts grow.
+        smoothing is chosen again on the same held-out rows as the counts grow. The held-out
+        rows bring their targets: the proposals are judged on the log-likelihood of what the
+        model is for, the next symbol, and not on the unsupervised reading of the features.
         """
         if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
             return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
@@ -322,15 +324,15 @@ class TabularNextTokenModel:
             return self
         frame = self._pack([self._table(ids) for ids in documents if len(ids) >= 2], [], False)
         if len(frame):
-            calibration = self._calibration_frame(calibration_sequences)
+            pairs = self._calibration_pairs(calibration_sequences) if calibration_sequences is not None else None
+            calibration = pairs[0] if pairs is not None else self._calibration_frame(calibration_sequences)
+            judged = None if pairs is None else ('y', pairs[1])
             attempt = getattr(self.model, '_growth_rows', None)
-            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration)
+            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration, judged=judged)
             for part, targets in self._frames(documents, with_targets=True):
                 self.model.update_observed_target('y', part, targets)
-            if calibration_sequences is not None and getattr(self.model, '_growth_rows', None) != attempt:
-                pairs = self._calibration_pairs(calibration_sequences)
-                if pairs is not None:
-                    self.model.select_target_kappa('y', [pairs])
+            if pairs is not None and getattr(self.model, '_growth_rows', None) != attempt:
+                self.model.select_target_kappa('y', [pairs])
         if progress is not None:
             progress(dict(phase='done', rows=len(frame), total=len(frame), concepts=self.concepts()))
         self._clear_reports()

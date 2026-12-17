@@ -108,6 +108,28 @@ class OnlineGrowthTests(unittest.TestCase):
         self.assertAlmostEqual(float(graph.statistics["C"].sum()),
                                .5 * float(after["C"].sum()) + .5 * len(block), places=6)
 
+    def test_growth_is_judged_on_the_target_values_when_given(self):
+        rng = np.random.default_rng(3)
+        centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
+
+        def rows(n, c):
+            return rng.normal(scale=.4, size=(n, 2)) + centres[c]
+
+        frame = pd.DataFrame(np.vstack([rows(150, 0), rows(150, 1)]), columns=["a", "b"])
+        labels = np.concatenate([np.zeros(150, int), np.ones(150, int)])
+        calibration = pd.DataFrame(np.vstack([rows(60, 0), rows(60, 1), rows(120, 2)]), columns=["a", "b"])
+        expected = np.concatenate([np.zeros(60, int), np.ones(60, int), np.full(120, 2)])
+        block = pd.DataFrame(rows(100, 2), columns=["a", "b"])
+        graph = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
+        graph.fit_observed_target("t", ["a", "b", "c"], [(frame, labels)], [(frame, labels)])
+        before = len(graph.statistics["C"])
+        graph.partial_fit(block, step=None, calibration=calibration, judged=("t", expected))
+        head = graph.observed_targets["t"]
+        self.assertEqual(len(head["counts"]), len(graph.statistics["C"]))
+        self.assertEqual(head["probability"].shape[0], len(graph.statistics["C"]))
+        self.assertTrue(np.isfinite(head["probability"]).all())
+        self.assertGreaterEqual(len(graph.statistics["C"]), before)
+
     def test_partial_fit_with_calibration_births_a_concept_for_a_new_group(self):
         rng = np.random.default_rng(1)
         centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
