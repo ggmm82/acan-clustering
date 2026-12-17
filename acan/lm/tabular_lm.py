@@ -80,7 +80,7 @@ class TabularNextTokenModel:
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -93,7 +93,10 @@ class TabularNextTokenModel:
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
         self.chunk_rows = max(int(chunk_rows), 128)
-        self.concept_options = dict(concept_options)
+        self.growth_every = max(0, int(growth_every))
+        self.concept_options = dict(concept_options, growth_every=self.growth_every)
+        self._calibration_docs = []
+        self._calibration_cache = None
         self.multiview = True if multiview is None else bool(multiview)
         if not self.multiview:
             raise ValueError('Il modello unico è tabulare: multiview deve restare attivo.')
@@ -216,6 +219,32 @@ class TabularNextTokenModel:
                 documents.append(ids)
         return documents
 
+    def _calibration_frame(self, sequences=None):
+        """Held-out rows a structure proposal is judged on, sampled to ``calibration_rows``."""
+        if sequences is None and self._calibration_cache is not None:
+            return self._calibration_cache
+        documents = self._documents(sequences) if sequences is not None else (self._calibration_docs or [])
+        cap = int(getattr(self.model, 'calibration_rows', 1024) or 1024)
+        # A row per token, so the first tokens of the held-out text already hold more rows than are judged.
+        budget, take = cap + len(documents) + 1, []
+        for ids in documents:
+            if len(ids) < 2 or budget <= 0:
+                continue
+            piece = ids[:max(2, min(len(ids), budget))]
+            take.append(piece)
+            budget -= len(piece) - 1
+        frames = [self._table(ids) for ids in take]
+        frames = [frame for frame in frames if len(frame)]
+        if not frames:
+            return None
+        frame = self._pack(frames, [], False)
+        if len(frame) > cap:
+            keep = np.unique(np.linspace(0, len(frame) - 1, cap).round().astype(int))
+            frame = frame.iloc[keep].reset_index(drop=True)
+        if sequences is None:
+            self._calibration_cache = frame
+        return frame
+
     # ---- learning ------------------------------------------------------------------
     def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
         documents = self._documents(sequences, max_rows)
@@ -234,18 +263,28 @@ class TabularNextTokenModel:
             model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
             categories = [f't{v}' for v in range(self.vocabulary)]
             model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [next(self._frames(validation, with_targets=True))])
+                                      [next(self._frames(validation, with_targets=True))], hierarchical=True)
         finally:
             model.report = None
         self.model = model
+        self._calibration_docs = [np.asarray(ids, np.int64) for ids in validation]
+        self._calibration_cache = None
         if progress is not None:
             rows = int(getattr(model, 'rows', 0))
             progress(dict(phase='done', rows=rows, total=rows, concepts=self.concepts()))
         self._clear_reports()
         return self
 
-    def partial_fit(self, sequences, max_rows=None, step=.5, progress=None, calibration_sequences=None):
-        """One incremental step on a new block: additive geometry and additive lexical counts."""
+    def partial_fit(self, sequences, max_rows=None, step=None, progress=None, calibration_sequences=None):
+        """One incremental step on a new block: additive geometry, additive lexical counts, growth.
+
+        The default ``step=None`` adds the block's sufficient statistics to the ones already
+        accumulated (no forgetting), so the concepts keep sharpening with every token read; a
+        fixed rate is kept for callers that ask for it. The geometry may also grow (a concept
+        for unrecognized rows, a split of a heterogeneous concept, the union of two collinear
+        ones), judged on rows the block never saw; the lexical head follows the new concepts,
+        so the reading stays the same law.
+        """
         if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
             return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
         documents = self._documents(sequences, max_rows)
@@ -253,7 +292,8 @@ class TabularNextTokenModel:
             return self
         frame = self._pack([self._table(ids) for ids in documents if len(ids) >= 2], [], False)
         if len(frame):
-            self.model.partial_fit(frame, labels=(), step=step)
+            calibration = self._calibration_frame(calibration_sequences)
+            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration)
             for part, targets in self._frames(documents, with_targets=True):
                 self.model.update_observed_target('y', part, targets)
         if progress is not None:
@@ -605,6 +645,7 @@ class TabularNextTokenModel:
             vocabulary=self.vocabulary, eos=self.eos, embed_dim=self.embed_dim, seed=self.seed,
             max_concepts=self.max_concepts, decode_temperature=self.decode_temperature,
             covariance=self.covariance, concept_options=self.concept_options, auto_dim=self.auto_dim,
+            rows=int(getattr(cm, 'rows', 0) or 0),
             feature_names=self._names, ema_horizons=list(enc.ema_horizons),
             max_local_order=int(enc.max_local_order), anchor_dim=int(enc.anchor_dim),
             episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
@@ -614,6 +655,8 @@ class TabularNextTokenModel:
         levels = list(getattr(cm, 'levels', None) or ())
         meta['levels'] = [dict(depth=int(lv.get('depth', i + 1)), concepts=int(lv.get('concepts', 0)))
                           for i, lv in enumerate(levels)]
+        shallow = list(head.get('shallow') or ())
+        meta['shallow'] = len(shallow)
         tensors = {
             'tabular_concept_model.meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
@@ -629,6 +672,8 @@ class TabularNextTokenModel:
         if 'counts' in head:
             tensors['head.counts'] = np.ascontiguousarray(head['counts'], np.float32)
             tensors['head.prior'] = np.ascontiguousarray(np.asarray(head['prior']).reshape(-1), np.float64)
+        for i, part in enumerate(shallow):
+            tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
         for key in STAT_KEYS:
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
@@ -636,7 +681,7 @@ class TabularNextTokenModel:
                 tensors[f'ab.{key}'] = np.ascontiguousarray(cm.above[key], np.float64)
         for i, lv in enumerate(levels):
             stats = lv.get('statistics', {})
-            for key in ('C', 'U'):
+            for key in STAT_KEYS + ('N',):
                 if key in stats:
                     tensors[f'lv.{i}.{key}'] = np.ascontiguousarray(stats[key], np.float64)
             if lv.get('mass') is not None:
@@ -703,6 +748,7 @@ class TabularNextTokenModel:
         cm.root_p = tensors['cm.root_p'].astype(np.float64)
         cm.root_g = tensors['cm.root_g'].astype(np.float64)
         cm.resolution = tensors['cm.resolution'].astype(np.float64)
+        cm.rows = int(meta.get('rows', 0) or 0)
         cm.cross = None
         cm.cov = np.zeros(0, int)
         cm.statistics = {key: tensors[f'st.{key}'].astype(np.float64) for key in STAT_KEYS if f'st.{key}' in tensors}
@@ -716,18 +762,32 @@ class TabularNextTokenModel:
         categories = meta.get('categories') or [f't{v}' for v in range(obj.vocabulary)]
         head = dict(categories=list(categories), kappa=float(meta['head_kappa']),
                     probability=tensors['head.probability'].astype(np.float64))
+        shallow = False
         if 'head.counts' in tensors:
             counts = tensors['head.counts'].astype(np.float64)
             head.update(counts=counts, mass=counts.sum(1, keepdims=True),
                         distinct=(counts > 1e-9).sum(1, keepdims=True),
                         prior=tensors['head.prior'].astype(np.float64))
+            parts = []
+            for i in range(int(meta.get('shallow', 0) or 0)):
+                key = f'head.shallow.{i}.counts'
+                if key not in tensors:
+                    parts = []
+                    break
+                part = tensors[key].astype(np.float64)
+                parts.append(dict(counts=part, mass=part.sum(1, keepdims=True),
+                                  distinct=(part > 1e-9).sum(1, keepdims=True)))
+            if parts:
+                head['shallow'] = parts
+                shallow = True
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
             stats_lv = {key: tensors[f'lv.{i}.{key}'].astype(np.float64)
-                        for key in ('C', 'U') if f'lv.{i}.{key}' in tensors}
+                        for key in STAT_KEYS + ('N',) if f'lv.{i}.{key}' in tensors}
             if 'C' not in stats_lv:
                 continue
+            stats_lv.setdefault('N', np.zeros((len(stats_lv['C']), 0), np.float64))
             concepts = int(info.get('concepts', len(stats_lv['C'])))
             mass = (tensors[f'lv.{i}.mass'] if f'lv.{i}.mass' in tensors
                     else stats_lv['C'] / max(float(stats_lv['C'].sum()), 1e-12))
@@ -736,6 +796,10 @@ class TabularNextTokenModel:
                 mass=np.asarray(mass, np.float64), parents=tensors.get(f'lv.{i}.parents'),
                 statistics=stats_lv, table=stats_lv,
             ))
+        if shallow and head.get('shallow') and cm._graph_levels():
+            head['probability'] = cm._head_read(head)
+        else:
+            head.pop('shallow', None)
         obj.model = cm
         return obj
 
