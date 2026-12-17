@@ -253,6 +253,14 @@ class MediaTest(unittest.TestCase):
         self.assertTrue(records[0]['text'].startswith('<|image|>') and records[0]['text'].endswith('<|/image|>'))   # one whole record
 
 
+class WorkerArchitectureTest(unittest.TestCase):
+    def test_worker_trains_tabular_and_saved_concept_projects(self):
+        from acan.lm.worker import training_architecture
+        self.assertTrue(training_architecture('tabular-next'))
+        self.assertTrue(training_architecture('concepts'))
+        self.assertFalse(training_architecture('native'))
+
+
 @unittest.skipUnless(SERVICE, 'Requires LM service dependencies')
 class QueueOptionsTest(unittest.TestCase):
     @unittest.skipUnless(UI, 'Requires the ui extra')
@@ -262,7 +270,9 @@ class QueueOptionsTest(unittest.TestCase):
         for cuda in (False, True):
             config = validate_options(dict(profile(cuda), corpus_id='a'*32))
             self.assertEqual(config['device'], 'auto')
-            self.assertEqual((config['architecture'], config['routing_profile']), ('concepts', 'concept-pairs-v1'))
+            self.assertEqual((config['architecture'], config['routing_profile']), ('tabular-next', 'concept-pairs-v1'))
+            self.assertEqual((config['tabular_context'], config['tabular_start_dim'], config['tabular_feature_segments']), (1_048_576, 32, 32))
+            self.assertNotIn('concept_start_dim', config)
         for other in (dict(architecture='native', routing_profile='concept-graph-v2'), dict(architecture='hybrid')):
             with self.assertRaisesRegex(ValueError, 'non fanno più parte del prodotto'):
                 validate_options(dict(profile(False), corpus_id='a'*32, **other))

@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from acan.concept_algebra import KAPPA_GRID, LOG_2PI, categorical_reading, centre_variance, natural_em_dict, pair_mass, reader_cost, reader_radius, unbiased
-from acan.core.scan import Scan, scan, scan_part
+from acan.core.scan import Scan, huygens_pair_costs, scan, scan_numeric_matrix, scan_part
 
 TIE = .05                                                       # relative difference of pair criteria that counts as a tie
 CONSTANT = 1e-6                                                 # standardized dispersion below which an attribute is constant
@@ -634,6 +634,17 @@ class ConceptModel:
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
 
+    def partial_fit(self, frame, labels=(), step=.5):
+        """One online natural-EM step on a new block, keeping the concepts learned so far."""
+        if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
+            return self.fit(frame, labels)
+        data = self._seen(self.encoder.transform(frame))[0]
+        t = self._route(self.statistics, data, self._weights(0.))[0]
+        batch = self._statistics(t, data)
+        self.statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
+        self.rows += len(frame)
+        return self
+
     def fit_counted_numeric(self, frame, counts):
         """Fit a table of finite numeric rows with positive integral occurrence counts.
 
@@ -955,8 +966,33 @@ class ConceptModel:
             categories=categories,
             kappa=kappa,
             probability=categorical_reading(counts, mass, distinct, prior, kappa, np),
+            counts=counts, mass=mass, distinct=distinct, prior=prior,
         )
         getattr(self, 'category_regions', {}).pop(label, None)
+        return self
+
+    def update_observed_target(self, label, rows, targets):
+        """Add rows to an observed categorical target already fitted: the counts are additive.
+
+        The rows are read through the working level exactly as in ``fit_observed_target``; the
+        smoothing chosen on validation is kept, so the reading stays the same law.
+        """
+        head = getattr(self, 'observed_targets', {}).get(label)
+        if head is None or 'counts' not in head:
+            raise ValueError('Serve prima fit_observed_target sul target.')
+        targets = np.asarray(targets)
+        if not len(targets) or len(rows) != len(targets):
+            return self
+        if np.any((targets < 0) | (targets >= len(head['categories']))):
+            raise ValueError('Categoria fuori dal dizionario.')
+        shares = self.assignments(rows)
+        order = np.argsort(targets, kind='stable')
+        values, starts = np.unique(targets[order], return_index=True)
+        head['counts'][:, values] += np.add.reduceat(shares[order], starts, axis=0).T
+        head['mass'] = head['counts'].sum(1, keepdims=True)
+        head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
+        head['probability'] = categorical_reading(
+            head['counts'], head['mass'], head['distinct'], head['prior'], head['kappa'], np)
         return self
 
     def refine_category(self, label):
@@ -1067,6 +1103,5 @@ class ConceptModel:
             result[c] = float((weight[:, None]*(p-root)**2).sum()/impurity) if impurity > 1e-12 else 0.
         result['CP'] = float(np.sqrt(np.mean([result[c] for c in self.encoder.numeric+self.encoder.categorical])))
         return result
-
 
 ConceptMixture = ConceptModel                                   # earlier name
