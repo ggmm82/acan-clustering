@@ -615,7 +615,7 @@ class TabularNextTokenModel:
         meta['levels'] = [dict(depth=int(lv.get('depth', i + 1)), concepts=int(lv.get('concepts', 0)))
                           for i, lv in enumerate(levels)]
         tensors = {
-            'meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
+            'tabular_concept_model.meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
             'enc.context_embeddings': np.ascontiguousarray(enc.context_embeddings, np.float32),
             'enc.salience': np.ascontiguousarray(enc.salience, np.float32),
@@ -660,7 +660,10 @@ class TabularNextTokenModel:
     @classmethod
     def load(cls, path):
         tensors = cls._load_safetensors_native(str(path))
-        meta = json.loads(tensors['meta'].tobytes().decode('utf-8'))
+        meta_bytes = tensors.get('tabular_concept_model.meta', tensors.get('meta'))
+        if meta_bytes is None:
+            raise ValueError('Checkpoint senza metadati del modello tabellare.')
+        meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         if meta.get('format') != 'acan-unified-tabular-concept-model/v3':
             raise ValueError('Checkpoint di un formato ritirato: riaddestrare con il modello unico (v3).')
         obj = cls(

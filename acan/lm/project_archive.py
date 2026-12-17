@@ -225,7 +225,7 @@ def _register(store, owner, folder, data):
             raise ValueError('Passo del checkpoint non valido.')
         if arch == 'tabular-next':
             with safe_open(str(directory/'model.pkl'), framework='np') as model:
-                if not {'tabular_concept_model.meta', 'tabular_multiview.meta'} & set(model.keys()):
+                if not {'tabular_concept_model.meta', 'tabular_multiview.meta', 'meta'} & set(model.keys()):
                     raise ValueError('Checkpoint del modello tabellare non valido.')
         else:
             with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
