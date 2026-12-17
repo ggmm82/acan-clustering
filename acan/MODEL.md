@@ -13,15 +13,20 @@ Versione **12.4.0** — **modello unico**.
 > informatica sulle tabelle sparse descrivono quel motore e restano nel documento solo come storia della
 > versione precedente. I numeri della sezione 6.3 sono quelli del motore 12.2: attendono il riaddestramento.
 >
-> **Novità 12.4.0 — crescita online.** `ConceptModel.partial_fit(frame, labels, step, calibration)` non si
-> limita più al passo EM a $K$ fisso: quando riceve righe di calibrazione che non hanno preso parte ad alcuna
-> stima, propone alla struttura di crescere (nascita di un concetto per le righe lette peggio, divisione
-> conservativa di un concetto eterogeneo, unione di due centri collineari) e tiene ogni proposta solo se il
-> log-rapporto accoppiato su calibrazione supera il proprio errore standard accoppiato (§5.2). La testa
-> lessicale segue i concetti: la divisione riparte i conteggi accumulati con la stessa frazione delle righe,
-> l'unione li somma, il concetto nuovo parte dal prior. Il modello di testo
-> (`TabularNextTokenModel.partial_fit`) passa le sequenze di calibrazione e giudica alla stessa maniera; con
-> `concept_network_growth: false` nella configurazione la crescita resta spenta.
+> **Novità 12.4.0 — crescita online e statistiche additive.** `ConceptModel.partial_fit(frame, labels, step,
+> calibration)` non si limita più al passo EM a $K$ fisso: quando riceve righe di calibrazione che non hanno
+> preso parte ad alcuna stima, propone alla struttura di crescere (nascita di un concetto per le righe lette
+> peggio, divisione conservativa di un concetto eterogeneo, unione di due centri collineari) e tiene ogni
+> proposta solo se il log-rapporto accoppiato su calibrazione supera il proprio errore standard accoppiato
+> ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$, §5.2). La testa lessicale segue i concetti: la divisione
+> riparte i conteggi accumulati con la stessa frazione delle righe, l'unione li somma, il concetto nuovo parte
+> dal prior. Con `step=None` — il valore con cui il modello di testo chiama `partial_fit` — le statistiche si
+> **sommano esattamente** ($\Sigma \leftarrow \Sigma + \widehat{\Sigma}$, il passo armonico di §5.1): prima
+> della 12.4.0 il flusso usava un tasso fisso $0{,}5$ che dimezzava a ogni sotto-blocco la storia dei concetti
+> (nel checkpoint 12.3, dopo 20,3 M di token, $\sum_k C_k = 68\,476$ contro $20\,347\,571$ conteggi della testa:
+> la geometria ricordava solo l'ultimo sotto-blocco). Il modello di testo (`TabularNextTokenModel.partial_fit`)
+> passa le sequenze di calibrazione e giudica alla stessa maniera; con `concept_network_growth: false` nella
+> configurazione la crescita resta spenta.
 
 > **Sommario.** ACAN 12 è un'architettura algebrica e probabilistica che risolve l'apprendimento su tabelle relazionali eterogenee e la modellazione generativa di sequenze simboliche di lunghezza arbitraria attraverso **un unico motore di scoperta concettuale**. Nel dominio linguistico e sequenziale il testo non richiede un modello separato né una mistura esterna di predittori: ogni sequenza di lunghezza qualsiasi viene semplicemente codificata in una **tabella causale** con una riga per posizione, in cui le colonne predittive rappresentano il passato su più scale simultanee (ordine locale immediato, tracce esponenziali pesate per salienza informativa, intero prefisso illimitato del documento, chiavi discrete dei predecessori e indizi episodici salienti del documento) e le **ultime $\ell$ colonne** contengono il vettore semantico del prossimo simbolo nello spazio $L^2(\pi)$. Su questa singola tabella lo stesso algoritmo di scoperta concettuale costruisce un **grafo aciclico diretto multi-strato e multi-genitore** di concetti generali e concetti residui, scoprendo incrementalmente lungo il flusso sia nuovi concetti (mediante divisioni conservative delle statistiche sufficienti additive e fusioni per ridondanza) sia nuovi livelli residui profondi secondo il criterio dell'errore standard accoppiato fuori campione. Ogni livello affina la distribuzione del prossimo simbolo lungo una catena markoviana esatta che conserva analiticamente la massa di probabilità su tutto il vocabolario. Il presente documento espone nella prima parte la fondazione matematica e nella seconda l'architettura informatica, l'analisi di complessità e la caratterizzazione sperimentale della versione corrente.
 
@@ -184,7 +189,9 @@ Man mano che nuovi blocchi di righe tabellari arrivano dal flusso, la complessit
    $$C_a + C_b = C_p, \qquad U_a + U_b = U_p, \qquad Q_a + Q_b = Q_p, \qquad PV_a + PV_b = PV_p, \qquad N_a + N_b = N_p$$
    con $U_a = C_a (U_p/C_p + \delta_a)$ e $Q_a = \max(Q_p f_a,\, U_a^2/C_a)$, $Q_b = \max(Q_p - Q_a,\, U_b^2/C_b)$. La divisione viene mantenuta se e solo se il guadagno medio accoppiato di log-verosimiglianza su calibrazione supera un errore standard accoppiato ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$).
 2. **Fusione generalizzante delle ridondanze.** Quando due concetti convergenti verso centri quasi collineari (coseno superiore a $0{,}988$) si propone la loro unione esatta $\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$, accettandola ogni volta che la verosimiglianza fuori campione non peggiora oltre un decimo dell'errore standard.
-3. **Nascita di un concetto per le righe lette peggio.** Le righe del blocco con la lettura peggiore (quota `novelty` $= 5\%$, almeno `birth_rows` $= 32$ righe) vengono sintetizzate in un concetto nuovo $\Sigma_{\text{nuovo}}$ che si aggiunge al livello di lavoro; la proposta è accettata quando $\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$, cioè quando le righe anomale sono davvero una famiglia che il livello attuale non sa leggere e non semplice coda di rumore (in cui il guadagno è sparpagliato e non batte l'errore standard). La testa categoriale `observed_targets` segue i concetti: una divisione riparte i conteggi accumulati con la frazione $f_a$ delle righe, un'unione li somma, un concetto nuovo parte dai conteggi del blocco e dal prior.
+3. **Nascita di un concetto per le righe lette peggio.** Le righe del blocco con la lettura peggiore (quota `novelty` $= 5\%$, almeno `birth_rows` $= 32$ righe) vengono sintetizzate in un concetto nuovo $\Sigma_{\text{nuovo}}$ che si aggiunge al livello di lavoro, con tutte le somme riscalate alla massa di un concetto medio ($\bar{C} = \sum_k C_k / K$, la stessa quota di un concetto già in opera): senza quel riscalamento il neonato avrebbe il prior di sole 3.000 righe su decine di milioni e la mistura lo silenzierebbe prima che la calibrazione possa giudicarlo. La proposta è accettata quando $\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$, cioè quando le righe anomale sono davvero una famiglia che il livello attuale non sa leggere e non semplice coda di rumore (in cui il guadagno è sparpagliato e non batte l'errore standard). La testa categoriale `observed_targets` segue i concetti: una divisione riparte i conteggi accumulati con la frazione $f_a$ delle righe, un'unione li somma, un concetto nuovo parte dai conteggi del blocco e dal prior.
+
+Il passo su cui poggiano gli operatori è quello di §5.1: con `step=None` (come il modello di testo chiama `partial_fit`) le statistiche si sommano esattamente, $\Sigma \leftarrow \Sigma + \widehat{\Sigma}$, così centri e varianze descrivono tutte le righe lette dal `fit` e la regola 1-SE confronta due strutture fuori campione sullo stesso stato accumulato; un `step` fisso in $(0,1)$ resta disponibile per chi vuole una memoria esponenziale, ma allora la struttura ricorda solo gli ultimi blocchi e non può affinarsi con il testo che cresce.
 
 Le proposte sono tentate al più una volta ogni `growth_every` righe (200.000 per il modello di testo, cioè circa una per passo) e il numero di concetti del livello resta limitato da `max_concepts`. La scoperta di nuovi strati residui ($L \to L + 1$) e la calibrazione coordinata dei pesi di lettura appartenevano al motore 12.2 e sono state rimosse con esso: nel modello unico gli strati sono decisi da `fit_chunks` sul primo blocco e la lettura categoriale sceglie κ una volta sola sulle righe trattenute.
 

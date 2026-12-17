@@ -275,12 +275,15 @@ class TabularNextTokenModel:
         self._clear_reports()
         return self
 
-    def partial_fit(self, sequences, max_rows=None, step=.5, progress=None, calibration_sequences=None):
+    def partial_fit(self, sequences, max_rows=None, step=None, progress=None, calibration_sequences=None):
         """One incremental step on a new block: additive geometry, additive lexical counts, growth.
 
-        The geometry may also grow (a concept for unrecognized rows, a split of a heterogeneous
-        concept, the union of two collinear ones), judged on rows the block never saw; the lexical
-        head follows the new concepts, so the reading stays the same law.
+        The default ``step=None`` adds the block's sufficient statistics to the ones already
+        accumulated (no forgetting), so the concepts keep sharpening with every token read; a
+        fixed rate is kept for callers that ask for it. The geometry may also grow (a concept
+        for unrecognized rows, a split of a heterogeneous concept, the union of two collinear
+        ones), judged on rows the block never saw; the lexical head follows the new concepts,
+        so the reading stays the same law.
         """
         if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
             return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)

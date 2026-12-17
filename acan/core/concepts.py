@@ -644,6 +644,12 @@ class ConceptModel:
     def partial_fit(self, frame, labels=(), step=.5, calibration=None):
         """One online natural-EM step on a new block, keeping the concepts learned so far.
 
+        ``step`` is the rate of the natural-EM update ``S' = (1-step) S + step batch``; ``None``
+        keeps the stream's exact additive form ``S' = S + batch`` (the harmonic rate of §5.1 of
+        MODEL.md): every row read keeps an equal weight and nothing is forgotten, so centres and
+        variances describe all the rows seen since ``fit``. A fixed rate makes the statistics an
+        exponential average of the last few blocks, which cannot sharpen with more text.
+
         With ``calibration``, rows that took no part in any estimate, the structure may also grow:
         a concept for the rows the working level reads worst (birth), a split of a concept whose
         block rows disagree (heterogeneity) and the union of two collinear concepts. Each proposal
@@ -659,7 +665,10 @@ class ConceptModel:
         prior = np.log(np.maximum(self.statistics['C'], 1e-300)/self.statistics['C'].sum())
         t, reading = _softmax(self._log_density(self.statistics, data, weights)+prior)
         batch = self._statistics(t, data)
-        statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
+        if step is None:                                         # exact additive sums: nothing is forgotten
+            statistics = {key: value + batch[key] for key, value in self.statistics.items()}
+        else:
+            statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
         self.rows = int(getattr(self, 'rows', 0)) + len(frame)
         grown = getattr(self, '_growth_rows', None)
         if (calibration is not None and len(calibration)
@@ -684,7 +693,7 @@ class ConceptModel:
                 last['parents'] = None
 
     @staticmethod
-    def _paired_accepts(gain, tolerance=0.):
+    def _paired_accepts(gain, tolerance=1.):
         """Paired 1-SE rule: accept when the mean gain beats its paired standard error."""
         gain = np.asarray(gain, np.float64)
         if len(gain) < 2:
@@ -804,6 +813,11 @@ class ConceptModel:
         novel = np.argsort(reading)[:max(self.birth_rows, int(round(self.novelty*len(x))))]
         if len(novel) >= self.birth_rows and len(statistics['C']) < self.max_concepts:
             born = self._statistics(np.ones((len(novel), 1)), tuple(part[novel] for part in data))
+            # The newborn starts with the mass of an average concept, not with the few rows that
+            # proposed it: every sum is scaled alike, so centres, variances and scales are its own,
+            # while the routing prior lets it compete with the concepts already in place.
+            factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
+            born = {key: value*factor for key, value in born.items()}
             cand = {key: np.concatenate([value, born[key]]) for key, value in statistics.items()}
             score = self._score(cand, cal, weights, rows)
             if self._paired_accepts(score - base):

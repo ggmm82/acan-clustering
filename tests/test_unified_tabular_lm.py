@@ -121,7 +121,7 @@ class OnlineGrowthTest(unittest.TestCase):
         nll_before = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
         after = before
         for _ in range(2):
-            model.partial_fit(later, step=.5, calibration_sequences=calibration)
+            model.partial_fit(later, calibration_sequences=calibration)
             after = len(model.model.statistics['C'])
             if after > before:
                 break
@@ -142,7 +142,7 @@ class OnlineGrowthTest(unittest.TestCase):
         model = UnifiedTabularLM(
             vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
         ).fit(first, calibration_sequences=calibration)
-        model.partial_fit(later, step=.5, calibration_sequences=calibration)
+        model.partial_fit(later, calibration_sequences=calibration)
         documents = calibration[2]
         expected = model.logp(documents)
         with tempfile.TemporaryDirectory() as folder:
@@ -153,7 +153,7 @@ class OnlineGrowthTest(unittest.TestCase):
         np.testing.assert_allclose(loaded.logp(documents), expected, rtol=1e-5, atol=1e-5)
         info = loaded.graph(top=16, decode=lambda ids: [str(int(i)) for i in ids])
         self.assertGreater(info['shown'], 0)
-        loaded.partial_fit(later[:4], step=.5, calibration_sequences=calibration)
+        loaded.partial_fit(later[:4], calibration_sequences=calibration)
         self.assertTrue(np.all(np.isfinite(loaded.logp(documents))))
 
     def test_without_calibration_the_structure_does_not_grow(self):
@@ -162,8 +162,13 @@ class OnlineGrowthTest(unittest.TestCase):
             vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
         ).fit(first)
         before = len(model.model.statistics['C'])
-        model.partial_fit(later, step=.5, calibration_sequences=[])
+        total = float(model.model.statistics['C'].sum())
+        seen = int(model.model.rows)
+        model.partial_fit(later, calibration_sequences=[])
         self.assertEqual(len(model.model.statistics['C']), before)
+        rows = float(sum(len(doc) - 1 for doc in later))
+        self.assertAlmostEqual(float(model.model.statistics['C'].sum()) - total, rows, places=3)
+        self.assertEqual(int(model.model.rows), seen + int(rows))
 
 
 if __name__ == '__main__':

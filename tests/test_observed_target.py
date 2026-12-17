@@ -90,6 +90,24 @@ class OnlineGrowthTests(unittest.TestCase):
         np.testing.assert_allclose(head["probability"].sum(1), 1.0)
         self.assertTrue(np.all(head["counts"] >= 0))
 
+    def test_additive_step_keeps_every_row_read(self):
+        rng = np.random.default_rng(2)
+        x = pd.DataFrame(rng.normal(size=(120, 2)), columns=["a", "b"])
+        block = pd.DataFrame(rng.normal(loc=3., size=(40, 2)), columns=["a", "b"])
+        graph = ConceptModel(max_concepts=8, covariance=False, seed=0).fit(x)
+        before = graph.statistics
+        seen = graph._seen(graph.encoder.transform(block))[0]
+        graph.partial_fit(block, step=None)
+        after = graph.statistics
+        self.assertEqual(len(after["C"]), len(before["C"]))
+        np.testing.assert_allclose(after["C"].sum(), before["C"].sum() + len(block), rtol=1e-9)
+        np.testing.assert_allclose(after["U"].sum(0) - before["U"].sum(0), seen[0].sum(0), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(after["Q"].sum(0) - before["Q"].sum(0), (seen[0] ** 2).sum(0), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(after["Cm"].sum(0) - before["Cm"].sum(0), seen[1].sum(0), rtol=1e-9, atol=1e-9)
+        graph.partial_fit(block, step=.5)
+        self.assertAlmostEqual(float(graph.statistics["C"].sum()),
+                               .5 * float(after["C"].sum()) + .5 * len(block), places=6)
+
     def test_partial_fit_with_calibration_births_a_concept_for_a_new_group(self):
         rng = np.random.default_rng(1)
         centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
