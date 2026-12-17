@@ -27,7 +27,6 @@ from acan.core.scan import Scan, huygens_pair_costs, scan, scan_numeric_matrix, 
 
 TIE = .05                                                       # relative difference of pair criteria that counts as a tie
 CONSTANT = 1e-6                                                 # standardized dispersion below which an attribute is constant
-HEAD_KAPPA_GRID = KAPPA_GRID + (512., 1024., 2048.)             # pseudo-rows toward the parents' reading, read along the graph
 
 
 class Encoder:
@@ -755,11 +754,12 @@ class ConceptModel:
         mixture of the readings of its parents (``levels[i]['parents']``), the same law by which
         the geometry of a concept shrinks to the level above (``_prior``). A concept the model
         has just grown therefore starts from what its parents already remember, not from the
-        plain frequency of the table. Along the graph the weight of the prior is ``kappa``
-        pseudo-rows toward the parents (not ``kappa`` times the values a concept has: on an
-        outcome with tens of thousands of values that weight would drown the concept's own
-        counts). With a single level it is ``categorical_reading`` toward the frequency, exactly
-        as before. ``columns`` restricts the reading to those categories.
+        plain frequency of the table. The strength of that leaning is the one of the whole model,
+        ``categorical_reading``: ``kappa`` pseudo-rows for each value a concept has seen, so the
+        share of the prior follows the counts as they accumulate (with a fixed number of
+        pseudo-rows a concept holding a hundred thousand counts would be read almost raw, which a
+        32 000-valued outcome cannot afford). With a single level the prior is the frequency of
+        the table, exactly as before. ``columns`` restricts the reading to those categories.
         """
         kappa = head['kappa']
         if columns is None:
@@ -774,9 +774,9 @@ class ConceptModel:
             parents = [np.asarray(level.get('parents'), np.float64)
                        for level in (getattr(self, 'levels', None) or ())[1:]]
             for i, part in enumerate(shallow):
-                reading = (pick(part['counts']) + kappa*prior) / (part['mass'] + kappa)
+                reading = categorical_reading(pick(part['counts']), part['mass'], part['distinct'],
+                                              prior, kappa, np)
                 prior = parents[i].T @ reading
-            return (pick(head['counts']) + kappa*prior) / (head['mass'] + kappa)
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
     def _head_refresh(self, index):
@@ -1305,7 +1305,7 @@ class ConceptModel:
         if widths and len(widths) > 1:
             head['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
                                     distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
-        grid = HEAD_KAPPA_GRID if head.get('shallow') else KAPPA_GRID
+        grid = KAPPA_GRID
         scores = np.zeros(len(grid))
         n = 0
         for rows, targets in validation:

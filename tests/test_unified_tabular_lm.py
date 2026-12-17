@@ -117,9 +117,11 @@ class UnifiedTabularLMTest(unittest.TestCase):
                          [len(level['mass']) for level in levels[:-1]])
         prior = np.asarray(head['prior'], np.float64)
         for i, part in enumerate(head['shallow']):
+            weight = head['kappa'] * np.maximum(part['distinct'], 1.)
             prior = np.asarray(levels[i + 1]['parents'], np.float64).T @ (
-                (part['counts'] + head['kappa']*prior) / (part['mass'] + head['kappa']))
-        expected = (head['counts'] + head['kappa']*prior) / (head['mass'] + head['kappa'])
+                (part['counts'] + weight*prior) / (part['mass'] + weight))
+        weight = head['kappa'] * np.maximum(head['distinct'], 1.)
+        expected = (head['counts'] + weight*prior) / (head['mass'] + weight)
         np.testing.assert_allclose(head['probability'], expected, rtol=1e-9, atol=1e-12)
         np.testing.assert_allclose(head['probability'].sum(1), 1.0)
         self.assertGreater(float(np.abs(expected - head['prior'][None, :]).mean()), 1e-4)
