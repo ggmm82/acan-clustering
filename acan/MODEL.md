@@ -1,17 +1,27 @@
 # ACAN 12 · Unificazione Tabellare-Generativa a Grafo Gerarchico di Concetti
 
-Versione **12.3.0** — **modello unico**.
+Versione **12.4.0** — **modello unico**.
 
-> **Stato 12.3.0.** Il testo è trattato come una tabella qualsiasi per lo stesso `ConceptModel` dei dataset
+> **Stato 12.4.0.** Il testo è trattato come una tabella qualsiasi per lo stesso `ConceptModel` dei dataset
 > tabellari: una riga per posizione (le colonne compatte di `MultiViewTabularEncoder`: embedding degli ultimi
 > tre simboli, tre medie esponenziali pesate per salienza, media dell'intero prefisso, posizione), il simbolo
 > successivo come colonna categoriale da prevedere (`fit_observed_target`, lettura `categorical_reading`, κ
 > scelto sulle righe trattenute), la geometria da `fit_chunks` (scansione, criterio di coppia, percorso di
 > generalizzazione, EM), la lettura da `predict_proba`. Il secondo motore della 12.2 (catena condizionata su tre
 > tabelle di n-grammi, griglia di 24 iperparametri con rollback, memoria episodica a dizionari, tetti a 96/128
-> concetti e 5 strati, pavimento ρ) è stato **rimosso**: le sezioni 3.3, 4.3 (punti 4–5), 5.2–5.3 e la parte
+> concetti e 5 strati, pavimento ρ) è stato **rimosso**: le sezioni 3.3, 4.3 (punti 4–5) e la parte
 > informatica sulle tabelle sparse descrivono quel motore e restano nel documento solo come storia della
 > versione precedente. I numeri della sezione 6.3 sono quelli del motore 12.2: attendono il riaddestramento.
+>
+> **Novità 12.4.0 — crescita online.** `ConceptModel.partial_fit(frame, labels, step, calibration)` non si
+> limita più al passo EM a $K$ fisso: quando riceve righe di calibrazione che non hanno preso parte ad alcuna
+> stima, propone alla struttura di crescere (nascita di un concetto per le righe lette peggio, divisione
+> conservativa di un concetto eterogeneo, unione di due centri collineari) e tiene ogni proposta solo se il
+> log-rapporto accoppiato su calibrazione supera il proprio errore standard accoppiato (§5.2). La testa
+> lessicale segue i concetti: la divisione riparte i conteggi accumulati con la stessa frazione delle righe,
+> l'unione li somma, il concetto nuovo parte dal prior. Il modello di testo
+> (`TabularNextTokenModel.partial_fit`) passa le sequenze di calibrazione e giudica alla stessa maniera; con
+> `concept_network_growth: false` nella configurazione la crescita resta spenta.
 
 > **Sommario.** ACAN 12 è un'architettura algebrica e probabilistica che risolve l'apprendimento su tabelle relazionali eterogenee e la modellazione generativa di sequenze simboliche di lunghezza arbitraria attraverso **un unico motore di scoperta concettuale**. Nel dominio linguistico e sequenziale il testo non richiede un modello separato né una mistura esterna di predittori: ogni sequenza di lunghezza qualsiasi viene semplicemente codificata in una **tabella causale** con una riga per posizione, in cui le colonne predittive rappresentano il passato su più scale simultanee (ordine locale immediato, tracce esponenziali pesate per salienza informativa, intero prefisso illimitato del documento, chiavi discrete dei predecessori e indizi episodici salienti del documento) e le **ultime $\ell$ colonne** contengono il vettore semantico del prossimo simbolo nello spazio $L^2(\pi)$. Su questa singola tabella lo stesso algoritmo di scoperta concettuale costruisce un **grafo aciclico diretto multi-strato e multi-genitore** di concetti generali e concetti residui, scoprendo incrementalmente lungo il flusso sia nuovi concetti (mediante divisioni conservative delle statistiche sufficienti additive e fusioni per ridondanza) sia nuovi livelli residui profondi secondo il criterio dell'errore standard accoppiato fuori campione. Ogni livello affina la distribuzione del prossimo simbolo lungo una catena markoviana esatta che conserva analiticamente la massa di probabilità su tutto il vocabolario. Il presente documento espone nella prima parte la fondazione matematica e nella seconda l'architettura informatica, l'analisi di complessità e la caratterizzazione sperimentale della versione corrente.
 
@@ -168,13 +178,15 @@ $$\widetilde{\nabla}_{S_k} \mathcal{F} = \widehat{S}_k(B_s) - S_k^{(s)}, \qquad 
 
 #### 5.2 · Morfogenesi incrementale di concetti e strati residui
 
-Man mano che nuovi blocchi di righe tabellari arrivano dal flusso, la complessità del grafo concettuale non rimane congelata alla taglia del primo blocco ma si adatta attraverso tre operatori morfogenetici governati dal test accoppiato 1-SE sull'insieme di calibrazione:
+Man mano che nuovi blocchi di righe tabellari arrivano dal flusso, la complessità del grafo concettuale non rimane congelata alla taglia del primo blocco ma si adatta attraverso tre operatori morfogenetici governati dal test accoppiato 1-SE sull'insieme di calibrazione, eseguiti da `ConceptModel.partial_fit` quando riceve righe che non hanno preso parte ad alcuna stima:
 
-1. **Divisione conservativa dei concetti.** I concetti di massa maggiore di ciascuno strato vengono esaminati sulle righe del nuovo blocco a essi assegnate: individuata la coordinata residua di massima varianza empirica e bipartito il campione alla mediana in due sotto-insiemi di frazioni $f_a$ e $f_b = 1 - f_a$ ($f_a + f_b = 1$) e scarti medi $\delta_a, \delta_b$, le statistiche storiche accumulate $\Sigma_p$ del concetto padre vengono ripartite nei due figli in modo da **conservarne esattamente la somma**:
+1. **Divisione conservativa dei concetti.** I concetti con abbastanza righe del nuovo blocco vengono esaminati in ordine di scarto normalizzato $d^2$ rispetto alla propria varianza (le righe del blocco che *disattendono* la dispersione attesa per prime): individuata la coordinata residua di massima varianza empirica e bipartito il campione alla mediana in due sotto-insiemi di frazioni $f_a$ e $f_b = 1 - f_a$ ($f_a + f_b = 1$) e scarto medio $\delta_a$ del primo gruppo rispetto al centro del padre, le statistiche storiche accumulate $\Sigma_p$ del concetto padre vengono ripartite nei due figli in modo da **conservarne esattamente la somma**:
    $$C_a + C_b = C_p, \qquad U_a + U_b = U_p, \qquad Q_a + Q_b = Q_p, \qquad PV_a + PV_b = PV_p, \qquad N_a + N_b = N_p$$
-   La divisione viene mantenuta se e solo se il guadagno medio accoppiato di log-verosimiglianza su calibrazione supera un errore standard accoppiato ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$).
-2. **Fusione generalizzante delle ridondanze.** Quando due concetti dello stesso strato convergono verso centri quasi collineari (coseno superiore a $0{,}988$), si propone la loro unione esatta $\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$, accettandola ogni volta che la verosimiglianza fuori campione non peggiora oltre una frazione marginale dell'errore standard.
-3. **Scoperta incrementale di un nuovo strato residuo ($L \to L + 1$).** Dopo aver aggiornato gli $L$ strati esistenti e propagato i nuovi residui $z^{(L+1)}$, se $L < L_{\max}$ con $L_{\max} = 8$ e con un tetto di $512$ concetti per livello (i precedenti $5$ strati e $96$/$128$ concetti saturavano la crescita a metà addestramento) il motore esegue la scansione diadica sul residuo $z^{(L+1)}$: qualora emerga una famiglia di concetti residui $K_{L+1} > 1$ il cui miglioramento accoppiato fuori campione soddisfi $\bar{\Delta}_{L+1} > \mathrm{SE}_{\mathrm{pair}} + \delta_{\min}$, il nuovo livello viene aggiunto stabilmente in coda al grafo DAG.
+   con $U_a = C_a (U_p/C_p + \delta_a)$ e $Q_a = \max(Q_p f_a,\, U_a^2/C_a)$, $Q_b = \max(Q_p - Q_a,\, U_b^2/C_b)$. La divisione viene mantenuta se e solo se il guadagno medio accoppiato di log-verosimiglianza su calibrazione supera un errore standard accoppiato ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$).
+2. **Fusione generalizzante delle ridondanze.** Quando due concetti convergenti verso centri quasi collineari (coseno superiore a $0{,}988$) si propone la loro unione esatta $\Sigma_{a \cup b} = \Sigma_a + \Sigma_b$, accettandola ogni volta che la verosimiglianza fuori campione non peggiora oltre un decimo dell'errore standard.
+3. **Nascita di un concetto per le righe lette peggio.** Le righe del blocco con la lettura peggiore (quota `novelty` $= 5\%$, almeno `birth_rows` $= 32$ righe) vengono sintetizzate in un concetto nuovo $\Sigma_{\text{nuovo}}$ che si aggiunge al livello di lavoro; la proposta è accettata quando $\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$, cioè quando le righe anomale sono davvero una famiglia che il livello attuale non sa leggere e non semplice coda di rumore (in cui il guadagno è sparpagliato e non batte l'errore standard). La testa categoriale `observed_targets` segue i concetti: una divisione riparte i conteggi accumulati con la frazione $f_a$ delle righe, un'unione li somma, un concetto nuovo parte dai conteggi del blocco e dal prior.
+
+Le proposte sono tentate al più una volta ogni `growth_every` righe (200.000 per il modello di testo, cioè circa una per passo) e il numero di concetti del livello resta limitato da `max_concepts`. La scoperta di nuovi strati residui ($L \to L + 1$) e la calibrazione coordinata dei pesi di lettura appartenevano al motore 12.2 e sono state rimosse con esso: nel modello unico gli strati sono decisi da `fit_chunks` sul primo blocco e la lettura categoriale sceglie κ una volta sola sulle righe trattenute.
 
 #### 5.3 · Calibrazione coordinata e salvaguardia di monotonia
 

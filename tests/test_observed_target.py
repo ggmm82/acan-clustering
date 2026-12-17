@@ -57,3 +57,54 @@ class ObservedTargetTests(unittest.TestCase):
         np.testing.assert_allclose(graph.predict_proba(frame.assign(key=99), "target")[0], prior)
         graph.fit_observed_target("target", categories, [(frame, y)], [(frame, y)])
         np.testing.assert_allclose(graph.predict_proba(frame.assign(key=keys), "target")[0], prior)
+
+
+class OnlineGrowthTests(unittest.TestCase):
+    """Online growth: the working level may add, divide and unite concepts after ``fit``."""
+
+    def test_a_split_conserves_the_sums_and_the_head_follows_the_concepts(self):
+        rng = np.random.default_rng(0)
+        x = pd.DataFrame(rng.normal(size=(160, 3)), columns=list("abc"))
+        y = (x["a"].to_numpy() > 0).astype(int)
+        graph = ConceptModel(max_concepts=24, covariance=False, seed=0).fit(x)
+        graph.fit_observed_target("target", ["no", "si"], [(x, y)], [(x, y)])
+        head = graph.observed_targets["target"]
+        s = graph.statistics
+        split = ConceptModel._split_statistics(s, 0, .4, np.zeros(3))
+        for key in ("C", "Cm", "U", "Q", "PV", "PP", "PG"):
+            np.testing.assert_allclose(split[key][0] + split[key][-1], s[key][0])
+        self.assertEqual(len(split["C"]), len(s["C"]) + 1)
+        merged = ConceptModel._merge_statistics(s, 0, 1)
+        np.testing.assert_allclose(merged["C"][0], s["C"][0] + s["C"][1])
+        self.assertEqual(len(merged["C"]), len(s["C"]) - 1)
+        total = float(head["counts"].sum())
+        rows = len(s["C"])
+        graph._head_split(0, .4)
+        graph._head_append(1)
+        self.assertEqual(head["counts"].shape[0], rows + 2)
+        self.assertAlmostEqual(float(head["counts"].sum()), total)
+        np.testing.assert_allclose(head["probability"].sum(1), 1.0)
+        graph._head_merge(1, 0)
+        self.assertEqual(head["counts"].shape[0], rows + 1)
+        self.assertAlmostEqual(float(head["counts"].sum()), total)
+        np.testing.assert_allclose(head["probability"].sum(1), 1.0)
+        self.assertTrue(np.all(head["counts"] >= 0))
+
+    def test_partial_fit_with_calibration_births_a_concept_for_a_new_group(self):
+        rng = np.random.default_rng(1)
+        centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
+
+        def rows(n, c):
+            return rng.normal(scale=.4, size=(n, 2)) + centres[c]
+
+        frame = pd.DataFrame(np.vstack([rows(150, 0), rows(150, 1)]), columns=["a", "b"])
+        calibration = pd.DataFrame(np.vstack([rows(60, 0), rows(60, 1), rows(120, 2)]), columns=["a", "b"])
+        block = pd.DataFrame(rows(100, 2), columns=["a", "b"])
+        graph = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
+        before = len(graph.statistics["C"])
+        graph.partial_fit(block, step=.05, calibration=calibration)
+        self.assertGreater(len(graph.statistics["C"]), before)
+        plain = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
+        plain.partial_fit(block, step=.05)
+        self.assertEqual(len(plain.statistics["C"]), before)
+
