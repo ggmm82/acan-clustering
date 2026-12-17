@@ -263,7 +263,7 @@ class TabularNextTokenModel:
             model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
             categories = [f't{v}' for v in range(self.vocabulary)]
             model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [next(self._frames(validation, with_targets=True))])
+                                      [next(self._frames(validation, with_targets=True))], hierarchical=True)
         finally:
             model.report = None
         self.model = model
@@ -655,6 +655,8 @@ class TabularNextTokenModel:
         levels = list(getattr(cm, 'levels', None) or ())
         meta['levels'] = [dict(depth=int(lv.get('depth', i + 1)), concepts=int(lv.get('concepts', 0)))
                           for i, lv in enumerate(levels)]
+        shallow = list(head.get('shallow') or ())
+        meta['shallow'] = len(shallow)
         tensors = {
             'tabular_concept_model.meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
@@ -670,6 +672,8 @@ class TabularNextTokenModel:
         if 'counts' in head:
             tensors['head.counts'] = np.ascontiguousarray(head['counts'], np.float32)
             tensors['head.prior'] = np.ascontiguousarray(np.asarray(head['prior']).reshape(-1), np.float64)
+        for i, part in enumerate(shallow):
+            tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
         for key in STAT_KEYS:
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
@@ -677,7 +681,7 @@ class TabularNextTokenModel:
                 tensors[f'ab.{key}'] = np.ascontiguousarray(cm.above[key], np.float64)
         for i, lv in enumerate(levels):
             stats = lv.get('statistics', {})
-            for key in ('C', 'U'):
+            for key in STAT_KEYS + ('N',):
                 if key in stats:
                     tensors[f'lv.{i}.{key}'] = np.ascontiguousarray(stats[key], np.float64)
             if lv.get('mass') is not None:
@@ -758,18 +762,32 @@ class TabularNextTokenModel:
         categories = meta.get('categories') or [f't{v}' for v in range(obj.vocabulary)]
         head = dict(categories=list(categories), kappa=float(meta['head_kappa']),
                     probability=tensors['head.probability'].astype(np.float64))
+        shallow = False
         if 'head.counts' in tensors:
             counts = tensors['head.counts'].astype(np.float64)
             head.update(counts=counts, mass=counts.sum(1, keepdims=True),
                         distinct=(counts > 1e-9).sum(1, keepdims=True),
                         prior=tensors['head.prior'].astype(np.float64))
+            parts = []
+            for i in range(int(meta.get('shallow', 0) or 0)):
+                key = f'head.shallow.{i}.counts'
+                if key not in tensors:
+                    parts = []
+                    break
+                part = tensors[key].astype(np.float64)
+                parts.append(dict(counts=part, mass=part.sum(1, keepdims=True),
+                                  distinct=(part > 1e-9).sum(1, keepdims=True)))
+            if parts:
+                head['shallow'] = parts
+                shallow = True
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
             stats_lv = {key: tensors[f'lv.{i}.{key}'].astype(np.float64)
-                        for key in ('C', 'U') if f'lv.{i}.{key}' in tensors}
+                        for key in STAT_KEYS + ('N',) if f'lv.{i}.{key}' in tensors}
             if 'C' not in stats_lv:
                 continue
+            stats_lv.setdefault('N', np.zeros((len(stats_lv['C']), 0), np.float64))
             concepts = int(info.get('concepts', len(stats_lv['C'])))
             mass = (tensors[f'lv.{i}.mass'] if f'lv.{i}.mass' in tensors
                     else stats_lv['C'] / max(float(stats_lv['C'].sum()), 1e-12))
@@ -778,6 +796,10 @@ class TabularNextTokenModel:
                 mass=np.asarray(mass, np.float64), parents=tensors.get(f'lv.{i}.parents'),
                 statistics=stats_lv, table=stats_lv,
             ))
+        if shallow and head.get('shallow') and cm._graph_levels():
+            head['probability'] = cm._head_read(head)
+        else:
+            head.pop('shallow', None)
         obj.model = cm
         return obj
 

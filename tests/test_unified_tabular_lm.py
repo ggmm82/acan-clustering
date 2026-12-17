@@ -108,6 +108,22 @@ class UnifiedTabularLMTest(unittest.TestCase):
         self.assertEqual(with_prompt[:len(prompt)], prompt)
         self.assertEqual(len(with_prompt), len(prompt) + 3)
 
+    def test_the_token_is_read_along_the_graph_level_by_level(self):
+        cm = self.model.model
+        head = cm.observed_targets['y']
+        levels = cm.levels
+        self.assertEqual(len(head['shallow']), len(levels) - 1)
+        self.assertEqual([part['counts'].shape[0] for part in head['shallow']],
+                         [len(level['mass']) for level in levels[:-1]])
+        prior = np.asarray(head['prior'], np.float64)
+        for i, part in enumerate(head['shallow']):
+            prior = np.asarray(levels[i + 1]['parents'], np.float64).T @ (
+                (part['counts'] + head['kappa']*prior) / (part['mass'] + head['kappa']))
+        expected = (head['counts'] + head['kappa']*prior) / (head['mass'] + head['kappa'])
+        np.testing.assert_allclose(head['probability'], expected, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(head['probability'].sum(1), 1.0)
+        self.assertGreater(float(np.abs(expected - head['prior'][None, :]).mean()), 1e-4)
+
 
 class OnlineGrowthTest(unittest.TestCase):
     """The structure is not decided at the start: a block may add, split and unite concepts."""
@@ -130,7 +146,9 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(head['counts'].shape[0], after)
         self.assertEqual(head['probability'].shape[0], after)
         self.assertEqual(len(model.model.levels[-1]['mass']), after)
-        self.assertIsNone(model.model.levels[-1]['parents'])
+        parents = np.asarray(model.model.levels[-1]['parents'])
+        self.assertEqual(parents.shape, (len(model.model.levels[-2]['mass']), after))
+        np.testing.assert_allclose(parents.sum(0), 1.0)
         np.testing.assert_allclose(model.model.levels[-1]['mass'].sum(), 1.0)
         nll_after = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
         self.assertLess(nll_after, nll_before)
@@ -155,6 +173,20 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertGreater(info['shown'], 0)
         loaded.partial_fit(later[:4], calibration_sequences=calibration)
         self.assertTrue(np.all(np.isfinite(loaded.logp(documents))))
+
+    def test_adding_rows_updates_every_level_of_the_head(self):
+        vocabulary, first, later, calibration = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first, calibration_sequences=calibration)
+        head = model.model.observed_targets['y']
+        masses = [float(part['mass'].sum()) for part in head['shallow']] + [float(head['mass'].sum())]
+        model.partial_fit(later, calibration_sequences=[])
+        rows = float(sum(len(doc) - 1 for doc in later))
+        after = [float(part['mass'].sum()) for part in head['shallow']] + [float(head['mass'].sum())]
+        for before_mass, after_mass in zip(masses, after):
+            self.assertAlmostEqual(after_mass - before_mass, rows, places=3)
+        np.testing.assert_allclose(head['probability'].sum(1), 1.0)
 
     def test_without_calibration_the_structure_does_not_grow(self):
         vocabulary, first, later, _ = make_growth_corpus()
