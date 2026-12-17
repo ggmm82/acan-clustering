@@ -39,7 +39,7 @@ class UnifiedTabularLMTest(unittest.TestCase):
         cls.validation = cls.docs[18:22]
         cls.model = UnifiedTabularLM(
             cls.vocab, embed_dim=12, max_concepts=24, seed=5,
-        ).fit(cls.train, validation_sequences=cls.validation)
+        ).fit(cls.train, calibration_sequences=cls.validation)
 
     def test_it_is_the_tabular_concept_model_with_no_second_engine(self):
         model = self.model

@@ -1,6 +1,17 @@
 # ACAN 12 · Unificazione Tabellare-Generativa a Grafo Gerarchico di Concetti
 
-Versione **12.2.1**.
+Versione **12.3.0** — **modello unico**.
+
+> **Stato 12.3.0.** Il testo è trattato come una tabella qualsiasi per lo stesso `ConceptModel` dei dataset
+> tabellari: una riga per posizione (le colonne compatte di `MultiViewTabularEncoder`: embedding degli ultimi
+> tre simboli, tre medie esponenziali pesate per salienza, media dell'intero prefisso, posizione), il simbolo
+> successivo come colonna categoriale da prevedere (`fit_observed_target`, lettura `categorical_reading`, κ
+> scelto sulle righe trattenute), la geometria da `fit_chunks` (scansione, criterio di coppia, percorso di
+> generalizzazione, EM), la lettura da `predict_proba`. Il secondo motore della 12.2 (catena condizionata su tre
+> tabelle di n-grammi, griglia di 24 iperparametri con rollback, memoria episodica a dizionari, tetti a 96/128
+> concetti e 5 strati, pavimento ρ) è stato **rimosso**: le sezioni 3.3, 4.3 (punti 4–5), 5.2–5.3 e la parte
+> informatica sulle tabelle sparse descrivono quel motore e restano nel documento solo come storia della
+> versione precedente. I numeri della sezione 6.3 sono quelli del motore 12.2: attendono il riaddestramento.
 
 > **Sommario.** ACAN 12 è un'architettura algebrica e probabilistica che risolve l'apprendimento su tabelle relazionali eterogenee e la modellazione generativa di sequenze simboliche di lunghezza arbitraria attraverso **un unico motore di scoperta concettuale**. Nel dominio linguistico e sequenziale il testo non richiede un modello separato né una mistura esterna di predittori: ogni sequenza di lunghezza qualsiasi viene semplicemente codificata in una **tabella causale** con una riga per posizione, in cui le colonne predittive rappresentano il passato su più scale simultanee (ordine locale immediato, tracce esponenziali pesate per salienza informativa, intero prefisso illimitato del documento, chiavi discrete dei predecessori e indizi episodici salienti del documento) e le **ultime $\ell$ colonne** contengono il vettore semantico del prossimo simbolo nello spazio $L^2(\pi)$. Su questa singola tabella lo stesso algoritmo di scoperta concettuale costruisce un **grafo aciclico diretto multi-strato e multi-genitore** di concetti generali e concetti residui, scoprendo incrementalmente lungo il flusso sia nuovi concetti (mediante divisioni conservative delle statistiche sufficienti additive e fusioni per ridondanza) sia nuovi livelli residui profondi secondo il criterio dell'errore standard accoppiato fuori campione. Ogni livello affina la distribuzione del prossimo simbolo lungo una catena markoviana esatta che conserva analiticamente la massa di probabilità su tutto il vocabolario. Il presente documento espone nella prima parte la fondazione matematica e nella seconda l'architettura informatica, l'analisi di complessità e la caratterizzazione sperimentale della versione corrente.
 
