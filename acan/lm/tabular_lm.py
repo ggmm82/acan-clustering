@@ -245,6 +245,35 @@ class TabularNextTokenModel:
             self._calibration_cache = frame
         return frame
 
+    def _calibration_pairs(self, sequences):
+        """Held-out rows and the symbol that follows them, sampled to ``calibration_rows``.
+
+        They serve the recalibration of the lexical head's smoothing while the counts grow: the
+        rows never took part in any count, so the candidate readings can be compared fairly.
+        Only the text the caller gives is used: the rows kept from the fit may later become
+        training rows of the stream, and a reading chosen on counts that contain them would
+        overfit.
+        """
+        documents = self._documents(sequences) if sequences is not None else []
+        cap = int(getattr(self.model, 'calibration_rows', 1024) or 1024)
+        budget, frames, targets = cap + len(documents) + 1, [], []
+        for ids in documents:
+            if len(ids) < 2 or budget <= 0:
+                continue
+            piece = ids[:max(2, min(len(ids), budget))]
+            table = self._table(piece)
+            if len(table):
+                frames.append(table)
+                targets.append(np.asarray(piece, np.int64)[1:])
+            budget -= len(piece) - 1
+        if not frames:
+            return None
+        frame, values = self._pack(frames, targets, True)
+        if len(frame) > cap:
+            keep = np.unique(np.linspace(0, len(frame) - 1, cap).round().astype(int))
+            frame, values = frame.iloc[keep].reset_index(drop=True), values[keep]
+        return frame, values
+
     # ---- learning ------------------------------------------------------------------
     def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
         documents = self._documents(sequences, max_rows)
@@ -283,7 +312,8 @@ class TabularNextTokenModel:
         fixed rate is kept for callers that ask for it. The geometry may also grow (a concept
         for unrecognized rows, a split of a heterogeneous concept, the union of two collinear
         ones), judged on rows the block never saw; the lexical head follows the new concepts,
-        so the reading stays the same law.
+        so the reading stays the same law, and whenever the structure is proposed its
+        smoothing is chosen again on the same held-out rows as the counts grow.
         """
         if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
             return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
@@ -293,9 +323,14 @@ class TabularNextTokenModel:
         frame = self._pack([self._table(ids) for ids in documents if len(ids) >= 2], [], False)
         if len(frame):
             calibration = self._calibration_frame(calibration_sequences)
+            attempt = getattr(self.model, '_growth_rows', None)
             self.model.partial_fit(frame, labels=(), step=step, calibration=calibration)
             for part, targets in self._frames(documents, with_targets=True):
                 self.model.update_observed_target('y', part, targets)
+            if calibration_sequences is not None and getattr(self.model, '_growth_rows', None) != attempt:
+                pairs = self._calibration_pairs(calibration_sequences)
+                if pairs is not None:
+                    self.model.select_target_kappa('y', [pairs])
         if progress is not None:
             progress(dict(phase='done', rows=len(frame), total=len(frame), concepts=self.concepts()))
         self._clear_reports()
@@ -657,6 +692,7 @@ class TabularNextTokenModel:
                           for i, lv in enumerate(levels)]
         shallow = list(head.get('shallow') or ())
         meta['shallow'] = len(shallow)
+        meta['graph_head'] = bool(head.get('graph', True))
         tensors = {
             'tabular_concept_model.meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
@@ -779,6 +815,7 @@ class TabularNextTokenModel:
                                   distinct=(part > 1e-9).sum(1, keepdims=True)))
             if parts:
                 head['shallow'] = parts
+                head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
         cm.observed_targets = {'y': head}
         cm.levels = []
@@ -800,6 +837,7 @@ class TabularNextTokenModel:
             head['probability'] = cm._head_read(head)
         else:
             head.pop('shallow', None)
+            head.pop('graph', None)
         obj.model = cm
         return obj
 

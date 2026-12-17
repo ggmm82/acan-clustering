@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from acan.concept_algebra import categorical_reading
 from acan.core.concepts import ConceptModel
 from acan.lm.unified_tabular_lm import UnifiedTabularLM
 
@@ -204,6 +205,48 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertAlmostEqual(float(model.model.statistics['C'].sum()) - total, rows, places=3)
         self.assertEqual(int(model.model.rows), seen + int(rows))
 
+
+    def test_the_smoothing_of_the_head_is_chosen_again_as_the_counts_grow(self):
+        vocabulary, first, later, calibration = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first, calibration_sequences=calibration)
+        cm = model.model
+        head = cm.observed_targets['y']
+        pairs = model._calibration_pairs(calibration)
+        self.assertIsNotNone(pairs)
+        self.assertEqual(len(pairs[0]), len(pairs[1]))
+        t = cm.assignments(pairs[0])
+        y = pairs[1]
+        head['kappa'] = 1024.0
+        bad = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
+        cm.select_target_kappa('y', [pairs])
+        fixed = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
+        self.assertGreater(fixed, bad)
+        self.assertNotEqual(head['kappa'], 1024.0)
+        np.testing.assert_allclose(head['probability'], cm._head_read(head))
+
+    def test_the_reading_mode_and_the_smoothing_survive_a_save(self):
+        vocabulary, first, later, calibration = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first, calibration_sequences=calibration)
+        cm = model.model
+        head = cm.observed_targets['y']
+        head['graph'] = False
+        head['probability'] = cm._head_read(head)
+        np.testing.assert_allclose(
+            head['probability'],
+            categorical_reading(head['counts'], head['mass'], head['distinct'], head['prior'], head['kappa'], np))
+        expected = model.logp(calibration[2])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        restored = loaded.model.observed_targets['y']
+        self.assertIs(restored['graph'], False)
+        self.assertEqual(restored['kappa'], head['kappa'])
+        np.testing.assert_allclose(loaded.logp(calibration[2]), expected, rtol=1e-5, atol=1e-5)
 
 if __name__ == '__main__':
     unittest.main()

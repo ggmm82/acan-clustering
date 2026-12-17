@@ -747,7 +747,7 @@ class ConceptModel:
     def _head_rows(self):
         return [head for head in getattr(self, 'observed_targets', {}).values() if 'counts' in head]
 
-    def _head_read(self, head, columns=None):
+    def _head_read(self, head, columns=None, graph=None):
         """Read the target along the graph: every level leans on the reading of the level above.
 
         Level 1 leans on the frequency of the table; a concept of a deeper level leans on the
@@ -759,7 +759,9 @@ class ConceptModel:
         share of the prior follows the counts as they accumulate (with a fixed number of
         pseudo-rows a concept holding a hundred thousand counts would be read almost raw, which a
         32 000-valued outcome cannot afford). With a single level the prior is the frequency of
-        the table, exactly as before. ``columns`` restricts the reading to those categories.
+        the table, exactly as before. ``graph=False`` reads toward the frequency of the table
+        even when the levels above exist: the recalibration may prefer the plain prior while
+        the counts are thin. ``columns`` restricts the reading to those categories.
         """
         kappa = head['kappa']
         if columns is None:
@@ -770,7 +772,8 @@ class ConceptModel:
             pick = lambda values: values[:, columns]
             prior = np.asarray(head['prior'], np.float64)[columns]
         shallow = head.get('shallow') or []
-        if shallow:
+        graph = bool(head.get('graph', True)) if graph is None else bool(graph)
+        if shallow and graph:
             parents = [np.asarray(level.get('parents'), np.float64)
                        for level in (getattr(self, 'levels', None) or ())[1:]]
             for i, part in enumerate(shallow):
@@ -1305,6 +1308,7 @@ class ConceptModel:
         if widths and len(widths) > 1:
             head['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
                                     distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
+            head['graph'] = True                    # read along the graph, the recalibration may change it
         grid = KAPPA_GRID
         scores = np.zeros(len(grid))
         n = 0
@@ -1357,6 +1361,47 @@ class ConceptModel:
         head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
         head['probability'] = categorical_reading(
             head['counts'], head['mass'], head['distinct'], head['prior'], head['kappa'], np)
+        return self
+
+    def select_target_kappa(self, label, chunks, grid=KAPPA_GRID, tolerance=1.):
+        """Re-choose the smoothing of an observed target on held-out rows as the counts grow.
+
+        The counts of a stream grow by orders of magnitude: a smoothing chosen on the first block
+        is too heavy once the counts are many and too light when they are few. Every candidate
+        (a kappa, and with a graph the two priors: the mixture of the parents or the frequency of
+        the table) reads the held-out rows, which never took part in the counts; the reading in
+        use is kept unless another one reads the rows better by more than its paired standard
+        error, row by row.
+        """
+        head = getattr(self, 'observed_targets', {}).get(label)
+        if head is None or 'counts' not in head:
+            return self
+        shares, targets = [], []
+        for frame, values in chunks:
+            values = np.asarray(values, np.int64)
+            if not len(frame) or len(values) != len(frame):
+                continue
+            memberships = self._level_memberships(frame) if head.get('shallow') else [self.assignments(frame)]
+            shares.append(memberships[-1])
+            targets.append(values)
+        if not targets:
+            return self
+        t, y = np.concatenate(shares), np.concatenate(targets)
+        current = (float(head['kappa']), bool(head.get('graph', True)))
+        candidates = {(float(value), current[1]) for value in grid}
+        if head.get('shallow'):
+            candidates |= {(float(value), not current[1]) for value in grid}
+        candidates.add(current)
+        scores = {}
+        for kappa, graph in candidates:
+            head['kappa'], head['graph'] = kappa, graph
+            p = np.einsum('ij,ji->i', t, self._head_read(head, y, graph=graph))
+            scores[(kappa, graph)] = np.log(np.maximum(p, 1e-300))
+        head['kappa'], head['graph'] = current
+        best = max(candidates, key=lambda candidate: float(scores[candidate].mean()))
+        if best != current and self._paired_accepts(scores[best] - scores[current], tolerance):
+            head['kappa'], head['graph'] = best
+        head['probability'] = self._head_read(head)
         return self
 
     def refine_category(self, label):
