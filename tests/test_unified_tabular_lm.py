@@ -14,6 +14,24 @@ from acan.core.concepts import ConceptModel
 from acan.lm.unified_tabular_lm import UnifiedTabularLM
 
 
+def make_growth_corpus(seed=17, length=40):
+    rng = np.random.default_rng(seed)
+    vocabulary = 48
+    pools = {1: np.arange(10, 17), 2: np.arange(17, 24), 3: np.arange(24, 31)}
+
+    def document(topic):
+        ids = rng.choice(pools[topic], size=length).astype(np.int64)
+        ids[0] = topic
+        ids[3:6] = [7, 8, int(rng.integers(31, 40))]
+        ids[-1] = 0
+        return ids
+
+    first = [document(int(rng.choice([1, 2]))) for _ in range(16)]
+    later = [document(3) for _ in range(10)]
+    calibration = [document(int(rng.choice([1, 2]))) for _ in range(2)] + [document(3) for _ in range(4)]
+    return vocabulary, first, later, calibration
+
+
 def make_corpus(seed=3, docs=24, length=48):
     rng = np.random.default_rng(seed)
     vocabulary = 32
@@ -91,5 +109,63 @@ class UnifiedTabularLMTest(unittest.TestCase):
         self.assertEqual(len(with_prompt), len(prompt) + 3)
 
 
+class OnlineGrowthTest(unittest.TestCase):
+    """The structure is not decided at the start: a block may add, split and unite concepts."""
+
+    def test_a_block_with_a_new_topic_grows_the_structure_and_is_read_better(self):
+        vocabulary, first, later, calibration = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first, calibration_sequences=calibration)
+        before = len(model.model.statistics['C'])
+        nll_before = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
+        after = before
+        for _ in range(2):
+            model.partial_fit(later, step=.5, calibration_sequences=calibration)
+            after = len(model.model.statistics['C'])
+            if after > before:
+                break
+        self.assertGreater(after, before)
+        head = model.model.observed_targets['y']
+        self.assertEqual(head['counts'].shape[0], after)
+        self.assertEqual(head['probability'].shape[0], after)
+        self.assertEqual(len(model.model.levels[-1]['mass']), after)
+        self.assertIsNone(model.model.levels[-1]['parents'])
+        np.testing.assert_allclose(model.model.levels[-1]['mass'].sum(), 1.0)
+        nll_after = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
+        self.assertLess(nll_after, nll_before)
+        distribution = model.distribution(calibration[2][:12])
+        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
+
+    def test_the_grown_model_saves_and_loads_the_same_reading(self):
+        vocabulary, first, later, calibration = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first, calibration_sequences=calibration)
+        model.partial_fit(later, step=.5, calibration_sequences=calibration)
+        documents = calibration[2]
+        expected = model.logp(documents)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        self.assertEqual(len(loaded.model.statistics['C']), len(model.model.statistics['C']))
+        np.testing.assert_allclose(loaded.logp(documents), expected, rtol=1e-5, atol=1e-5)
+        info = loaded.graph(top=16, decode=lambda ids: [str(int(i)) for i in ids])
+        self.assertGreater(info['shown'], 0)
+        loaded.partial_fit(later[:4], step=.5, calibration_sequences=calibration)
+        self.assertTrue(np.all(np.isfinite(loaded.logp(documents))))
+
+    def test_without_calibration_the_structure_does_not_grow(self):
+        vocabulary, first, later, _ = make_growth_corpus()
+        model = UnifiedTabularLM(
+            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
+        ).fit(first)
+        before = len(model.model.statistics['C'])
+        model.partial_fit(later, step=.5, calibration_sequences=[])
+        self.assertEqual(len(model.model.statistics['C']), before)
+
+
 if __name__ == '__main__':
     unittest.main()
+
