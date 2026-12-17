@@ -17,11 +17,18 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Validate Actions syntax and expressions
+      - name: Install actionlint
         run: |
-          docker run --rm --mount "type=bind,src=$PWD,dst=/repo,readonly" -w /repo \
-            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
-            .github/workflows/ci.yml
+          version=1.7.7
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/${archive}" \
+            --output "/tmp/${archive}"
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/${archive}" | sha256sum --check
+          tar -xzf "/tmp/${archive}" -C /tmp actionlint
+          /tmp/actionlint --version
+      - name: Validate Actions syntax and expressions
+        run: /tmp/actionlint .github/workflows/ci.yml
   resolve:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -148,7 +155,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
@@ -160,19 +166,30 @@ jobs:
         with:
           name: reusable-runtime
           path: reports/generative
-      - uses: docker/build-push-action@v6
+      # The builder of the daemon is used: buildx keeps its BuildKit in a Docker Hub image, which the
+      # hosted runner cannot pull without credentials (401 on 16/12/2026). Build arguments and the
+      # provenance labels are the same.
+      - name: Build the CPU worker image
         if: needs.resolve.outputs.reuse != 'true'
-        with:
-          context: .
-          file: Dockerfile.generative
-          load: true
-          tags: acan-generative:test
-          build-args: ACAN_BUILD_REVISION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=acan-generative
-          cache-to: type=gha,mode=max,scope=acan-generative
+        env:
+          DOCKER_BUILDKIT: '1'
+          BASE_IMAGE: python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+        run: |
+          # Docker Hub rate-limits the shared address of a hosted runner (429 on 16/12/2026): when it
+          # refuses the digest, the same content-addressed base image is taken from a public mirror.
+          base="$BASE_IMAGE"
+          digest="${BASE_IMAGE##*@}"
+          docker pull --quiet "$base" || for mirror in mirror.gcr.io/library/python public.ecr.aws/docker/library/python; do
+            if docker pull --quiet "${mirror}@${digest}"; then base="${mirror}@${digest}"; break; fi
+          done
+          docker build \
+            --file Dockerfile.generative \
+            --build-arg "BASE_IMAGE=${base}" \
+            --build-arg "ACAN_BUILD_REVISION=${{ github.sha }}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --tag acan-generative:test \
+            .
       - name: Verify the concept network, its checkpoints and the service in the worker image
         if: needs.resolve.outputs.reuse != 'true'
         run: |
@@ -232,7 +249,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
@@ -254,18 +270,27 @@ jobs:
         with:
           name: generative-runtime
           path: reports/runtime
-      - uses: docker/build-push-action@v6
+      # Built by the daemon: buildx would pull its BuildKit image from Docker Hub (401 on 16/12/2026).
+      - name: Build the candidate image
         if: needs.resolve.outputs.reuse != 'true'
-        with:
-          context: .
-          load: true
-          tags: acan-candidate:test
-          build-args: ACAN_BUILD_REVISION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=acan
-          cache-to: type=gha,mode=max,scope=acan
+        env:
+          DOCKER_BUILDKIT: '1'
+          BASE_IMAGE: python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
+        run: |
+          # Docker Hub rate-limits the shared address of a hosted runner (429 on 16/12/2026): when it
+          # refuses the digest, the same content-addressed base image is taken from a public mirror.
+          base="$BASE_IMAGE"
+          digest="${BASE_IMAGE##*@}"
+          docker pull --quiet "$base" || for mirror in mirror.gcr.io/library/python public.ecr.aws/docker/library/python; do
+            if docker pull --quiet "${mirror}@${digest}"; then base="${mirror}@${digest}"; break; fi
+          done
+          docker build \
+            --build-arg "BASE_IMAGE=${base}" \
+            --build-arg "ACAN_BUILD_REVISION=${{ github.sha }}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --tag acan-candidate:test \
+            .
       - name: Select the exact candidate
         id: candidate
         env:
@@ -369,7 +394,6 @@ jobs:
         with:
           name: verified-runtime
           path: reports/runtime
-      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

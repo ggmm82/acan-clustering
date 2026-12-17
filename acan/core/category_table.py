@@ -23,8 +23,10 @@ class Table:
 
     def __init__(self, keys, C, cells, counts, vocabulary):
         self.V = vocabulary
-        self.keys, self.C, self.cells, self.counts = keys, C, cells, counts
-        self.D = np.bincount((cells//(vocabulary+1)).astype(np.int64), minlength=len(keys)) if len(keys) else np.zeros(0, np.int64)
+        self.keys = keys
+        self.C = compact(C)
+        self.cells, self.counts = cells, compact(counts)
+        self.D = compact(np.bincount((cells//(vocabulary+1)).astype(np.int64), minlength=len(keys))) if len(keys) else np.zeros(0, np.int64)
 
     @classmethod
     def count(cls, keys, targets, vocabulary):
@@ -104,6 +106,37 @@ class Table:
         renumber = np.cumsum(alive)-1
         cells = renumber[concept[kept]]*(self.V+1)+self.cells[kept] % (self.V+1)
         return Table(self.keys[alive], self.C[alive], cells, self.counts[kept], self.V)
+
+    def trimmed(self, key_cap=0, singleton_distinct=0):
+        """Forget the lightest observations of a table that grew past its memory ceiling.
+
+        A context that has already shown more than ``singleton_distinct`` different continuations keeps
+        no continuation seen once: in the 45M-token checkpoint those cells were 54-67% of every table
+        and each of them carried the weight ``1/(C + kappa D)`` of the reading. The mass ``C`` and the
+        distinct count ``D`` are recomputed on the surviving cells, so the reading stays exact, and only
+        the heaviest ``key_cap`` keys are kept when the table is over its ceiling.
+        """
+        if not len(self.keys) or not len(self.cells):
+            return self
+        base = self.V+1
+        owner = (self.cells//base).astype(np.int64)
+        alive = np.ones(len(self.cells), bool)
+        if singleton_distinct > 0:
+            alive &= ~((self.counts == 1) & (self.D[owner] > singleton_distinct))
+        if not alive.any():
+            return Table.empty(self.V)
+        if key_cap and len(self.keys) > key_cap:
+            mass = np.bincount(owner[alive], weights=self.counts[alive].astype(np.float64), minlength=len(self.keys))
+            keep = np.zeros(len(self.keys), bool)
+            keep[np.argpartition(-mass, key_cap-1)[:key_cap]] = True
+            alive &= keep[owner]
+        if alive.all():
+            return self
+        owner, tokens, counts = owner[alive], self.cells[alive] % base, self.counts[alive]
+        used, inverse = np.unique(owner, return_inverse=True)
+        C = np.bincount(inverse, weights=counts.astype(np.float64), minlength=len(used)).astype(np.int64)
+        cells = inverse.astype(np.int64)*base+tokens
+        return Table(self.keys[used], C, cells, counts, self.V)
 
     def find(self, keys):
         """Index of the concept of every key, -1 where there is none."""
