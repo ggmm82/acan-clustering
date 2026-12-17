@@ -60,9 +60,37 @@ def _trace_segments(points, max_gap=1.05):
     return xs, ys
 
 
-def inside_figure(trace, uirevision=None):
+def _normalize_trace(trace, job=None):
+    """Normalize ``network_trace`` entries to ``[step_float, nll, ...]`` sequences."""
+    if not trace:
+        return []
+    piece = 0
+    if isinstance(job, dict):
+        cfg = job.get('config') or {}
+        prog = job.get('progress') or {}
+        from acan.lm.queue_options import piece_tokens
+        piece = int(piece_tokens(cfg, prog.get('budget_bytes')) or 0)
+        if cfg.get('architecture') == 'tabular-next':
+            piece = min(piece or 200_000, int(cfg.get('tabular_step_rows') or 200_000))
+    piece = max(piece, 1)
+    cleaned = []
+    for item in trace:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            x, y = item[0], item[1]
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and math.isfinite(x) and math.isfinite(y):
+                cleaned.append(list(item))
+        elif isinstance(item, dict) and item.get('nll') is not None:
+            y = float(item['nll'])
+            x = float(item['step']) if item.get('step') is not None else float(item.get('tokens') or 0) / float(piece)
+            if math.isfinite(x) and math.isfinite(y):
+                cleaned.append([x, y])
+    return cleaned
+
+
+def inside_figure(trace, uirevision=None, job=None):
     """The last step learned, opened up: its real-time validation NLL as the network reads the piece across
     sequential sub-blocks from 0% to 100%."""
+    trace = _normalize_trace(trace, job=job)
     if not trace:
         return None
     base_points = [point for point in trace if len(point) == 2]
@@ -218,8 +246,8 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Row([
                 dbc.Col([html.H5('1 · Il tuo testo (facoltativo)'), html.Small('Carica i tuoi documenti al passo 1 della pagina, «I tuoi documenti».', className='text-muted d-block'), html.P('Testo (.txt, .md, .py), .jsonl con un campo «text» per riga, documenti e archivi (.docx, .pdf, .epub, .zip), immagini (.png, .jpg, .webp, .bmp), suoni (.wav, .mp3, .ogg, .flac, .m4a) e video (.gif, .mp4, .webm, .mov): tutto diventa token da solo; per audio e video compressi il worker scarica ffmpeg la prima volta che serve. Le immagini diventano 32×32 a 256 colori, i suoni 8 kHz, le animazioni 16×16 a 4 fotogrammi al secondo.', className='small text-muted'), dcc.Dropdown(id='lm-corpus', placeholder='Scegli un testo già caricato')], md=6),
                 dbc.Col([html.H5('2 · Il progetto'),
-                         html.Small('Il modello a concetti: nessuna dimensione da scegliere, cresce con il testo che conta.', className='text-muted d-block mb-2'),
-                         dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello a concetti'),
+                         html.Small('Il modello tabellare puro: una riga per posizione, predice il vettore del prossimo token.', className='text-muted d-block mb-2'),
+                         dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello tabellare'),
                          html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
             dbc.Accordion([dbc.AccordionItem([
@@ -227,7 +255,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo è letto dal modello unificato a concetti: ogni posizione diventa una riga contestuale multi-scala, i livelli apprendono statistiche congiunte contesto+target con EM naturale supervisionato e crescono tramite split/merge selettivo e livelli residui calibrati con categorical_reading.', className='small text-muted'),
+                html.P('Il testo è letto dal modello tabellare puro: ogni posizione diventa una riga contestuale multi-scala; la riga predice il vettore semantico del prossimo token e la decodifica sceglie il token più vicino fra gli embedding. Il contesto e la dimensione si scelgono nella pagina della coda.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -259,11 +287,13 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 
 
 def manual_config(corpus, name, steps, length, save_steps, validation):
-    """A project of the manual form: the concept network."""
+    """A project of the manual form: the pure tabular model."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
-                protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1', vocabulary=32000,
-                validation_batches=int(validation or 8), device='auto',
-                chat_probes=True)
+                protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
+                validation_batches=int(validation or 8), device='auto', chat_probes=True,
+                tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
+                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
+                tabular_decode_temperature=1.0, concept_piece=200_000)
 
 
 def media_view(text, small=False):
@@ -715,9 +745,9 @@ def register(app):
                 job = backend(workspace, f'/jobs/{selected}/view')
             except ValueError:
                 pass
-        trace = ((job or {}).get('progress') or {}).get('network_trace') or []
+        trace = _normalize_trace(((job or {}).get('progress') or {}).get('network_trace') or [], job=job)
         step = math.floor(max(point[0] for point in trace) - 1e-9) if trace else 0
-        figure = inside_figure(trace, uirevision=f'inside:{selected}:{step}')
+        figure = inside_figure(trace, uirevision=f'inside:{selected}:{step}', job=job)
         return (figure, {'display': 'block'}) if figure is not None else (go.Figure(), {'display': 'none'})
 
     @app.callback(Output('lm-progress','children'), Output('lm-loss','figure'),
@@ -741,12 +771,12 @@ def register(app):
             try:history=backend(workspace,f'/jobs/{selected}/history?start={max(0,int(history_start or 0))}&end={max(0,int(history_start or 0))+499}&limit=500&plot=1')['rows']
             except ValueError as exc:history=[];history_error=str(exc)
         for key, label in [('training_nll', 'prossimo pezzo'), ('validation_nll', 'validazione')]:
-            rows = [row for row in history if key in row]
+            rows = [row for row in history if row.get(key) is not None]
             # the next piece is a different text each time: its points are not a path, so no line joins them
             mode = 'markers' if key == 'training_nll' else 'lines+markers'
             figure.add_scatter(x=[row['step'] for row in rows], y=[row[key] for row in rows], mode=mode,
                                name=f'Concetti · {label}', **({'marker': dict(size=5, opacity=.6)} if mode == 'markers' else {}))
-        trace = metrics.get('network_trace') or []
+        trace = _normalize_trace(metrics.get('network_trace') or [], job=job)
         points = [point for point in trace if len(point) <= 2 or point[2] is None]
         if points:                                              # the network inside the steps; the races are in «Dentro il passo»
             xs, ys = _trace_segments(points)

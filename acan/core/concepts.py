@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from acan.concept_algebra import KAPPA_GRID, LOG_2PI, categorical_reading, centre_variance, natural_em_dict, pair_mass, reader_cost, reader_radius, unbiased
-from acan.core.scan import Scan, scan, scan_part
+from acan.core.scan import Scan, huygens_pair_costs, scan, scan_numeric_matrix, scan_part
 
 TIE = .05                                                       # relative difference of pair criteria that counts as a tie
 CONSTANT = 1e-6                                                 # standardized dispersion below which an attribute is constant
@@ -634,6 +634,17 @@ class ConceptModel:
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
 
+    def partial_fit(self, frame, labels=(), step=.5):
+        """One online natural-EM step on a new block, keeping the concepts learned so far."""
+        if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
+            return self.fit(frame, labels)
+        data = self._seen(self.encoder.transform(frame))[0]
+        t = self._route(self.statistics, data, self._weights(0.))[0]
+        batch = self._statistics(t, data)
+        self.statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
+        self.rows += len(frame)
+        return self
+
     def fit_counted_numeric(self, frame, counts):
         """Fit a table of finite numeric rows with positive integral occurrence counts.
 
@@ -1067,6 +1078,1056 @@ class ConceptModel:
             result[c] = float((weight[:, None]*(p-root)**2).sum()/impurity) if impurity > 1e-12 else 0.
         result['CP'] = float(np.sqrt(np.mean([result[c] for c in self.encoder.numeric+self.encoder.categorical])))
         return result
+
+    # ---- incremental multi-level graph on streaming tables ----------------------
+    _WIDE_KAPPAS = KAPPA_GRID + (512.,)
+    _INV_SCALES = (0., 1., 2.5, 5.)
+    _LEVEL_ETAS = (0., .25, .5, 1.)
+    _STREAM_SINGLETON_DISTINCT = 256     # a context richer than this forgets the continuations seen once
+    _STREAM_CONCEPT_CEILING = 512        # hard ceiling of concepts per level
+    _STREAM_MAX_DEPTH = 8                # deepest residual level of the graph
+    _STREAM_GRAPH_FLOOR = 0.20           # least share of the distribution the graph keeps after the chain
+
+    @staticmethod
+    def _accum_cat_matrix(t, codes, k, width):
+        counts = np.zeros((k, width), np.float32)
+        if not len(codes):
+            return counts
+        order = np.argsort(codes, kind='stable')
+        vals, starts = np.unique(codes[order], return_index=True)
+        t32 = np.asarray(t, np.float32)
+        counts[:, vals] += np.add.reduceat(t32[order], starts, axis=0).T
+        return counts
+
+    def _stream_std_xy(self, X, Y_sem=None):
+        dx = self._stream_dx
+        if Y_sem is None:
+            zx = (np.asarray(X, np.float64) - self._stream_mean[:dx]) / self._stream_std[:dx]
+            out = np.zeros((len(zx), self._stream_dtot), np.float64)
+            out[:, :dx] = zx
+            return out
+        xy = np.hstack([np.asarray(X, np.float64), np.asarray(Y_sem, np.float64)])
+        return (xy - self._stream_mean) / self._stream_std
+
+    def _stream_route_level(self, s, z, weights):
+        c = np.maximum(s['C'], 1e-12)
+        pr_v = np.maximum(s['PV'] / c[:, None], 1e-9)
+        g, v = centre_variance(c[:, None], s['U'], s['Q'], pr_v, self.kappa, np)
+        v = np.maximum(v, 1e-3)
+        a = 1. / v
+        const = (weights[None, :] * (g * g * a + np.log(v) + LOG_2PI)).sum(1)
+        logits = -.5 * (((z * z) * weights) @ a.T - 2. * (z * weights) @ (g * a).T + const[None, :])
+        logits += np.log(c / c.sum())[None, :]
+        return _softmax(logits)[0], g, v
+
+    def _stream_route_cached(self, lv, z):
+        """``_stream_route_level`` on the recognition weights with the level constants kept in the plan."""
+        plan = self._stream_level_plan(lv)
+        route = plan.get('route')
+        if route is None:
+            s = lv['s']
+            c = np.maximum(s['C'], 1e-12)
+            pr_v = np.maximum(s['PV'] / c[:, None], 1e-9)
+            g, v = centre_variance(c[:, None], s['U'], s['Q'], pr_v, self.kappa, np)
+            v = np.maximum(v, 1e-3)
+            a = 1. / v
+            w = self._stream_w_obs
+            const = (w[None, :] * (g * g * a + np.log(v) + LOG_2PI)).sum(1)
+            route = dict(
+                g=g, v=v, a=np.ascontiguousarray(a), ga=np.ascontiguousarray(g * a),
+                const=const, log_prior=np.log(c / c.sum()), w=w,
+            )
+            plan['route'] = route
+        w = route['w']
+        logits = -.5 * (((z * z) * w) @ route['a'].T - 2. * (z * w) @ route['ga'].T + route['const'][None, :])
+        logits += route['log_prior'][None, :]
+        return _softmax(logits)[0], route['g'], route['v']
+
+    def _stream_pair_cp(self, s):
+        c = np.maximum(s['C'], 1e-12)
+        var = unbiased(np.maximum(s['Q'] / c[:, None] - (s['U'] / c[:, None]) ** 2, 0.), c[:, None], np)
+        pr = np.maximum(s['PV'] / c[:, None], 1e-9)
+        ratio = np.where(pr > CONSTANT, var / np.maximum(pr, CONSTANT), 1.)
+        n = float(c.sum())
+        return float((pair_mass(c, np) * (1. - np.minimum(ratio, 2.)).mean(-1)).sum() / max(n * (n - 1.), 1e-12))
+
+    def _stream_within_group_probs(self, y_hat_sem, y_codes, g_codes, scale):
+        if scale <= 0. or self._stream_unit_emb is None:
+            return self._stream_group_pu[y_codes]
+        p_in = np.empty(len(y_codes), np.float64)
+        u_emb = self._stream_unit_emb
+        for gid in np.unique(g_codes):
+            rows = np.flatnonzero(g_codes == gid)
+            mem = self._stream_members[int(gid)]
+            pu = self._stream_pi[mem]
+            pu = pu / max(float(pu.sum()), 1e-30)
+            pos = np.searchsorted(mem, y_codes[rows])
+            logits = (y_hat_sem[rows] @ u_emb[mem].T) * scale + np.log(np.maximum(pu, 1e-30))[None, :]
+            top = logits.max(1, keepdims=True)
+            ex = np.exp(logits - top)
+            probs = ex / ex.sum(1, keepdims=True)
+            p_in[rows] = probs[np.arange(len(rows)), pos]
+        return np.maximum(p_in, 1e-300)
+
+    def _stream_level_plan(self, lv):
+        """Cached reading constants of one level: masses, distinct counts and smoothing.
+
+        ``Ng``, ``Nv`` and the calibrated dampings only change when the level is updated or calibrated,
+        while the readout asks for their row sums on every single symbol.  Keeping them here makes the
+        per-symbol cost proportional to the n-gram cells that are actually read instead of rescanning
+        the whole level (7.8 million cells of ``Nv`` at ``V = 32.000``) for each generated token.
+        """
+        plan = lv.get('_plan')
+        if plan is not None:
+            return plan
+        c = np.maximum(lv['s']['C'], 1e-12)
+        dx = self._stream_dx
+        plan = {'gy_std': np.ascontiguousarray(lv['s']['U'][:, dx:] / c[:, None])}
+        Ng, Nv = lv.get('Ng'), lv.get('Nv')
+        if Ng is not None:
+            mg = Ng.sum(1).astype(np.float64)
+            dg = (Ng > 1e-6).sum(1).astype(np.float64)
+            wg = float(lv['gk']) * np.maximum(dg, 1.)
+            deng = np.maximum(mg + wg, 1e-12)
+            plan.update(
+                mg=mg, dg=dg, wg=wg, deng=deng, wg_norm=np.ascontiguousarray(wg / deng),
+                Ng_norm=np.ascontiguousarray(Ng.astype(np.float64) / deng[:, None]),
+            )
+        if Nv is not None:
+            mv = Nv.sum(1).astype(np.float64)
+            dv = (Nv > 1e-6).sum(1).astype(np.float64)
+            wv = float(lv['tk']) * np.maximum(dv, 1.)
+            denv = np.maximum(mv + wv, 1e-12)
+            plan.update(
+                mv=mv, dv=dv, wv=wv, denv=denv, wv_norm=np.ascontiguousarray(wv / denv),
+                inv_denv=np.ascontiguousarray(1. / denv),
+                inv_denv32=np.ascontiguousarray(1. / denv).astype(np.float32),
+            )
+        lv['_plan'] = plan
+        return plan
+
+    @staticmethod
+    def _stream_level_plan_drop(lv):
+        lv.pop('_plan', None)
+
+    def _stream_level_probs(self, lv, t_obs, y_codes, g_codes, prior_v, prior_g, y_cum_prev):
+        dx = self._stream_dx
+        plan = self._stream_level_plan(lv)
+        y_cum = y_cum_prev + (t_obs @ plan['gy_std']) * self._stream_std[dx:]
+        y_sem = y_cum + self._stream_mean[dx:]
+
+        Ng, Nv = lv['Ng'], lv['Nv']
+        ug, inv_g = np.unique(g_codes, return_inverse=True)
+        ng_hit = (t_obs @ plan['Ng_norm'])[:, ug]
+        pg_new = np.maximum(
+            ng_hit[np.arange(len(y_codes)), inv_g] + (t_obs @ plan['wg_norm']) * prior_g, 1e-300
+        )
+
+        eta = lv['eta']
+        if eta > 0.:
+            q_in = self._stream_within_group_probs(y_sem, y_codes, g_codes, lv['inv_scale'])
+            p_cont = np.maximum(pg_new * q_in, 1e-300)
+            p_base = p_cont if eta >= 1. else ((1. - eta) * prior_v + eta * p_cont)
+        else:
+            p_base = prior_v
+
+        if Nv is not None:
+            uy, inv_y = np.unique(y_codes, return_inverse=True)
+            nv_hit = Nv[:, uy].T.astype(np.float64)[inv_y]
+            pv_new = np.maximum(
+                (t_obs * nv_hit) @ plan['inv_denv'] + (t_obs @ plan['wv_norm']) * p_base, 1e-300
+            )
+        else:
+            pv_new = np.maximum(p_base, 1e-300)
+        return pv_new, pg_new, y_cum
+
+    def _stream_calibrate_level(self, lv, t_cal, y_cal, g_cal, prior_v, prior_g, y_cum_prev, is_first=False, fast=False):
+        dx = self._stream_dx
+        plan = self._stream_level_plan(lv)
+        y_cum = y_cum_prev + (t_cal @ plan['gy_std']) * self._stream_std[dx:]
+        y_sem = y_cum + self._stream_mean[dx:]
+
+        Ng, Nv = lv['Ng'], lv['Nv']
+        mg, dg = plan['mg'], plan['dg']
+        ug, inv_g = np.unique(g_cal, return_inverse=True)
+        hg = t_cal * Ng[:, ug].T.astype(np.float64)[inv_g]
+
+        scales = (lv['inv_scale'],) if (fast or self._stream_unit_emb is None) else self._INV_SCALES
+        qin_map = {sc: self._stream_within_group_probs(y_sem, y_cal, g_cal, sc) for sc in scales}
+        etas = (1.,) if is_first else ((lv['eta'],) if fast else self._LEVEL_ETAS)
+        gks = (lv['gk'],) if fast else self._WIDE_KAPPAS
+
+        best_cfg = (lv['gk'], lv['inv_scale'], 1. if is_first else lv['eta'])
+        best_nll = float(-np.log(np.maximum(prior_v, 1e-300)).mean()) + 1e-6
+        best_base = prior_v
+        best_pg = prior_g
+
+        for gk in gks:
+            wg = float(gk) * np.maximum(dg, 1.)
+            deng = np.maximum(mg + wg, 1e-12)
+            pg = np.maximum(hg @ (1. / deng) + (t_cal @ (wg / deng)) * prior_g, 1e-300)
+            for sc, q_in in qin_map.items():
+                p_cont = np.maximum(pg * q_in, 1e-300)
+                for eta in etas:
+                    base = p_cont if eta >= 1. else (prior_v if eta <= 0. else ((1. - eta) * prior_v + eta * p_cont))
+                    nll = float(-np.log(np.maximum(base, 1e-300)).mean())
+                    if nll < best_nll:
+                        best_nll = nll
+                        best_cfg = (float(gk), float(sc), float(eta))
+                        best_base = base
+                        best_pg = pg
+
+        lv['gk'], lv['inv_scale'], lv['eta'] = best_cfg
+        best_pv = best_base
+        if Nv is not None:
+            mv, dv = plan['mv'], plan['dv']
+            uy, inv_y = np.unique(y_cal, return_inverse=True)
+            hv = t_cal * Nv[:, uy].T.astype(np.float64)[inv_y]
+            best_tk = lv['tk']
+            best_vnll = float('inf')
+            tks = (lv['tk'], 16., 64., 256.) if fast else self._WIDE_KAPPAS
+            for tk in tks:
+                wv = float(tk) * np.maximum(dv, 1.)
+                denv = np.maximum(mv + wv, 1e-12)
+                pv = np.maximum(hv @ (1. / denv) + (t_cal @ (wv / denv)) * best_base, 1e-300)
+                nll = float(-np.log(pv).mean())
+                if nll < best_vnll:
+                    best_vnll, best_tk, best_pv = nll, float(tk), pv
+            lv['tk'] = best_tk
+            best_nll = best_vnll
+        self._stream_level_plan_drop(lv)
+        return best_nll, best_pv, best_pg, y_cum
+
+    def _stream_discover_level(self, z_tr, pv_tr, y_tr, g_tr, z_cal, y_cal, g_cal, prior_vc, prior_gc, y_cum_c,
+                               is_first=False, bins=48, seed=0):
+        """ConceptModel generalization path judged by paired 1-SE on lexical-group categorical_reading + semantic target."""
+        dx = self._stream_dx
+        n_fit = min(len(z_tr), 16384)
+        if n_fit < 8:
+            return None, None
+        rng = np.random.default_rng(seed)
+        idx_f = rng.choice(len(z_tr), n_fit, replace=False) if len(z_tr) > n_fit else np.arange(len(z_tr))
+        zf, pvf, yf, gf = z_tr[idx_f], pv_tr[idx_f], y_tr[idx_f], g_tr[idx_f]
+        n_c = min(len(z_cal), 8192)
+        zc, yc, gc = z_cal[:n_c], y_cal[:n_c], g_cal[:n_c]
+        pr_v, pr_g, ycc = prior_vc[:n_c], prior_gc[:n_c], y_cum_c[:n_c]
+
+        eff_bins = max(4, min(int(bins), self._stream_max_k // 2, max(n_fit // max(self.rows_per_concept, 4), 4)))
+        s = scan_numeric_matrix(zf, pvf, self._stream_rec_mask, bins=eff_bins, max_rows=min(n_fit, 12288), seed=seed)
+        if len(s['C']) > self._stream_max_k:
+            # Reduce initial concepts down to max_level_concepts by reader_cost
+            while len(s['C']) > self._stream_max_k:
+                k_cur = len(s['C'])
+                n_m = min(k_cur - self._stream_max_k, max(1, (k_cur - self._stream_max_k + 1) // 2))
+                cost = huygens_pair_costs(s['C'], s['U'][:, :dx], s['Q'][:, :dx], s['PV'][:, :dx])
+                iu, ju = np.triu_indices(k_cur, 1)
+                used = np.zeros(k_cur, bool); keep = np.ones(k_cur, bool); cnt = 0
+                for p_i in np.argsort(cost[iu, ju]):
+                    a, b = int(iu[p_i]), int(ju[p_i])
+                    if not used[a] and not used[b]:
+                        used[a] = used[b] = True
+                        for key in s:
+                            s[key][a] += s[key][b]
+                        keep[b] = False; cnt += 1
+                        if cnt >= n_m:
+                            break
+                s = {key: val[keep] for key, val in s.items()}
+
+        for _ in range(4):
+            t, _, _ = self._stream_route_level(s, zf, self._stream_w_train)
+            s = dict(C=t.sum(0), U=t.T @ zf, Q=t.T @ (zf * zf), PV=t.T @ pvf)
+            alive = s['C'] > 1e-6
+            if not alive.all() and alive.any():
+                s = {key: val[alive] for key, val in s.items()}
+
+        path = []
+        judged_at = np.inf
+        first_k = len(s['C'])
+        while True:
+            k_now = len(s['C'])
+            cp = self._stream_pair_cp(s)
+            lp_vec = None
+            score = -np.inf
+            if k_now <= 48 or k_now <= .85 * judged_at or k_now == 1:
+                judged_at = k_now
+                t_f, _, _ = self._stream_route_level(s, zf, self._stream_w_train)
+                Ng = self._accum_cat_matrix(t_f, gf, k_now, self._stream_n_groups)
+                Nv = self._accum_cat_matrix(t_f, yf, k_now, self._stream_vocab)
+                tmp_lv = dict(s=s, Ng=Ng, Nv=Nv, gk=4., tk=64., inv_scale=1., eta=1. if is_first else .5)
+                t_c, _, _ = self._stream_route_level(s, zc, self._stream_w_obs)
+                _, pv_c, _, _ = self._stream_calibrate_level(
+                    tmp_lv, t_c, yc, gc, pr_v, pr_g, ycc, is_first=is_first, fast=True
+                )
+                lp_vec = np.log(np.maximum(pv_c, 1e-300))
+                score = float(lp_vec.mean())
+                self._tell('levels', concepts=k_now, start=first_k, search=1 if is_first else 2, score=score)
+            path.append(dict(k=k_now, statistics={key: val.copy() for key, val in s.items()},
+                             pair_criterion=cp, score=score, lp=lp_vec))
+            if k_now <= 1:
+                break
+            n_merge = max(int(k_now * .12), 1)
+            cost = huygens_pair_costs(s['C'], s['U'][:, :dx], s['Q'][:, :dx], s['PV'][:, :dx])
+            iu, ju = np.triu_indices(k_now, 1)
+            used = np.zeros(k_now, bool); keep = np.ones(k_now, bool); merged = 0
+            for p_i in np.argsort(cost[iu, ju]):
+                a, b = int(iu[p_i]), int(ju[p_i])
+                if not used[a] and not used[b]:
+                    used[a] = used[b] = True
+                    for key in s:
+                        s[key][a] += s[key][b]
+                    keep[b] = False; merged += 1
+                    if merged >= n_merge:
+                        break
+            s = {key: val[keep] for key, val in s.items()}
+            for _ in range(2):
+                t, _, _ = self._stream_route_level(s, zf, self._stream_w_train)
+                s = dict(C=t.sum(0), U=t.T @ zf, Q=t.T @ (zf * zf), PV=t.T @ pvf)
+                alive = s['C'] > 1e-6
+                if not alive.all() and alive.any():
+                    s = {key: val[alive] for key, val in s.items()}
+
+        scored = [st for st in path if st['lp'] is not None]
+        if not scored:
+            return None, None
+        best = max(scored, key=lambda st: st['score'])
+
+        def within_paired_se(st):
+            if st is best:
+                return True
+            diff = best['lp'] - st['lp']
+            se = float(diff.std(ddof=1) / np.sqrt(max(len(diff) - 1, 1)))
+            return float(diff.mean()) <= se + 1e-12
+
+        chosen = min((st for st in scored if within_paired_se(st)), key=lambda st: st['k'])
+        top_cp = max(st['pair_criterion'] for st in path)
+        min_gen_k = max(4, min(16, chosen['k'] // 2))
+        general = min((st for st in path if st['pair_criterion'] >= top_cp - TIE * abs(top_cp) and st['k'] >= min_gen_k),
+                      key=lambda st: st['k'], default=chosen)
+        return general, chosen
+
+    def _stream_sync_unigram(self, y_codes):
+        V = self._stream_vocab
+        if len(y_codes):
+            self._stream_tok_counts += np.bincount(y_codes, minlength=V).astype(np.float64)
+        alpha = .5 if V > 64 else 1.
+        self._stream_pi = (self._stream_tok_counts + alpha) / max(float(self._stream_tok_counts.sum()) + alpha * V, 1.)
+        self._stream_pi_g = np.maximum(
+            np.bincount(self._stream_groups, weights=self._stream_pi, minlength=self._stream_n_groups), 1e-30
+        )
+        self._stream_group_pu = self._stream_pi / self._stream_pi_g[self._stream_groups]
+        self._stream_group_log_pu = np.log(np.maximum(self._stream_group_pu, 1e-30))
+
+    def _stream_update_discrete_tables(self, discrete_keys, y_codes, caps):
+        from acan.core.category_table import Table
+        from acan.core.conditional import ConditionalReading
+
+        V = self._stream_vocab
+        while len(self._stream_tables) < len(discrete_keys):
+            self._stream_tables.append(Table.empty(V))
+        for idx, keys in enumerate(discrete_keys):
+            keys = np.asarray(keys, np.uint64)
+            seen = keys != 0
+            if not np.any(seen):
+                continue
+            self._stream_tables[idx] = self._stream_tables[idx] + Table.count(keys[seen], y_codes[seen], V)
+            cap = caps[idx] if idx < len(caps) else caps[-1]
+            tab = self._stream_tables[idx]
+            if len(tab.keys) and cap and len(tab.keys) >= cap:
+                # At its ceiling the table forgets the continuations seen once of its richest contexts
+                # before it drops whole keys, and then keeps only the heaviest keys.
+                pruned = tab.trimmed(int(cap), self._STREAM_SINGLETON_DISTINCT)
+                if pruned is not tab:
+                    self._stream_tables[idx] = pruned
+
+        reading = ConditionalReading(V)
+        reading.prior = self._stream_pi.copy()
+        for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
+            if np.isfinite(kw) and len(tab.keys):
+                reading.levels.append((f'k{idx + 1}', tab, float(kw)))
+        self.category_regions = {'y': reading}
+
+    def _stream_calibrate_all(self, cal):
+        from acan.core.conditional import ConditionalReading, calibrated_weights
+
+        zc = self._stream_std_xy(cal['X'], cal.get('Y'))
+        yc = np.asarray(cal['y'], np.int64)
+        gc = self._stream_groups[yc]
+        pv_c = self._stream_pi[yc].copy()
+        pg_c = self._stream_pi_g[gc].copy()
+        y_cum = np.zeros((len(yc), self._stream_dy), np.float64)
+        cur_zc = zc
+        for li, lv in enumerate(self._stream_levels):
+            tc, g_lv, _ = self._stream_route_level(lv['s'], cur_zc, self._stream_w_obs)
+            _, pv_c, pg_c, y_cum = self._stream_calibrate_level(
+                lv, tc, yc, gc, pv_c, pg_c, y_cum, is_first=(li == 0), fast=False
+            )
+            cur_zc = cur_zc - tc @ g_lv
+
+        stats = []
+        init_w = []
+        cal_keys = cal.get('discrete_keys') or ()
+        for idx, tab in enumerate(self._stream_tables):
+            if idx < len(cal_keys):
+                stats.append(tab.lookup(np.asarray(cal_keys[idx], np.uint64), yc))
+            else:
+                z = np.zeros(len(yc), np.float64)
+                stats.append((z, z, z))
+            prev_w = self._stream_cw[idx] if idx < len(self._stream_cw) and np.isfinite(self._stream_cw[idx]) else (2. * (idx + 1))
+            init_w.append(prev_w)
+        has_ep = cal.get('ep') is not None
+        if has_ep:
+            stats.append(cal['ep'])
+            prev_ep = self._stream_ep_kappa if np.isfinite(self._stream_ep_kappa) else 1.
+            init_w.append(prev_ep)
+
+        if stats:
+            chosen_w = calibrated_weights(stats, init_w, pv_c)
+            if has_ep:
+                self._stream_cw = [float(w) for w in chosen_w[:-1]]
+                self._stream_ep_kappa = float(chosen_w[-1])
+            else:
+                self._stream_cw = [float(w) for w in chosen_w]
+
+        reading = ConditionalReading(self._stream_vocab)
+        reading.prior = self._stream_pi.copy()
+        for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
+            if np.isfinite(kw) and len(tab.keys):
+                reading.levels.append((f'k{idx + 1}', tab, float(kw)))
+        self.category_regions = {'y': reading}
+
+        graph_p = pv_c
+        p_fin = pv_c.copy()
+        retained = np.ones(len(pv_c), np.float64)
+        n_disc = len(self._stream_tables)
+        for (m_s, n_s, d_s), kw in zip(stats[:n_disc], self._stream_cw):
+            if np.isfinite(kw):
+                w_s = float(kw) * np.maximum(d_s, 1.)
+                retained = retained * (w_s / np.maximum(m_s + w_s, 1e-12))
+                p_fin = categorical_reading(n_s, m_s, d_s, p_fin, kw, np)
+        if has_ep and np.isfinite(self._stream_ep_kappa):
+            m_e, n_e, d_e = cal['ep']
+            w_e = float(self._stream_ep_kappa) * np.maximum(d_e, 1.)
+            retained = retained * (w_e / np.maximum(m_e + w_e, 1e-12))
+            p_fin = categorical_reading(n_e, m_e, d_e, p_fin, self._stream_ep_kappa, np)
+        p_fin = self._stream_blend_graph(p_fin, graph_p, retained)
+        return float(-np.log(np.maximum(p_fin, 1e-300)).mean())
+
+    def _stream_refresh_graph(self, sample_X):
+        """Populate native ConceptModel ``self.levels``, ``parents`` multi-parent matrices and ``self.edges``."""
+        if not self._stream_levels:
+            self.levels, self.edges = [], []
+            return
+        xs = np.asarray(sample_X[:min(len(sample_X), 4096)], np.float64)
+        cur_z = self._stream_std_xy(xs, None)
+        n = max(len(cur_z), 1)
+        routed = []
+        out_levels = []
+        for place, lv in enumerate(self._stream_levels):
+            t_obs, g_lv, _ = self._stream_route_level(lv['s'], cur_z, self._stream_w_obs)
+            routed.append(t_obs)
+            mass_sample = t_obs.sum(0)
+            tot_c = max(float(lv['s']['C'].sum()), 1e-12)
+            mass_share = lv['s']['C'] / tot_c
+            parents = None
+            if place > 0:
+                parents = (routed[place - 1].T @ t_obs) / np.maximum(mass_sample[None, :], 1e-12)
+                col_s = parents.sum(0, keepdims=True)
+                uniform_p = 1. / max(parents.shape[0], 1)
+                parents = np.where(col_s > 1e-9, parents / np.maximum(col_s, 1e-12), uniform_p)
+            e1, e2, ew = self._edges(t_obs)
+            lvl_edges = [(int(i), int(j), float(w / n)) for i, j, w in zip(e1, e2, ew)]
+            cp = self._stream_pair_cp(lv['s'])
+            out_levels.append(dict(
+                depth=place + 1,
+                concepts=int(len(lv['s']['C'])),
+                pair_criterion=cp,
+                score=float(-self._stream_last_cal_nll) if self._stream_last_cal_nll is not None else 0.,
+                mass=mass_share,
+                in_use=float((t_obs.max(0) > .05).sum()),
+                parents=parents,
+                edges=lvl_edges,
+                statistics=lv['s'],
+                gk=lv['gk'],
+                tk=lv['tk'],
+                inv_scale=lv['inv_scale'],
+                eta=lv['eta'],
+            ))
+            cur_z = cur_z - t_obs @ g_lv
+        self.levels = out_levels
+        self.statistics = self._stream_levels[-1]['s']
+        self.edges = out_levels[-1]['edges']
+
+    def _stream_snapshot(self):
+        return dict(
+            pi=self._stream_pi.copy(),
+            pi_g=self._stream_pi_g.copy(),
+            group_pu=self._stream_group_pu.copy(),
+            group_log_pu=self._stream_group_log_pu.copy(),
+            cw=list(self._stream_cw),
+            ep_kappa=float(self._stream_ep_kappa),
+            levels=[dict(
+                s={k: v.copy() for k, v in lv['s'].items()},
+                Ng=lv['Ng'].copy(),
+                Nv=None if lv['Nv'] is None else lv['Nv'].copy(),
+                gk=lv['gk'], tk=lv['tk'], inv_scale=lv['inv_scale'], eta=lv['eta'],
+            ) for lv in self._stream_levels],
+        )
+
+    def _stream_restore_readout(self, snap):
+        """Restore validated structure/parameters if calibration regressed, while keeping additive counts where dimensions match."""
+        self._stream_cw = list(snap['cw'])
+        self._stream_ep_kappa = float(snap['ep_kappa'])
+        if len(self._stream_levels) != len(snap['levels']):
+            self._stream_levels = snap['levels'][:len(self._stream_levels)]
+        for cur, old in zip(self._stream_levels, snap['levels']):
+            if len(cur['s']['C']) != len(old['s']['C']):
+                cur.update(old)
+            else:
+                cur['gk'], cur['tk'], cur['inv_scale'], cur['eta'] = old['gk'], old['tk'], old['inv_scale'], old['eta']
+            self._stream_level_plan_drop(cur)
+
+    def fit_streaming_table(self, X, Y_sem, y_codes, *, vocabulary, groups=None, unit_embeddings=None,
+                            discrete_keys=(), ep_stats=None, cal_table=None, max_level_concepts=192,
+                            discrete_caps=(65536, 350000, 300000), immediate_cols=0, progress=None):
+        """Discover the initial multi-level ConceptModel DAG on a streaming causal table ``[X | Y_sem]``."""
+        X = np.asarray(X, np.float32)
+        Y_sem = np.asarray(Y_sem, np.float32)
+        y_codes = np.asarray(y_codes, np.int64)
+        V = int(vocabulary)
+
+        if cal_table is None and len(X) >= 64:
+            n_cal = max(16, min(len(X) // 10, 8192))
+            cut = len(X) - n_cal
+            cal_table = dict(
+                X=X[cut:], Y=Y_sem[cut:], y=y_codes[cut:],
+                discrete_keys=[np.asarray(k, np.uint64)[cut:] for k in discrete_keys],
+                ep=None if ep_stats is None else tuple(np.asarray(e, np.float64)[cut:] for e in ep_stats),
+            )
+            X, Y_sem, y_codes = X[:cut], Y_sem[:cut], y_codes[:cut]
+            discrete_keys = [np.asarray(k, np.uint64)[:cut] for k in discrete_keys]
+            if ep_stats is not None:
+                ep_stats = tuple(np.asarray(e, np.float64)[:cut] for e in ep_stats)
+        elif cal_table is None:
+            cal_table = dict(X=X, Y=Y_sem, y=y_codes, discrete_keys=discrete_keys, ep=ep_stats)
+
+        self._stream_cal_cache = cal_table
+        self._stream_vocab = V
+        self._stream_dx = int(X.shape[1])
+        self._stream_dy = int(Y_sem.shape[1])
+        self._stream_dtot = self._stream_dx + self._stream_dy
+        self._stream_max_k = max(8, min(int(max_level_concepts), int(self.max_concepts), self._STREAM_CONCEPT_CEILING))
+        self.rows = int(len(X))
+        self.stream_events = []
+
+        if groups is None:
+            n_g = min(V, max(2, int(np.ceil(np.sqrt(V)))))
+            groups = np.arange(V, dtype=np.int64) % n_g
+        self._stream_groups = np.asarray(groups, np.int64)
+        self._stream_n_groups = int(self._stream_groups.max()) + 1
+        self._stream_members = [np.flatnonzero(self._stream_groups == g) for g in range(self._stream_n_groups)]
+        self._stream_grp_order = np.argsort(self._stream_groups, kind='stable')
+        sorted_g = self._stream_groups[self._stream_grp_order]
+        chg = np.flatnonzero(np.r_[True, sorted_g[1:] != sorted_g[:-1]])
+        self._stream_grp_cuts = chg
+        self._stream_grp_nonempty = sorted_g[chg]
+        self._stream_unit_emb = None if unit_embeddings is None else np.asarray(unit_embeddings, np.float64)
+
+        self._stream_tok_counts = np.zeros(V, np.float64)
+        self._stream_sync_unigram(y_codes)
+
+        xy = np.hstack([X.astype(np.float64), Y_sem.astype(np.float64)])
+        self._stream_mean = xy.mean(0)
+        std = xy.std(0)
+        self._stream_std = np.where(std > 1e-8, std, 1.)
+        self._stream_rec_mask = np.zeros(self._stream_dtot, bool)
+        self._stream_rec_mask[:self._stream_dx] = True
+
+        # Dimension-balanced routing weights; immediate columns carry slightly stronger recognition focus if marked.
+        scale_x = .45
+        wx = np.full(self._stream_dx, scale_x, np.float64)
+        if 0 < immediate_cols < self._stream_dx:
+            wx[:immediate_cols] = scale_x * 1.35
+        self._stream_w_obs = np.zeros(self._stream_dtot, np.float64)
+        self._stream_w_obs[:self._stream_dx] = wx
+        self._stream_w_train = np.empty(self._stream_dtot, np.float64)
+        self._stream_w_train[:self._stream_dx] = wx
+        self._stream_w_train[self._stream_dx:] = float(wx.sum()) / max(self._stream_dy, 1)
+
+        z_tr = (xy - self._stream_mean) / self._stream_std
+        g_tr = self._stream_groups[y_codes]
+        zc = self._stream_std_xy(cal_table['X'], cal_table.get('Y'))
+        yc = np.asarray(cal_table['y'], np.int64)
+        gc = self._stream_groups[yc]
+        pv_c0 = self._stream_pi[yc].copy()
+        pg_c0 = self._stream_pi_g[gc].copy()
+        y_cum_c0 = np.zeros((len(yc), self._stream_dy), np.float64)
+
+        self._stream_levels = []
+        self._stream_tables = []
+        self._stream_cw = [2. * (i + 1) for i in range(len(discrete_keys))]
+        self._stream_ep_kappa = 1.
+        self._stream_last_cal_nll = None
+
+        old_rep = self.report
+        if progress is not None:
+            self.report = progress
+        try:
+            # Level 1: general concepts of the table
+            pv_tr = np.ones_like(z_tr)
+            gen1, work1 = self._stream_discover_level(
+                z_tr, pv_tr, y_codes, g_tr, zc, yc, gc, pv_c0, pg_c0, y_cum_c0,
+                is_first=True, bins=min(48, self._stream_max_k), seed=self.seed,
+            )
+            s1_seed = (gen1['statistics'] if (gen1 is not None and work1 is not None and 1 < gen1['k'] < work1['k'])
+                       else (work1['statistics'] if work1 is not None else dict(C=np.ones(1), U=np.zeros((1, self._stream_dtot)),
+                                                                               Q=np.ones((1, self._stream_dtot)), PV=np.ones((1, self._stream_dtot)))))
+            t1_tr, _, _ = self._stream_route_level(s1_seed, z_tr, self._stream_w_train)
+            s1 = dict(C=t1_tr.sum(0), U=t1_tr.T @ z_tr, Q=t1_tr.T @ (z_tr * z_tr), PV=t1_tr.T @ pv_tr)
+            Ng1 = self._accum_cat_matrix(t1_tr, g_tr, len(s1['C']), self._stream_n_groups)
+            Nv1 = self._accum_cat_matrix(t1_tr, y_codes, len(s1['C']), V)
+            lv1 = dict(s=s1, Ng=Ng1, Nv=Nv1, gk=4., tk=64., inv_scale=1., eta=1.)
+            t1_c, g1_c, v1_c = self._stream_route_level(s1, zc, self._stream_w_obs)
+            _, pv1_c, pg1_c, y_cum1_c = self._stream_calibrate_level(lv1, t1_c, yc, gc, pv_c0, pg_c0, y_cum_c0, is_first=True)
+            self._stream_levels.append(lv1)
+
+            # Level 2: particular residual concepts seen through Level 1 (_context residual)
+            if len(s1['C']) >= 2 and len(z_tr) >= 128 and self.max_levels >= 2:
+                t1_obs_tr, _, _ = self._stream_route_level(s1, z_tr, self._stream_w_obs)
+                z2_tr = z_tr - t1_obs_tr @ g1_c
+                pv2_tr = np.maximum(t1_obs_tr @ v1_c, 1e-3)
+                z2_c = zc - t1_c @ g1_c
+                _, work2 = self._stream_discover_level(
+                    z2_tr, pv2_tr, y_codes, g_tr, z2_c, yc, gc, pv1_c, pg1_c, y_cum1_c,
+                    is_first=False, bins=min(48, self._stream_max_k), seed=self.seed + 1,
+                )
+                if work2 is not None and work2['k'] > 1:
+                    t2_tr, _, _ = self._stream_route_level(work2['statistics'], z2_tr, self._stream_w_train)
+                    s2 = dict(C=t2_tr.sum(0), U=t2_tr.T @ z2_tr, Q=t2_tr.T @ (z2_tr * z2_tr), PV=t2_tr.T @ pv2_tr)
+                    Ng2 = self._accum_cat_matrix(t2_tr, g_tr, len(s2['C']), self._stream_n_groups)
+                    Nv2 = self._accum_cat_matrix(t2_tr, y_codes, len(s2['C']), V)
+                    lv2 = dict(s=s2, Ng=Ng2, Nv=Nv2, gk=4., tk=64., inv_scale=1., eta=.5)
+                    t2_c, _, _ = self._stream_route_level(s2, z2_c, self._stream_w_obs)
+                    _, pv2_c, _, _ = self._stream_calibrate_level(lv2, t2_c, yc, gc, pv1_c, pg1_c, y_cum1_c, is_first=False)
+                    diff = np.log(np.maximum(pv2_c, 1e-300)) - np.log(np.maximum(pv1_c, 1e-300))
+                    se = float(diff.std(ddof=1) / np.sqrt(max(len(diff) - 1, 1)))
+                    if float(diff.mean()) > se:
+                        self._stream_levels.append(lv2)
+
+            self._stream_update_discrete_tables(discrete_keys, y_codes, discrete_caps)
+            self._stream_last_cal_nll = self._stream_calibrate_all(cal_table)
+            self._stream_refresh_graph(cal_table['X'])
+            self.stream_events.append(dict(
+                tokens=int(self.rows),
+                choice='grafo iniziale',
+                dim=int(self._stream_dx),
+                concepts=[int(len(lv['s']['C'])) for lv in self._stream_levels],
+                held_out=self._stream_last_cal_nll,
+            ))
+        finally:
+            self.report = old_rep
+        return self
+
+    def update_streaming_table(self, X, Y_sem, y_codes, *, discrete_keys=(), cal_table=None,
+                               discrete_caps=(65536, 350000, 300000), allow_growth=True, progress=None):
+        """Accumulate extensive additive statistics on a new table chunk and grow concepts/residual layers by paired 1-SE."""
+        X = np.asarray(X, np.float32)
+        Y_sem = np.asarray(Y_sem, np.float32)
+        y_codes = np.asarray(y_codes, np.int64)
+        if not len(X):
+            return self
+        cal = cal_table if cal_table is not None else self._stream_cal_cache
+        V = self._stream_vocab
+
+        prev_cal_nll = self._stream_eval_cal_nll(cal) if cal is not None else None
+        prev_snap = self._stream_snapshot() if prev_cal_nll is not None else None
+
+        self._stream_sync_unigram(y_codes)
+        self.rows += int(len(X))
+
+        z_tr = self._stream_std_xy(X, Y_sem)
+        g_tr = self._stream_groups[y_codes]
+        zc = self._stream_std_xy(cal['X'], cal.get('Y'))
+        yc = np.asarray(cal['y'], np.int64)
+        gc = self._stream_groups[yc]
+
+        cur_z = z_tr
+        cur_pv = np.ones_like(z_tr)
+        cur_zc = zc
+        pv_c = self._stream_pi[yc].copy()
+        pg_c = self._stream_pi_g[gc].copy()
+        y_cum_c = np.zeros((len(yc), self._stream_dy), np.float64)
+
+        split_added = 0
+        merged_removed = 0
+        layer_added = False
+
+        old_rep = self.report
+        if progress is not None:
+            self.report = progress
+        try:
+            for li, lv in enumerate(self._stream_levels):
+                is_first = (li == 0)
+                t_tr, _, _ = self._stream_route_level(lv['s'], cur_z, self._stream_w_train)
+                lv['s']['C'] += t_tr.sum(0)
+                lv['s']['U'] += t_tr.T @ cur_z
+                lv['s']['Q'] += t_tr.T @ (cur_z * cur_z)
+                lv['s']['PV'] += t_tr.T @ cur_pv
+                lv['Ng'] += self._accum_cat_matrix(t_tr, g_tr, len(lv['s']['C']), self._stream_n_groups)
+                if lv['Nv'] is not None:
+                    lv['Nv'] += self._accum_cat_matrix(t_tr, y_codes, len(lv['s']['C']), V)
+                self._stream_level_plan_drop(lv)
+
+                # Incremental concept morphogenesis on every level: conservative split + reader_cost merge
+                if allow_growth and len(cur_z) >= 256:
+                    t_cb, _, _ = self._stream_route_level(lv['s'], cur_zc, self._stream_w_obs)
+                    _, pvb, _, _ = self._stream_calibrate_level(
+                        lv, t_cb, yc, gc, pv_c, pg_c, y_cum_c, is_first=is_first, fast=True
+                    )
+                    lpb = np.log(np.maximum(pvb, 1e-300))
+
+                    # 1. Data-driven split conserving 100% of accumulated historical sufficient statistics
+                    if len(lv['s']['C']) < self._stream_max_k:
+                        n_try = min(4, self._stream_max_k - len(lv['s']['C']), len(lv['s']['C']))
+                        cand_idx = np.argsort(-lv['s']['C'])[:n_try]
+                        hard_tr = np.argmax(t_tr, axis=1)
+                        s_cand = {k: v.copy() for k, v in lv['s'].items()}
+                        Ng_cand = lv['Ng'].copy()
+                        Nv_cand = None if lv['Nv'] is None else lv['Nv'].copy()
+                        ex_s = {k: [] for k in s_cand}; ex_Ng = []; ex_Nv = []
+                        for ci in cand_idx:
+                            rows_ci = np.flatnonzero(hard_tr == ci)
+                            if len(rows_ci) < 48:
+                                continue
+                            z_sub = cur_z[rows_ci]
+                            ax = int(np.argmax(z_sub.var(0)))
+                            med = float(np.median(z_sub[:, ax]))
+                            left = rows_ci[z_sub[:, ax] <= med]
+                            right = rows_ci[z_sub[:, ax] > med]
+                            if len(left) < 12 or len(right) < 12:
+                                continue
+                            f_l = len(left) / float(len(left) + len(right)); f_r = 1. - f_l
+                            mu_l, mu_r = cur_z[left].mean(0), cur_z[right].mean(0)
+                            mu_m = f_l * mu_l + f_r * mu_r
+                            c_p = s_cand['C'][ci]; u_p = s_cand['U'][ci].copy()
+                            q_p = s_cand['Q'][ci].copy(); pv_p = s_cand['PV'][ci].copy()
+                            c_a, c_b = c_p * f_l, c_p * f_r
+                            u_a = c_a * (u_p / max(c_p, 1e-12) + (mu_l - mu_m)); u_b = u_p - u_a
+                            s_cand['C'][ci] = c_a; s_cand['U'][ci] = u_a
+                            s_cand['Q'][ci] = np.maximum(q_p * f_l, u_a * u_a / max(c_a, 1e-12))
+                            s_cand['PV'][ci] = pv_p * f_l
+                            ex_s['C'].append(c_b); ex_s['U'].append(u_b)
+                            ex_s['Q'].append(np.maximum(q_p - s_cand['Q'][ci], u_b * u_b / max(c_b, 1e-12)))
+                            ex_s['PV'].append(pv_p * f_r)
+
+                            gl = np.bincount(g_tr[left], minlength=self._stream_n_groups).astype(np.float32)
+                            gr = np.bincount(g_tr[right], minlength=self._stream_n_groups).astype(np.float32)
+                            rg = (gl + np.float32(2. * f_l)) / (gl + gr + np.float32(2.))
+                            ng_p = Ng_cand[ci].copy(); Ng_cand[ci] = ng_p * rg; ex_Ng.append(ng_p - Ng_cand[ci])
+
+                            if Nv_cand is not None:
+                                vl = np.bincount(y_codes[left], minlength=V).astype(np.float32)
+                                vr = np.bincount(y_codes[right], minlength=V).astype(np.float32)
+                                rv = (vl + np.float32(2. * f_l)) / (vl + vr + np.float32(2.))
+                                nv_p = Nv_cand[ci].copy(); Nv_cand[ci] = nv_p * rv; ex_Nv.append(nv_p - Nv_cand[ci])
+
+                        if ex_Ng:
+                            for key in s_cand:
+                                s_cand[key] = np.concatenate([s_cand[key], np.asarray(ex_s[key])])
+                            Ng_cand = np.vstack([Ng_cand, np.asarray(ex_Ng)])
+                            if Nv_cand is not None:
+                                Nv_cand = np.vstack([Nv_cand, np.asarray(ex_Nv)])
+                            cand_lv = dict(s=s_cand, Ng=Ng_cand, Nv=Nv_cand, gk=lv['gk'], tk=lv['tk'],
+                                           inv_scale=lv['inv_scale'], eta=lv['eta'])
+                            t_ca, _, _ = self._stream_route_level(s_cand, cur_zc, self._stream_w_obs)
+                            _, pva, _, _ = self._stream_calibrate_level(
+                                cand_lv, t_ca, yc, gc, pv_c, pg_c, y_cum_c, is_first=is_first, fast=True
+                            )
+                            diff = np.log(np.maximum(pva, 1e-300)) - lpb
+                            se = float(diff.std(ddof=1) / np.sqrt(max(len(diff) - 1, 1)))
+                            if float(diff.mean()) > se:
+                                added_now = len(ex_Ng)
+                                lv.update(cand_lv)
+                                self._stream_level_plan_drop(lv)
+                                split_added += added_now
+                                lpb = np.log(np.maximum(pva, 1e-300))
+
+                    # 2. Redundancy generalization by reader_cost when two concepts nearly coincide
+                    k_cur = len(lv['s']['C'])
+                    if k_cur > 4:
+                        mu_all = lv['s']['U'] / np.maximum(lv['s']['C'][:, None], 1e-12)
+                        nrm = np.maximum(np.linalg.norm(mu_all, axis=1, keepdims=True), 1e-9)
+                        cos = (mu_all / nrm) @ (mu_all / nrm).T
+                        np.fill_diagonal(cos, -1.)
+                        iu, ju = np.where(np.triu(cos > .988, 1))
+                        if len(iu):
+                            s_m = {k: v.copy() for k, v in lv['s'].items()}
+                            Ng_m = lv['Ng'].copy()
+                            Nv_m = None if lv['Nv'] is None else lv['Nv'].copy()
+                            keep = np.ones(k_cur, bool); used = np.zeros(k_cur, bool); n_m = 0
+                            for a, b in zip(iu, ju):
+                                a, b = int(a), int(b)
+                                if not used[a] and not used[b]:
+                                    used[a] = used[b] = True
+                                    for key in s_m:
+                                        s_m[key][a] += s_m[key][b]
+                                    Ng_m[a] += Ng_m[b]
+                                    if Nv_m is not None:
+                                        Nv_m[a] += Nv_m[b]
+                                    keep[b] = False; n_m += 1
+                            if n_m > 0 and keep.sum() >= 2:
+                                s_m = {k: v[keep] for k, v in s_m.items()}
+                                Ng_m = Ng_m[keep]
+                                if Nv_m is not None:
+                                    Nv_m = Nv_m[keep]
+                                m_lv = dict(s=s_m, Ng=Ng_m, Nv=Nv_m, gk=lv['gk'], tk=lv['tk'],
+                                            inv_scale=lv['inv_scale'], eta=lv['eta'])
+                                t_cm, _, _ = self._stream_route_level(s_m, cur_zc, self._stream_w_obs)
+                                _, pvm, _, _ = self._stream_calibrate_level(
+                                    m_lv, t_cm, yc, gc, pv_c, pg_c, y_cum_c, is_first=is_first, fast=True
+                                )
+                                diff_m = np.log(np.maximum(pvm, 1e-300)) - lpb
+                                se_m = float(diff_m.std(ddof=1) / np.sqrt(max(len(diff_m) - 1, 1)))
+                                if float(diff_m.mean()) >= -.15 * se_m:
+                                    lv.update(m_lv)
+                                    self._stream_level_plan_drop(lv)
+                                    merged_removed += n_m
+
+                t_obs_tr, g_lv, v_lv = self._stream_route_level(lv['s'], cur_z, self._stream_w_obs)
+                t_obs_c, _, _ = self._stream_route_level(lv['s'], cur_zc, self._stream_w_obs)
+                pv_c, pg_c, y_cum_c = self._stream_level_probs(lv, t_obs_c, yc, gc, pv_c, pg_c, y_cum_c)
+                cur_z = cur_z - t_obs_tr @ g_lv
+                cur_pv = np.maximum(t_obs_tr @ v_lv, 1e-3)
+                cur_zc = cur_zc - t_obs_c @ g_lv
+
+            # 3. Incremental discovery of a deeper residual layer (Level L+1) when residuals still improve out-of-sample NLL
+            max_depth = min(int(self.max_levels), self._STREAM_MAX_DEPTH)
+            next_try = int(getattr(self, '_stream_next_layer_try', 0))
+            if allow_growth and len(self._stream_levels) < max_depth and len(cur_z) >= 512 and self.rows >= next_try:
+                _, work_new = self._stream_discover_level(
+                    cur_z, cur_pv, y_codes, g_tr, cur_zc, yc, gc, pv_c, pg_c, y_cum_c,
+                    is_first=False, bins=min(32, self._stream_max_k // 2),
+                    seed=self.seed + len(self._stream_levels) * 17 + int(self.rows % 997),
+                )
+                cooldown = min(180_000, max(len(cur_z) * 2, 4096))
+                if work_new is not None and work_new['k'] > 1:
+                    tn_tr, _, _ = self._stream_route_level(work_new['statistics'], cur_z, self._stream_w_train)
+                    sn = dict(C=tn_tr.sum(0), U=tn_tr.T @ cur_z, Q=tn_tr.T @ (cur_z * cur_z), PV=tn_tr.T @ cur_pv)
+                    Ngn = self._accum_cat_matrix(tn_tr, g_tr, len(sn['C']), self._stream_n_groups)
+                    Nvn = self._accum_cat_matrix(tn_tr, y_codes, len(sn['C']), V)
+                    lvn = dict(s=sn, Ng=Ngn, Nv=Nvn, gk=4., tk=64., inv_scale=1., eta=.5)
+                    tn_c, _, _ = self._stream_route_level(sn, cur_zc, self._stream_w_obs)
+                    _, pvn_c, _, _ = self._stream_calibrate_level(
+                        lvn, tn_c, yc, gc, pv_c, pg_c, y_cum_c, is_first=False, fast=False
+                    )
+                    diff_l = np.log(np.maximum(pvn_c, 1e-300)) - np.log(np.maximum(pv_c, 1e-300))
+                    se_l = float(diff_l.std(ddof=1) / np.sqrt(max(len(diff_l) - 1, 1)))
+                    if float(diff_l.mean()) > se_l + 5e-4:
+                        self._stream_levels.append(lvn)
+                        layer_added = True
+                        self._stream_layer_misses = 0
+                        self._stream_next_layer_try = self.rows + cooldown
+                    else:
+                        misses = int(getattr(self, '_stream_layer_misses', 0)) + 1
+                        self._stream_layer_misses = misses
+                        self._stream_next_layer_try = self.rows + min(600_000, cooldown * misses)
+                else:
+                    misses = int(getattr(self, '_stream_layer_misses', 0)) + 1
+                    self._stream_layer_misses = misses
+                    self._stream_next_layer_try = self.rows + min(600_000, cooldown * misses)
+
+            self._stream_update_discrete_tables(discrete_keys, y_codes, discrete_caps)
+            cal_nll = self._stream_calibrate_all(cal)
+            if prev_cal_nll is not None and cal_nll > prev_cal_nll + 1e-5:
+                self._stream_restore_readout(prev_snap)
+                cal_nll = self._stream_calibrate_all(cal)
+                layer_added = len(self._stream_levels) > len(prev_snap['levels'])
+            self._stream_last_cal_nll = cal_nll
+            self._stream_refresh_graph(cal['X'])
+
+            if layer_added or split_added or merged_removed:
+                if layer_added:
+                    ev = dict(
+                        tokens=int(self.rows),
+                        choice='strato',
+                        layer=len(self._stream_levels),
+                        dim=int(self._stream_dx),
+                        concepts=[int(len(lv['s']['C'])) for lv in self._stream_levels],
+                        reference_nll=prev_cal_nll,
+                        held_out=cal_nll,
+                    )
+                else:
+                    parts = []
+                    if split_added:
+                        parts.append(f'+{split_added} concetti')
+                    if merged_removed:
+                        parts.append(f'-{merged_removed} fusi')
+                    ev = dict(
+                        tokens=int(self.rows),
+                        choice='concetti' if (split_added and not merged_removed) else ' · '.join(parts),
+                        layer=len(self._stream_levels),
+                        split_count=split_added,
+                        dim=int(self._stream_dx),
+                        concepts=[int(len(lv['s']['C'])) for lv in self._stream_levels],
+                        reference_nll=prev_cal_nll,
+                        held_out=cal_nll,
+                    )
+                self.stream_events.append(ev)
+                self.stream_events = self.stream_events[-24:]
+        finally:
+            self.report = old_rep
+        return self
+
+    def _stream_eval_cal_nll(self, cal):
+        p = self.streaming_target_probs(
+            cal['X'], cal['y'], discrete_keys=cal.get('discrete_keys') or (), ep_stats=cal.get('ep')
+        )
+        return float(-np.log(np.maximum(p, 1e-300)).mean())
+
+    @classmethod
+    def _stream_blend_graph(cls, p_chain, p_graph, retained):
+        """Convex blend that keeps at least ``_STREAM_GRAPH_FLOOR`` of the graph distribution.
+
+        ``retained`` is the share ``prod_i w_i / (m_i + w_i)`` of the graph prior that survives the
+        conditional chain. When it falls under the floor the chain is blended with the graph itself:
+        the external tables refine the graph instead of replacing it, and every stage remains a convex
+        combination of distributions on the simplex.
+        """
+        floor = float(cls._STREAM_GRAPH_FLOOR)
+        if floor <= 0.:
+            return p_chain
+        lam = np.clip((floor - retained) / np.maximum(1. - retained, 1e-12), 0., 1.)
+        return (1. - lam) * p_chain + lam * p_graph
+
+    def streaming_target_probs(self, X, y_codes, *, discrete_keys=(), ep_stats=None):
+        """Exact target probabilities along the ConceptModel residual hierarchy + ConditionalReading chain."""
+        y_codes = np.asarray(y_codes, np.int64)
+        if not len(y_codes):
+            return np.zeros(0, np.float64)
+        if not getattr(self, '_stream_levels', None):
+            return np.full(len(y_codes), 1. / max(getattr(self, '_stream_vocab', 2), 2), np.float64)
+        cur_z = self._stream_std_xy(X, None)
+        g_codes = self._stream_groups[y_codes]
+        pv = self._stream_pi[y_codes].copy()
+        pg = self._stream_pi_g[g_codes].copy()
+        y_cum = np.zeros((len(y_codes), self._stream_dy), np.float64)
+        for lv in self._stream_levels:
+            t_obs, g_lv, _ = self._stream_route_cached(lv, cur_z)
+            pv, pg, y_cum = self._stream_level_probs(lv, t_obs, y_codes, g_codes, pv, pg, y_cum)
+            cur_z = cur_z - t_obs @ g_lv
+
+        graph_p = pv
+        retained = np.ones(len(y_codes), np.float64)
+        for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
+            if np.isfinite(kw) and idx < len(discrete_keys) and len(tab.keys):
+                m_s, n_s, d_s = tab.lookup(np.asarray(discrete_keys[idx], np.uint64), y_codes)
+                w_s = float(kw) * np.maximum(d_s, 1.)
+                retained = retained * (w_s / np.maximum(m_s + w_s, 1e-12))
+                pv = categorical_reading(n_s, m_s, d_s, pv, kw, np)
+        if ep_stats is not None and np.isfinite(self._stream_ep_kappa):
+            m_e, n_e, d_e = ep_stats
+            w_e = float(self._stream_ep_kappa) * np.maximum(d_e, 1.)
+            retained = retained * (w_e / np.maximum(m_e + w_e, 1e-12))
+            pv = categorical_reading(n_e, m_e, d_e, pv, self._stream_ep_kappa, np)
+        pv = self._stream_blend_graph(pv, graph_p, retained)
+        return np.maximum(pv, 1e-300)
+
+    def _stream_full_within_group(self, y_sem_1d, scale):
+        if scale <= 0. or self._stream_unit_emb is None:
+            return self._stream_group_pu
+        logits_1d = self._stream_unit_emb @ (y_sem_1d * float(scale))
+        logits_1d += self._stream_group_log_pu
+        ls = logits_1d[self._stream_grp_order]
+        g_max = np.full(self._stream_n_groups, -np.inf, np.float64)
+        g_max[self._stream_grp_nonempty] = np.maximum.reduceat(ls, self._stream_grp_cuts)
+        ex = np.exp(logits_1d - g_max[self._stream_groups])
+        g_sum = np.zeros(self._stream_n_groups, np.float64)
+        g_sum[self._stream_grp_nonempty] = np.add.reduceat(ex[self._stream_grp_order], self._stream_grp_cuts)
+        ex /= np.maximum(g_sum[self._stream_groups], 1e-300)
+        return ex
+
+    def streaming_distribution(self, x_row, *, discrete_keys=(), ep_followers=None, ep_count=0., ep_distinct=0.,
+                               temperature=1., return_walk=False):
+        """Full-vocabulary probability distribution at a single streaming row, numerically identical to ``streaming_target_probs``."""
+        V = getattr(self, '_stream_vocab', 2)
+        if not getattr(self, '_stream_levels', None):
+            p = np.full(V, 1. / max(V, 1), np.float64)
+            return (p, []) if return_walk else p
+
+        dx = self._stream_dx
+        cur_z = self._stream_std_xy(np.asarray(x_row, np.float64).reshape(1, -1), None)
+        pv = self._stream_pi.copy()
+        pg = self._stream_pi_g.copy()
+        y_cum = np.zeros(self._stream_dy, np.float64)
+        walk = []
+
+        for place, lv in enumerate(self._stream_levels):
+            t_obs, g_lv, _ = self._stream_route_cached(lv, cur_z)
+            t1 = t_obs[0]
+            plan = self._stream_level_plan(lv)
+            y_cum = y_cum + (t1 @ plan['gy_std']) * self._stream_std[dx:]
+            y_sem = y_cum + self._stream_mean[dx:]
+
+            Nv = lv['Nv']
+            pg = np.maximum(t1 @ plan['Ng_norm'] + float(t1 @ plan['wg_norm']) * pg, 1e-300)
+
+            eta = lv['eta']
+            if eta > 0.:
+                q_in = self._stream_full_within_group(y_sem, lv['inv_scale'])
+                p_cont = np.maximum(pg[self._stream_groups] * q_in, 1e-300)
+                p_base = p_cont if eta >= 1. else ((1. - eta) * pv + eta * p_cont)
+            else:
+                p_base = pv
+
+            if Nv is not None:
+                carry = float(t1 @ plan['wv_norm'])
+                keep = t1 > t1.max() * 1e-12        # a row dropped here moves a probability by at most t1[k]
+                if int(keep.sum()) < len(t1):
+                    own = (t1[keep] * plan['inv_denv'][keep]).astype(np.float32) @ Nv[keep]
+                else:
+                    own = (t1 * plan['inv_denv']).astype(np.float32) @ Nv
+                pv = np.maximum(own.astype(np.float64) + carry * p_base, 1e-300)
+            else:
+                pv = np.maximum(p_base, 1e-300)
+
+            if return_walk:
+                walk.append(dict(level=place + 1, t=t1.copy(), dist=pv.copy()))
+            cur_z = cur_z - t_obs @ g_lv
+
+        graph_p = pv.copy()
+        retained = 1.0
+        for idx, (tab, kw) in enumerate(zip(self._stream_tables, self._stream_cw)):
+            if np.isfinite(kw) and idx < len(discrete_keys) and len(tab.keys):
+                k_val = np.uint64(discrete_keys[idx])
+                if k_val != 0:
+                    pos = int(tab.find(np.array([k_val], np.uint64))[0])
+                    if pos >= 0:
+                        t_ids, cnts = tab.followers(pos)
+                        w = kw * max(float(tab.D[pos]), 1.)
+                        den = float(tab.C[pos]) + w
+                        retained *= w / den
+                        pv = pv * (w / den)
+                        pv[t_ids] += cnts.astype(np.float64) / den
+
+        if ep_followers and ep_count > 0. and np.isfinite(self._stream_ep_kappa):
+            w_ep = self._stream_ep_kappa * max(float(ep_distinct), 1.)
+            den_ep = float(ep_count) + w_ep
+            retained *= w_ep / den_ep
+            pv = pv * (w_ep / den_ep)
+            f_idx = np.fromiter(ep_followers.keys(), dtype=np.int64, count=len(ep_followers))
+            f_cnt = np.fromiter(ep_followers.values(), dtype=np.float64, count=len(ep_followers))
+            np.add.at(pv, f_idx, f_cnt / den_ep)
+
+        pv = self._stream_blend_graph(pv, graph_p, retained)
+        pv = np.maximum(pv, 1e-300)
+        pv /= pv.sum()
+
+        temp = float(temperature or 1.)
+        if abs(temp - 1.) > 1e-6:
+            lp = np.log(pv) / max(temp, 1e-4)
+            lp -= lp.max()
+            pv = np.exp(lp)
+            pv /= pv.sum()
+        return (pv, walk) if return_walk else pv
 
 
 ConceptMixture = ConceptModel                                   # earlier name

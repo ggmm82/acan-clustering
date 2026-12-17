@@ -209,6 +209,20 @@ b,?,no
         self.assertEqual(list(figure.data[0].y), [6.0, 5.92, 5.86, 5.81, 5.78])
         self.assertNotIn('gara', figure.layout.title.text.lower())
 
+    def test_legacy_dict_trace_is_normalized_and_charted(self):
+        from acan.vis.generative import _normalize_trace, inside_figure
+
+        # Older tabular jobs stored {'tokens', 'nll'} dicts, which crashed the chart callbacks.
+        job = dict(config=dict(architecture='tabular-next', tabular_step_rows=200_000), progress={})
+        trace = [dict(tokens=0, nll=10.37), dict(tokens=200_000, nll=8.1),
+                 dict(tokens=300_000, nll=8.0), dict(tokens=400_000, nll=7.9), [2.0, 7.9]]
+        cleaned = _normalize_trace(trace, job=job)
+        self.assertEqual(cleaned[:4], [[0.0, 10.37], [1.0, 8.1], [1.5, 8.0], [2.0, 7.9]])
+        self.assertTrue(all(isinstance(p, list) and len(p) == 2 for p in cleaned))
+        figure = inside_figure(trace, job=job)
+        self.assertIsNotNone(figure)
+        self.assertEqual(list(figure.data[0].y)[-1], 7.9)
+
     def test_lm_chart_explains_baseline_and_repeated_validation(self):
         job = dict(id='job', progress=dict(step=12, tokens_trained=12288, baseline_nll=4.683,
                    validation_nll=6.62, network_trace=[[11.05, 6.64], [12.0, 6.62]]),
@@ -315,7 +329,7 @@ b,?,no
             dict(checkpoint='best-saved',max_batches=1,context_lengths=[128,1024],new_tokens=4))
         self.assertEqual(result['lm-evaluation-id']['data'],'evaluation')
 
-    def test_manual_lm_creation_makes_the_concept_network(self):
+    def test_manual_lm_creation_makes_the_tabular_model(self):
         from unittest.mock import patch
         states=[('lm-workspace','data','a'*64),('lm-job','value',None),('lm-corpus','value','corpus'),
             ('lm-name','value','experiment'),('lm-steps','value',20),('lm-length','value',64),('lm-save','value',5),
@@ -324,7 +338,8 @@ b,?,no
             result=self.invoke('..lm-active-job.data',[('lm-start','n_clicks',1),('lm-pause','n_clicks',0),('lm-resume','n_clicks',0)],states)
         options=backend.call_args_list[0].args[3]
         self.assertEqual(options['protocol'],'controlled-v1')
-        self.assertEqual((options['architecture'],options['routing_profile']),('concepts','concept-pairs-v1'))
+        self.assertEqual((options['architecture'],options['routing_profile']),('tabular-next','concept-pairs-v1'))
+        self.assertEqual((options['tabular_context'], options['tabular_start_dim'], options['tabular_feature_segments']), (1_048_576, 32, 32))
         self.assertEqual((options['sequence_length'],options['save_steps'],options['validation_batches']),(64,5,32))
         self.assertEqual(result['lm-active-job']['data'],'new-job')
 

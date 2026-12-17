@@ -32,7 +32,7 @@ def verify(directory, expected=None):
     for name, checksum in manifest['sha256'].items():
         if Path(name).name != name or digest_file(directory / name) != checksum:
             raise ValueError('Checkpoint corrotto o incompleto: ' + name)
-    if set(manifest['sha256']) != {'trainables.safetensors', 'optimizer.pt', 'state.json', 'rng.pt'}:
+    if set(manifest['sha256']) not in ({'trainables.safetensors', 'optimizer.pt', 'state.json', 'rng.pt'}, {'model.pkl', 'state.json'}):
         raise ValueError('Elenco file checkpoint non valido.')
     return manifest
 
