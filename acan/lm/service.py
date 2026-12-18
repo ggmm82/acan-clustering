@@ -229,6 +229,78 @@ def create_app(root=None, token=None):
         store.delete(identifier, request.workspace)
         return jsonify(deleted=identifier)
 
+    def directory_bytes(directory):
+        return sum(item.stat().st_size for item in directory.rglob('*') if item.is_file()) if directory.exists() else 0
+
+    @app.get('/storage')
+    def storage():
+        """What the workspace holds on disk: free space, every project's weight and its copies."""
+        import shutil
+        disk = shutil.disk_usage(store.root)
+        jobs = []
+        for job in store.jobs(request.workspace):
+            folder = store.directory('jobs', job['id'])
+            root = folder / 'checkpoints'
+            kinds = {kind: [path for path in root.glob(kind+'-*')] if root.exists() else []
+                     for kind in ('step', 'milestone', 'best')}
+            progress = job.get('progress') or {}
+            jobs.append(dict(id=job['id'], name=job['config'].get('name'), status=job['status'],
+                             step=progress.get('step'), validation_nll=progress.get('validation_nll'),
+                             bytes=directory_bytes(folder),
+                             checkpoints={kind: dict(count=len(paths), bytes=sum(directory_bytes(path) for path in paths))
+                                          for kind, paths in kinds.items()}))
+        corpora = sum(directory_bytes(store.directory('corpora', corpus['id']))
+                      for corpus in store.corpora(request.workspace))
+        return jsonify(disk_free=disk.free, disk_total=disk.total, jobs=jobs, corpora_bytes=corpora,
+                       jobs_bytes=sum(item['bytes'] for item in jobs))
+
+    @app.post('/jobs/<identifier>/prune')
+    def prune_job(identifier):
+        """Keep the best copy and the newest ones: the others give their space back."""
+        from .retention import prune
+        job = store.job(identifier, request.workspace)
+        if job['status'] in ACTIVE:
+            raise ValueError('Metti in pausa il progetto prima di ripulirne le copie vecchie.')
+        body = request.get_json(silent=True) or {}
+        result = prune(store.directory('jobs', identifier) / 'checkpoints', keep=body.get('keep', 1),
+                       milestones=bool(body.get('milestones', False)), current=job.get('checkpoint'))
+        return jsonify(id=identifier, **result)
+
+    @app.post('/storage/prune')
+    def prune_storage():
+        """The same for several projects at once: a paused or finished project gives its old copies back."""
+        from .retention import prune
+        body = request.get_json(silent=True) or {}
+        wanted = body.get('job_ids')
+        chosen = None if wanted is None else set(wanted)
+        pruned, skipped, freed = [], [], 0
+        for job in store.jobs(request.workspace):
+            if chosen is not None and job['id'] not in chosen:
+                continue
+            if job['status'] in ACTIVE:
+                skipped.append(job['id'])
+                continue
+            result = prune(store.directory('jobs', job['id']) / 'checkpoints', keep=body.get('keep', 1),
+                           milestones=bool(body.get('milestones', False)), current=job.get('checkpoint'))
+            freed += result['bytes']
+            pruned.append(dict(id=job['id'], bytes=result['bytes'], removed=len(result['removed'])))
+        return jsonify(pruned=pruned, skipped=skipped, bytes=freed)
+
+    @app.post('/storage/delete')
+    def delete_storage():
+        """Several projects at once: each goes with its checkpoints, never one at work."""
+        body = request.get_json(silent=True) or {}
+        deleted, skipped, freed = [], [], 0
+        for identifier in body.get('job_ids') or []:
+            job = store.job(identifier, request.workspace)
+            if job['status'] in ACTIVE:
+                skipped.append(identifier)
+                continue
+            freed += directory_bytes(store.directory('jobs', identifier))
+            store.delete(identifier, request.workspace)
+            deleted.append(identifier)
+        return jsonify(deleted=deleted, skipped=skipped, bytes=freed)
+
     @app.get('/jobs/<identifier>/evaluations')
     def job_evaluations(identifier):
         return jsonify(store.evaluations(identifier, request.workspace))
