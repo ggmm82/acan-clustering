@@ -117,10 +117,10 @@ class ConceptModel:
     merge_cosine = 0.988                                        # two centres this aligned are proposed for union
     growth_candidates = 2                                       # unions tried per block
     growth_splits = 8                                           # divisions accepted per block
-    growth_cuts = 3                                             # cuts on a key bucket tried per concept
+    growth_cuts = 4                                             # cuts on a key name tried per concept
     growth_trials = 24                                          # divisions judged per block
     calibration_rows = 2048                                     # held-out rows that judge a proposed structure
-    seed_cap = 1400                                             # ceiling on the concepts born from the symbol keys
+    calibration_pool = 16384                                    # held-out rows a cut on one name is judged on
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
                  judged_rows=2000, merge_fraction=.05, em_steps=3, restarts=1, restart_rows=5000,
@@ -139,7 +139,7 @@ class ConceptModel:
         self.kappa, self.seed, self.judged_rows = kappa, seed, judged_rows
         self.merge_fraction, self.em_steps = merge_fraction, em_steps
         self.restarts, self.restart_rows = restarts, restart_rows
-        self.key_symbols = {}                                    # symbols that already have a concept of their own
+        self.key_groups = []                                     # columns whose values together name a symbol
 
     # ---- nodes: additive statistics --------------------------------------------
     def _blocks(self):
@@ -932,30 +932,64 @@ class ConceptModel:
             parents = np.delete(parents, drop, axis=1)
         return parents
 
-    def _key_cuts(self, here, onehot):
-        """Rows of a concept divided along the buckets of the categorical columns (the symbol keys).
+    def _group_ids(self, onehot):
+        """The name each row carries in every group of key columns: which symbol came last, which pair.
 
-        The bucket columns say which symbol came last: a cut along one of them turns a region of
-        the table into a concept for a lexical context, which can then keep its own counts of the
-        next symbol. Only cuts that leave at least eight rows on each side are proposed, the most
-        frequent buckets first, at most ``growth_cuts`` per concept.
+        The key columns of a group are the digits of the symbol, high radix: their bucket values
+        together name it exactly, with no loss (three columns of 32 values hold 32768 symbols).
+        The composite index is the mixed radix number of those values, so two rows share it when
+        and only when they name the same symbol. ``-1`` where a column is missing.
+        """
+        ids = []
+        for group in getattr(self, 'key_groups', None) or ():
+            value, present = None, np.ones(onehot.shape[0], bool)
+            for name in group:
+                if name not in self.encoder.categorical:
+                    continue
+                block = self.encoder.block(name)
+                if block.stop > onehot.shape[1]:
+                    continue
+                observed = onehot[:, block]
+                code = observed.argmax(1) if observed.shape[1] else np.zeros(len(observed), int)
+                value = code if value is None else value*max(observed.shape[1], 1)+code
+                present = present & (observed.sum(1) > 0)
+            if value is not None:
+                ids.append(np.where(present, value, -1))
+        return ids
+
+    def _value_cuts(self, here, onehot, groups):
+        """Rows of a concept divided along the names its key columns carry: one symbol, one pair.
+
+        The keys name the previous symbols exactly (``_group_ids``). A cut separates the rows of one
+        frequent name from the others: a region of the table becomes a concept for that lexical
+        context, which then keeps its own counts of the next symbol. Only cuts that leave at least
+        eight rows on each side are proposed, the most frequent names of every group first, at most
+        ``growth_cuts`` per concept. Each proposal carries the group and the name, so the cut can be
+        judged on the held-out rows of that very name.
         """
         cuts = []
         if not len(here):
             return cuts
-        for block in self._blocks():
-            if block.stop > onehot.shape[1]:
-                continue
-            codes = onehot[here][:, block].argmax(1)
-            values, frequency = np.unique(codes, return_counts=True)
-            for value in values[np.argsort(-frequency)]:
-                inside = codes == value
+        ranked = []
+        for index, value_all in enumerate(groups):
+            names = value_all[here]
+            names = names[names >= 0]
+            tokens, frequency = np.unique(names, return_counts=True)
+            ranked.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
+        turn = 0
+        while any(turn < len(item) for item in ranked):
+            for item in ranked:                                  # one name per group, most frequent first
+                if turn >= len(item):
+                    continue
+                value, index = item[turn]
+                inside = groups[index][here] == value
                 left, right = here[inside], here[~inside]
                 if len(left) < 8 or len(right) < 8:
                     continue
-                cuts.append((left, right))
+                cuts.append((left, right, index, value))
                 if len(cuts) >= self.growth_cuts:
                     return cuts
+            turn += 1
         return cuts
 
     def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None, block_targets=None):
@@ -969,10 +1003,10 @@ class ConceptModel:
         label of an observed target and its values for the calibration rows — the proposals are
         judged on the log-likelihood of what the model is for, those target values, splits rank
         the concepts that read their own targets worst, and every candidate carries its own head
-        and parents so the comparison is exact. A concept is first cut along the buckets of the
-        categorical columns (the symbol keys), which is how a region becomes a lexical context;
-        only when none of those cuts earns its standard error does it fall back to the geometric
-        median.
+        and parents so the comparison is exact. A concept is first cut along the names its key
+        columns carry (``_value_cuts``), judged on the held-out rows of that very name: this is how a
+        region becomes a lexical context; only when none of those cuts earns its standard error
+        does it fall back to the geometric median.
         """
         cal = self._seen(self.encoder.transform(calibration))[0]
         rows = np.arange(len(cal[0]))
@@ -980,12 +1014,13 @@ class ConceptModel:
             return statistics
         if len(rows) > self.calibration_rows:
             rows = rows[np.unique(np.linspace(0, len(rows) - 1, self.calibration_rows).round().astype(int))]
-        head, targets = None, None
+        head, targets, values_all = None, None, None
         if judged is not None:
             candidate = getattr(self, 'observed_targets', {}).get(judged[0])
             values = np.asarray(judged[1], np.int64)
             if candidate is not None and 'counts' in candidate and len(values) == len(cal[0]):
-                head, targets = candidate, values[rows]
+                head, values_all, targets = candidate, values, values[rows]
+        cal_groups = self._group_ids(cal[2]) if head is not None else []
         block_values = None
         if head is not None and block_targets is not None:
             block_values = np.asarray(block_targets, np.int64).reshape(-1)
@@ -1028,7 +1063,7 @@ class ConceptModel:
                 self._parents_grow('append', None, column=column)
                 self._head_append(1)
 
-        def split_attempt(ci, left, right):
+        def split_attempt(ci, left, right, focus=None):
             nonlocal statistics, base, target_base
             if len(left) < 8 or len(right) < 8:
                 return False
@@ -1042,17 +1077,24 @@ class ConceptModel:
                 cand_head = self._head_candidate(head, 'split', ci, fraction=fraction,
                                                   extra=(block_counts(left), block_counts(right)))
                 cand_parents = self._candidate_parents('split', ci)
-                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
-                gain = score - target_base
+                if focus is None:
+                    score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
+                    gain = score - target_base
+                else:                                            # judged where the cut changes the reading
+                    before = self._head_score(statistics, cal, weights, head, values_all[focus], focus)
+                    score = self._head_score(cand, cal, weights, cand_head, values_all[focus], focus, parents=cand_parents)
+                    gain = score - before
             if not self._paired_accepts(gain):
                 return False
             statistics = cand
-            if head is None:
-                base = self._score(statistics, cal, weights, rows)
-            else:
-                target_base = score
             self._parents_grow('split', ci)
             self._head_split(ci, fraction)
+            if head is None:
+                base = self._score(statistics, cal, weights, rows)
+            elif focus is None:
+                target_base = score
+            else:
+                target_base = self._head_score(statistics, cal, weights, head, targets, rows)
             return True
 
         # 2. Split: the concepts whose block rows disagree most with their own variance (or, with a
@@ -1078,6 +1120,7 @@ class ConceptModel:
                 for ci in np.flatnonzero(counts >= self.split_rows):
                     priority[ci] = -float(reading[ci])
         tried, accepted = 0, 0
+        groups = self._group_ids(onehot)
         for ci in np.argsort(-priority):
             if accepted >= self.growth_splits or tried >= self.growth_trials or not np.isfinite(priority[ci]):
                 break
@@ -1085,11 +1128,16 @@ class ConceptModel:
                 continue
             here = np.flatnonzero(hard == ci)
             cut = False
-            for left, right in self._key_cuts(here, onehot):
+            for left, right, group, value in self._value_cuts(here, onehot, groups):
                 if len(statistics['C']) >= self.max_concepts or tried >= self.growth_trials:
                     break
                 tried += 1
-                if split_attempt(ci, left, right):
+                focus = None
+                if head is not None:
+                    focus = np.flatnonzero(cal_groups[group] == value) if group < len(cal_groups) else np.zeros(0, int)
+                    if len(focus) < 8:                           # no held-out rows of that name: no evidence
+                        continue
+                if split_attempt(ci, left, right, focus=focus):
                     accepted += 1
                     cut = True
                     break
@@ -1582,98 +1630,6 @@ class ConceptModel:
         if best != current and self._paired_accepts(scores[best] - scores[current], tolerance):
             head['kappa'], head['graph'] = best
         head['probability'] = self._head_read(head)
-        return self
-
-    def seed_keys(self, label, chunks, top=512, bits=5, least=32, names=None, skip=None):
-        """Give a concept to each of the most frequent symbols read from the key columns.
-
-        The key columns say which symbol came last. One concept per frequent symbol is what turns
-        those columns into memory: its statistics are the rows that follow that symbol, its parents
-        the concepts of the level above those rows belong to, and its head the counts of the symbol
-        that follows. The concepts enter with the laws of a birth — the mass of an average concept,
-        the head from the rows' own histogram — so the additive stream goes on refining them. It is
-        called at fit on the whole fit corpus and then on every block of the stream: a symbol gets a
-        concept the first time enough rows follow it, and ``key_symbols`` remembers it so the same
-        symbol never gets two. The room ends at ``seed_cap`` concepts, the cost of the dense head.
-        """
-        head = getattr(self, 'observed_targets', {}).get(label)
-        names = list(names) if names is not None else list(getattr(self.encoder, 'categorical', None) or ())
-        if head is None or 'counts' not in head or not names or int(top) < 1:
-            return self
-        chunks = list(chunks)
-        if not chunks:
-            return self
-        known = set(getattr(self, 'key_symbols', {}).get(label) or ()) if skip is None else set(skip)
-        mask = (1 << int(bits)) - 1
-
-        def symbols(frame):
-            code = np.zeros(len(frame), np.int64)
-            for j, name in enumerate(names):
-                code |= (frame[name].astype(np.int64).to_numpy() & mask) << (int(bits)*j)
-            return code
-        frequency = {}
-        for frame, values in chunks:
-            tokens, counts = np.unique(symbols(frame), return_counts=True)
-            for token, count in zip(tokens, counts):
-                frequency[int(token)] = frequency.get(int(token), 0) + int(count)
-        chosen = [token for token, count in sorted(frequency.items(), key=lambda item: (-item[1], item[0]))
-                  if count >= int(least) and int(token) not in known]
-        ceiling = min(int(self.max_concepts), int(getattr(self, 'seed_cap', self.max_concepts)))
-        room = max(ceiling - len(self.statistics['C']), 0)
-        chosen = chosen[:min(int(top), room)]
-        if not chosen:
-            return self
-        columns = {token: i for i, token in enumerate(chosen)}
-        width = head['counts'].shape[1]
-        parts = {token: [] for token in chosen}
-        above_parts = {token: [] for token in chosen}
-        counts = np.zeros((len(chosen), width))
-        weights = self._weights(0.)
-        for frame, values in chunks:
-            if not len(frame):
-                continue
-            data = self._seen(self.encoder.transform(frame))[0]
-            above = self._above_membership(data, weights)
-            code = symbols(frame)
-            values = np.asarray(values, np.int64)
-            for token, i in columns.items():
-                rows = np.flatnonzero(code == token)
-                if not len(rows):
-                    continue
-                parts[token].append(self._statistics(np.ones((len(rows), 1)), tuple(block[rows] for block in data)))
-                if above is not None:
-                    above_parts[token].append(above[rows])
-                np.add.at(counts[i], values[rows], 1.)
-        totals, factors = {}, {}
-        mean_mass = float(self.statistics['C'].mean())
-        for token in chosen:
-            total = parts[token][0]
-            for part in parts[token][1:]:
-                total = {key: value + part[key] for key, value in total.items()}
-            totals[token] = total
-            factors[token] = mean_mass / max(float(total['C'][0]), 1e-12)
-        statistics = {key: np.concatenate([value, np.concatenate([totals[token][key]*factors[token] for token in chosen])])
-                      for key, value in self.statistics.items()}
-        levels = getattr(self, 'levels', None) or ()
-        if len(levels) >= 2 and levels[-1].get('parents') is not None:
-            columns_parents = []
-            for token in chosen:
-                if above_parts[token]:
-                    share = np.concatenate(above_parts[token]).mean(0)
-                else:
-                    share = np.full(np.asarray(levels[-1]['parents']).shape[0], 1. / max(np.asarray(levels[-1]['parents']).shape[0], 1))
-                share = np.asarray(share, np.float64)
-                columns_parents.append(share / max(float(share.sum()), 1e-12))
-            levels[-1]['parents'] = np.concatenate([np.asarray(levels[-1]['parents'], np.float64),
-                                                    np.stack(columns_parents, axis=1)], axis=1)
-        self._set_statistics(statistics)
-        head['counts'] = np.vstack([head['counts'], counts])
-        head['mass'] = head['counts'].sum(1, keepdims=True)
-        head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
-        head['probability'] = self._head_read(head)
-        if not hasattr(self, 'key_symbols'):
-            self.key_symbols = {}
-        self.key_symbols[label] = known | set(chosen)
         return self
 
     def refine_category(self, label):

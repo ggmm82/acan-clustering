@@ -218,7 +218,7 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(len(pairs[0]), len(pairs[1]))
         t = cm.assignments(pairs[0])
         y = pairs[1]
-        head['kappa'] = 1024.0
+        head['kappa'], head['graph'] = 1024.0, True          # out of the grid and the wrong prior mode
         bad = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
         cm.select_target_kappa('y', [pairs])
         fixed = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
@@ -260,14 +260,34 @@ class SymbolKeysTest(unittest.TestCase):
         ).fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
         cls.ids = cls.docs[22]
 
-    def test_the_last_symbol_is_a_column_of_the_causal_table(self):
+    def test_the_last_symbols_are_columns_of_the_causal_table(self):
         model = self.model
-        self.assertEqual(model.model.encoder.categorical, ['key0', 'key1', 'key2'])
+        keys = ['key0', 'key1', 'key2', 'back0', 'back1', 'back2']
+        self.assertEqual(model.model.encoder.categorical, keys)
         frame = model._table(self.ids)
-        self.assertEqual(list(frame.columns), list(model._names) + ['key0', 'key1', 'key2'])
+        self.assertEqual(list(frame.columns), list(model._names) + keys)
         np.testing.assert_array_equal(frame['key0'].to_numpy().astype(int), self.ids[:-1] & 31)
         np.testing.assert_array_equal(frame['key1'].to_numpy().astype(int), (self.ids[:-1] >> 5) & 31)
+        # the symbol before it: the first row has none, the others carry the digits of ids[t-1]
+        self.assertNotEqual(frame['back0'].iloc[0], frame['back0'].iloc[0])          # missing: NaN
+        np.testing.assert_array_equal(frame['back0'].to_numpy()[1:].astype(int), self.ids[:-2] & 31)
+        np.testing.assert_array_equal(frame['back2'].to_numpy()[1:].astype(int), (self.ids[:-2] >> 10) & 31)
         self.assertEqual(model.model.statistics['N'].shape[1], model.model.encoder.width)
+
+    def test_the_keys_of_a_group_name_the_symbol_exactly(self):
+        model = self.model.model
+        frame = self.model._table(self.ids)
+        groups = model._group_ids(model.encoder.transform(frame)[2])
+        self.assertEqual(model.key_groups, [['key0', 'key1', 'key2'],
+                                            ['key0', 'key1', 'key2', 'back0', 'back1', 'back2']])
+        last = self.ids[:-1]
+        for i in range(len(last)):
+            for j in (0, 3, len(last) - 1):
+                self.assertEqual(groups[0][i] == groups[0][j], last[i] == last[j])
+        pairs = [(int(self.ids[t - 1]), int(self.ids[t])) if t else None for t in range(len(last))]
+        for i in range(1, len(last)):
+            for j in (1, 5, len(last) - 1):
+                self.assertEqual(groups[1][i] == groups[1][j], pairs[i] == pairs[j])
 
     def test_the_reading_and_the_cursor_use_the_same_table(self):
         distribution = self.model.distribution(self.ids[:16])
@@ -281,75 +301,57 @@ class SymbolKeysTest(unittest.TestCase):
             self.model.save(path)
             loaded = UnifiedTabularLM.load(path)
         self.assertEqual(loaded.symbol_keys, 3)
-        self.assertEqual(loaded.model.encoder.categorical, ['key0', 'key1', 'key2'])
+        self.assertEqual(loaded.model.encoder.categorical, ['key0', 'key1', 'key2', 'back0', 'back1', 'back2'])
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
 
-class SeedKeysTest(unittest.TestCase):
-    """The most frequent symbols get a concept of their own at fit: the keys become memory."""
+def make_symbol_corpus(seed=11, docs=60, length=48):
+    """A corpus where a symbol decides what follows: after 30 comes 31, after 31 comes 32."""
+    rng = np.random.default_rng(seed)
+    vocabulary = 48
 
-    vocab, docs = make_corpus()
+    def document():
+        ids = rng.choice(np.arange(4, 28), size=length).astype(np.int64)
+        for start in range(2, length - 3, 5):
+            ids[start:start + 3] = [30, 31, 32]
+        ids[0] = 1
+        ids[-1] = 0
+        return ids
+
+    return vocabulary, [document() for _ in range(docs)]
+
+
+class SymbolCutsTest(unittest.TestCase):
+    """The growth cuts a concept along a symbol name, judged on the held-out rows of that name."""
+
+    vocab, docs = make_symbol_corpus()
 
     @classmethod
     def setUpClass(cls):
-        kwargs = dict(embed_dim=12, max_concepts=64, seed=5, symbol_keys=3)
-        cls.plain = UnifiedTabularLM(cls.vocab, **kwargs).fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
-        cls.seeded = UnifiedTabularLM(cls.vocab, seed_keys=6, **kwargs).fit(cls.docs[:18],
-                                                                          calibration_sequences=cls.docs[18:22])
-        cls.ids = cls.docs[22]
+        cls.model = UnifiedTabularLM(cls.vocab, embed_dim=12, max_concepts=160, seed=5, symbol_keys=3)
+        cls.model.fit(cls.docs[:30], calibration_sequences=cls.docs[50:60])
+        cls.model.model.split_rows = 8                     # the blocks of the test are small
+        cls.model.model.growth_trials = 48
+        cls.ids = cls.docs[55]
 
-    def test_every_seeded_symbol_is_a_concept_of_the_working_level(self):
-        before, after = self.plain.concepts()[-1], self.seeded.concepts()[-1]
-        self.assertEqual(after - before, 6)
-        model = self.seeded.model
-        head = model.observed_targets['y']
-        self.assertEqual(head['counts'].shape[0], after)
-        self.assertEqual(head['shallow'][-1]['counts'].shape[0], model.levels[-2]['concepts'])
-        self.assertEqual(np.asarray(model.levels[-1]['parents']).shape, (model.levels[-2]['concepts'], after))
-        self.assertEqual(len(head['prior']), self.vocab)
-        self.assertAlmostEqual(float(head['probability'].sum(1).min()), 1.0, places=6)
+    def test_a_frequent_symbol_of_a_block_gets_a_concept_of_its_own(self):
+        before = self.model.concepts()[-1]
+        self.model.partial_fit(self.docs[30:55], calibration_sequences=self.docs[50:60])
+        self.assertGreater(self.model.concepts()[-1], before)
+        head = self.model.model.observed_targets['y']
+        self.assertEqual(head['counts'].shape[0], self.model.concepts()[-1])
+        self.assertAlmostEqual(float(head['probability'].sum(1).min()), 1.0, places=9)
+        self.assertLessEqual(self.model.concepts()[-1], 160)
 
-    def test_the_symbols_born_as_concepts_read_the_next_symbol_better(self):
-        plain = float(np.mean([-self.plain.logp(self.ids).mean()]))
-        seeded = float(np.mean([-self.seeded.logp(self.ids).mean()]))
-        self.assertTrue(np.isfinite(seeded))
-        self.assertLess(seeded, plain)
-
-    def test_a_seeded_model_saves_and_loads_the_same_reading(self):
-        expected = self.seeded.logp(self.ids)
+    def test_a_model_with_the_keys_saves_and_loads_its_groups(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'model.pkl'
-            self.seeded.save(path)
+            self.model.save(path)
             loaded = UnifiedTabularLM.load(path)
-        self.assertEqual(loaded.seed_keys, 6)
-        self.assertEqual(loaded.model.key_symbols['y'], set(self.seeded.model.key_symbols['y']))
-        np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
-
-    def test_the_symbols_of_a_new_block_get_a_concept_as_the_stream_runs(self):
-        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=96, seed=5, symbol_keys=3,
-                                 seed_keys=4, seed_step=8, seed_least=8)
-        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
-        before = model.concepts()[-1]
-        known = set(model.model.key_symbols['y'])
-        self.assertEqual(len(known), 4)
-        block = self.docs[14:18]
-        model.partial_fit(block, calibration_sequences=self.docs[18:22])
-        self.assertGreater(model.concepts()[-1], before)
-        self.assertTrue(known < set(model.model.key_symbols['y']))
-        for symbol in model.model.key_symbols['y']:
-            self.assertIsInstance(symbol, int)
-        self.assertLessEqual(model.concepts()[-1], 96)
-        # the same block sown twice: the second time no symbol gets a second concept
-        frames = [model._table(ids) for ids in block]
-        frame = model._pack(frames, [], False)
-        targets = np.concatenate([np.asarray(ids, np.int64)[1:] for ids in block])
-        model.model.seed_keys('y', [(frame, targets)], top=64, least=8, names=['key0', 'key1', 'key2'])
-        sown = len(model.model.key_symbols['y'])
-        rows = model.model.observed_targets['y']['counts'].shape[0]
-        model.model.seed_keys('y', [(frame, targets)], top=64, least=8, names=['key0', 'key1', 'key2'])
-        self.assertEqual(len(model.model.key_symbols['y']), sown)
-        self.assertEqual(model.model.observed_targets['y']['counts'].shape[0], rows)
+        self.assertEqual(loaded.model.key_groups, self.model.model.key_groups)
+        self.assertEqual(loaded.model.encoder.categorical, self.model.model.encoder.categorical)
+        np.testing.assert_allclose(loaded.logp(self.ids), self.model.logp(self.ids), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == '__main__':
