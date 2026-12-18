@@ -96,6 +96,7 @@ class TabularNextTokenModel:
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
         self.episodic = bool(episodic)                 # per-document cue memory of the encoder
+        self.segments = max(1, int(segments))           # phase of the position inside a segment
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
         self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbols
@@ -155,16 +156,24 @@ class TabularNextTokenModel:
         seen_norms = norms[counts > 2]
         med_norm = max(float(np.median(seen_norms)) if len(seen_norms) else float(np.median(norms)), 1e-6)
         e_y_table = (e_y.astype(np.float64) / norms * (2.5 * med_norm * np.tanh(norms / (2.5 * med_norm)))).astype(np.float32)
+        # The context aggregates (local lags, exponential traces, prefix mean) live in the dual
+        # basis of the target: the mean of E_y over the past is, by construction of the
+        # L^2(pi)-orthonormal basis, the projection of the follower profile the concept must read.
+        dual = np.asarray(e_y_table[:, :d_ctx], np.float64)
+        norms = np.maximum(np.linalg.norm(dual, axis=1, keepdims=True), 1e-6)
+        med = max(float(np.median(norms)), 1e-6)
+        e_dual = (dual / norms * np.tanh(norms / med)).astype(np.float32)
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
             target_embeddings=e_y_table,
-            context_embeddings=e_x,
+            context_embeddings=e_dual,
             salience=sal,
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=3,
             anchor_dim=min(16, d_ctx),
             eos=self.eos,
             episodic=self.episodic,
+            segments=self.segments,
         )
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.compact_feature_names)
@@ -350,7 +359,8 @@ class TabularNextTokenModel:
             categories = [f't{v}' for v in range(self.vocabulary)]
             held = next(self._frames(validation, with_targets=True))
             model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [held], hierarchical=True)
+                                      [held], hierarchical=True,
+                                      embeddings=self.causal_encoder.target_embeddings)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
@@ -760,6 +770,7 @@ class TabularNextTokenModel:
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits, key_groups=self._key_groups(),
+            segments=self.segments, semantic_weight=float(head.get('semantic_weight', 1.)),
             key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
         )
         levels = list(getattr(cm, 'levels', None) or ())
@@ -783,6 +794,8 @@ class TabularNextTokenModel:
         if 'counts' in head:
             tensors['head.counts'] = np.ascontiguousarray(head['counts'], np.float32)
             tensors['head.prior'] = np.ascontiguousarray(np.asarray(head['prior']).reshape(-1), np.float64)
+        if head.get('target_sum') is not None:
+            tensors['head.target_sum'] = np.ascontiguousarray(head['target_sum'], np.float32)
         for i, part in enumerate(shallow):
             tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
         for key in STAT_KEYS + ('N',):
@@ -838,7 +851,7 @@ class TabularNextTokenModel:
             ema_horizons=tuple(meta.get('ema_horizons') or cls.EMA_HORIZONS),
             max_local_order=int(meta.get('max_local_order', 3)),
             anchor_dim=int(meta.get('anchor_dim', 16)),
-            eos=obj.eos, episodic=bool(meta.get('episodic', False)),
+            eos=obj.eos, episodic=bool(meta.get('episodic', False)), segments=int(meta.get('segments', 32)),
         )
         obj.causal_encoder = enc
         obj.encoder = enc
@@ -893,6 +906,10 @@ class TabularNextTokenModel:
             head.update(counts=counts, mass=counts.sum(1, keepdims=True),
                         distinct=(counts > 1e-9).sum(1, keepdims=True),
                         prior=tensors['head.prior'].astype(np.float64))
+            if 'head.target_sum' in tensors:                 # the semantic base measure of the reading
+                head['target_sum'] = tensors['head.target_sum'].astype(np.float64)
+                head['embeddings'] = np.asarray(enc.target_embeddings, np.float64)
+                head['semantic_weight'] = float(meta.get('semantic_weight', 1.))
             parts = []
             for i in range(int(meta.get('shallow', 0) or 0)):
                 key = f'head.shallow.{i}.counts'

@@ -119,7 +119,7 @@ class ConceptModel:
     growth_splits = 8                                           # divisions accepted per block
     growth_cuts = 4                                             # cuts on a key name tried per concept
     growth_trials = 24                                          # divisions judged per block
-    calibration_rows = 2048                                     # held-out rows that judge a proposed structure
+    calibration_rows = 6144                                     # held-out rows that judge a proposed structure
     calibration_pool = 16384                                    # held-out rows a cut on one name is judged on
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
@@ -800,6 +800,19 @@ class ConceptModel:
                 reading = categorical_reading(pick(part['counts']), part['mass'], part['distinct'],
                                               prior, kappa, np)
                 prior = parents[i].T @ reading
+        semantic, embeddings = head.get('target_sum'), head.get('embeddings')
+        if semantic is not None and embeddings is not None:
+            # The target basis of the encoder (L^2(pi)-orthonormal, centred) reads the followers of a
+            # concept as a distribution over all its categories: 1 + <mean target vector, E_y[v]> is
+            # the projection of the concept's follower profile on that basis. It is the base measure
+            # of the categorical reading, so the counts refine a distribution that already speaks of
+            # every category and not only of the ones they saw.
+            basis = np.asarray(embeddings, np.float64) if columns is None else np.asarray(embeddings, np.float64)[columns]
+            weight = float(head.get('semantic_weight', 1.))
+            if weight > 0:
+                ratio = np.maximum(1. + weight * (semantic / np.maximum(head['mass'], 1e-12)) @ basis.T, 1e-6)
+                prior = prior * ratio
+            prior = prior / np.maximum(prior.sum(-1, keepdims=True), 1e-300)
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
     @staticmethod
@@ -815,6 +828,9 @@ class ConceptModel:
         """
         child = dict(head)
         counts = np.array(head['counts'], dtype=np.float64, copy=True)
+        semantic = None
+        if head.get('target_sum') is not None and head.get('embeddings') is not None:
+            semantic = np.array(head['target_sum'], dtype=np.float64, copy=True)
         if operation == 'split':
             born = counts[first] * (1. - fraction)
             counts[first] = counts[first] * fraction
@@ -823,15 +839,34 @@ class ConceptModel:
             if extra is not None and extra[1] is not None:
                 born = born + extra[1]
             counts = np.vstack([counts, born[None]])
+            if semantic is not None:
+                profile = np.asarray(head['embeddings'], np.float64)
+                child_sem = semantic[first] * (1. - fraction)
+                semantic[first] = semantic[first] * fraction
+                if extra is not None and extra[0] is not None:
+                    semantic[first] = semantic[first] + np.asarray(extra[0], np.float64) @ profile
+                if extra is not None and extra[1] is not None:
+                    child_sem = child_sem + np.asarray(extra[1], np.float64) @ profile
+                semantic = np.vstack([semantic, child_sem[None]])
         elif operation == 'append':
             new = np.zeros((1, counts.shape[1]))
             if extra is not None:
                 new = new + np.asarray(extra, np.float64)[None, :]
             counts = np.vstack([counts, new])
+            if semantic is not None:
+                fresh = np.zeros((1, semantic.shape[1]))
+                if extra is not None:
+                    fresh = fresh + np.asarray(extra, np.float64)[None, :] @ np.asarray(head['embeddings'], np.float64)
+                semantic = np.vstack([semantic, fresh])
         elif operation == 'merge':
             counts[first] = counts[first] + counts[second]
             counts = np.delete(counts, second, axis=0)
+            if semantic is not None:
+                semantic[first] = semantic[first] + semantic[second]
+                semantic = np.delete(semantic, second, axis=0)
         child['counts'] = counts
+        if semantic is not None:
+            child['target_sum'] = semantic
         child['mass'] = counts.sum(1, keepdims=True)
         child['distinct'] = (counts > 1e-9).sum(1, keepdims=True)
         return child
@@ -865,8 +900,7 @@ class ConceptModel:
             counts = head['counts'][index]
             head['mass'][index] = counts.sum(1, keepdims=True)
             head['distinct'][index] = (counts > 1e-9).sum(1, keepdims=True)
-            head['probability'][index] = categorical_reading(
-                counts, head['mass'][index], head['distinct'][index], head['prior'], head['kappa'], np)
+            head['probability'] = self._head_read(head)
 
     def _head_append(self, count=1):
         """A new concept starts without followers: its reading is the prior until counts arrive."""
@@ -877,6 +911,8 @@ class ConceptModel:
             head['counts'] = np.vstack([head['counts'], zeros])
             head['mass'] = np.vstack([head['mass'], np.zeros((count, 1))])
             head['distinct'] = np.vstack([head['distinct'], np.zeros((count, 1))])
+            if head.get('target_sum') is not None:
+                head['target_sum'] = np.vstack([head['target_sum'], np.zeros((count, head['target_sum'].shape[1]))])
             head['probability'] = np.vstack([head['probability'], reading])
             if head.get('shallow'):
                 head['probability'][-count:] = self._head_read(head)[-count:]
@@ -890,6 +926,10 @@ class ConceptModel:
             head['counts'] = np.vstack([counts, child[None]])
             head['mass'] = np.vstack([head['mass'], np.zeros((1, 1))])
             head['distinct'] = np.vstack([head['distinct'], np.zeros((1, 1))])
+            if head.get('target_sum') is not None:
+                profile = np.array(head['target_sum'], dtype=np.float64, copy=True)
+                head['target_sum'] = np.vstack([profile, (profile[ci] * (1. - fraction))[None]])
+                head['target_sum'][ci] = profile[ci] * fraction
             head['probability'] = np.vstack([head['probability'], np.zeros((1, head['probability'].shape[1]))])
             self._head_refresh([ci, len(counts)])
 
@@ -898,6 +938,10 @@ class ConceptModel:
             head['counts'] = np.array(head['counts'], dtype=np.float64, copy=True)
             head['counts'][keep] += head['counts'][drop]
             head['counts'] = np.delete(head['counts'], drop, axis=0)
+            if head.get('target_sum') is not None:
+                head['target_sum'] = np.array(head['target_sum'], dtype=np.float64, copy=True)
+                head['target_sum'][keep] += head['target_sum'][drop]
+                head['target_sum'] = np.delete(head['target_sum'], drop, axis=0)
             head['mass'] = np.delete(head['mass'], drop, axis=0)
             head['distinct'] = np.delete(head['distinct'], drop, axis=0)
             head['probability'] = np.delete(head['probability'], drop, axis=0)
@@ -1553,14 +1597,18 @@ class ConceptModel:
             return None
         return self._route(stats, data, weights)[0]
 
-    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False):
+    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None):
         """Fit a new categorical column after fitting the geometry on its observed predictors.
 
         Batches give predictor rows and integer indices into categories. The same memberships read
         and update the target. Validation chooses its smoothing without changing the geometry.
         With ``hierarchical`` the target is read along the graph (§5.2): every level keeps its own
         counts and smooths toward the reading of its parents, so a deep concept inherits what the
-        general concepts remember instead of the frequency of the whole table.
+        general concepts remember instead of the frequency of the whole table. With ``embeddings``
+        — the ``L^2(pi)``-orthonormal target basis of the encoder (categories x L) — the working
+        head also accumulates the sum of the target vectors of its rows: its reading then leans on
+        the projected follower profile ``1 + <mean vector, E_y[v]>`` as the base measure of the
+        categorical reading, which speaks of every category and not only of those counted.
         """
         if label in self.encoder.numeric or label in self.encoder.categorical:
             raise ValueError("La colonna da aggiungere deve essere esterna ai predittori addestrati.")
@@ -1571,6 +1619,10 @@ class ConceptModel:
         widths = [len(level['C']) for level in stats]
         counts = [np.zeros((width, len(categories))) for width in widths] if widths \
             else [np.zeros((self.concepts, len(categories)))]
+        basis = None if embeddings is None else np.asarray(embeddings, np.float64)
+        if basis is not None and basis.shape != (len(categories), basis.shape[1]):
+            raise ValueError("La base semantica deve avere una riga per categoria.")
+        vectors = [np.zeros((len(part), basis.shape[1])) for part in counts] if basis is not None else None
 
         def encode(rows, targets):
             targets = np.asarray(targets)
@@ -1589,6 +1641,9 @@ class ConceptModel:
             values, starts = np.unique(targets[order], return_index=True)
             for part, t in zip(counts, shares):
                 part[:, values] += np.add.reduceat(t[order], starts, axis=0).T
+            if vectors is not None:
+                for part, t in zip(vectors, shares):
+                    part += t.T @ basis[targets]
         if counts[-1].sum() == 0:
             raise ValueError("Servono righe di training per il target.")
         frequency = counts[0].sum(0) + 1
@@ -1596,25 +1651,32 @@ class ConceptModel:
         head = dict(categories=categories, kappa=1., prior=prior,
                     counts=counts[-1], mass=counts[-1].sum(1, keepdims=True),
                     distinct=(counts[-1] > 1e-9).sum(1, keepdims=True))
+        if vectors is not None:
+            head.update(target_sum=vectors[-1], embeddings=basis, semantic_weight=1.)
         if widths and len(widths) > 1:
             head['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
                                     distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
             head['graph'] = True                    # read along the graph, the recalibration may change it
         grid = KAPPA_GRID
-        scores = np.zeros(len(grid))
+        weights = (0., .25, .5, .75, 1.) if vectors is not None else (1.,)
+        scores = np.zeros((len(grid), len(weights)))
         n = 0
         for rows, targets in validation:
             shares, targets = encode(rows, targets)
             n += len(targets)
-            for j, kappa in enumerate(grid):
-                head['kappa'] = kappa
-                q = self._head_read(head, targets)
-                p = np.einsum('ij,ji->i', shares[-1], q)
-                scores[j] -= np.log(np.maximum(p, 1e-300)).sum()
+            for w, weight in enumerate(weights):
+                head['semantic_weight'] = weight
+                for j, kappa in enumerate(grid):
+                    head['kappa'] = kappa
+                    q = self._head_read(head, targets)
+                    p = np.einsum('ij,ji->i', shares[-1], q)
+                    scores[j, w] -= np.log(np.maximum(p, 1e-300)).sum()
         if not n:
             raise ValueError("Servono righe di validazione per il giudizio.")
-        kappa = grid[int(scores.argmin())]
+        j, w = np.unravel_index(int(scores.argmin()), scores.shape)
+        kappa, weight = grid[j], weights[w]
         head['kappa'] = kappa
+        head['semantic_weight'] = weight
         head['probability'] = self._head_read(head)
         if not hasattr(self, 'observed_targets'):
             self.observed_targets = {}
@@ -1644,14 +1706,17 @@ class ConceptModel:
                 part['counts'][:, values] += np.add.reduceat(t[order], starts, axis=0).T
                 part['mass'] = part['counts'].sum(1, keepdims=True)
                 part['distinct'] = (part['counts'] > 1e-9).sum(1, keepdims=True)
+            if head.get('target_sum') is not None and head.get('embeddings') is not None:
+                head['target_sum'] = head['target_sum'] + shares[-1].T @ np.asarray(head['embeddings'], np.float64)[targets]
             head['probability'] = self._head_read(head)
             return self
         shares = self.assignments(rows)
         head['counts'][:, values] += np.add.reduceat(shares[order], starts, axis=0).T
         head['mass'] = head['counts'].sum(1, keepdims=True)
         head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
-        head['probability'] = categorical_reading(
-            head['counts'], head['mass'], head['distinct'], head['prior'], head['kappa'], np)
+        if head.get('target_sum') is not None and head.get('embeddings') is not None:
+            head['target_sum'] = head['target_sum'] + shares.T @ np.asarray(head['embeddings'], np.float64)[targets]
+        head['probability'] = self._head_read(head)
         return self
 
     def select_target_kappa(self, label, chunks, grid=KAPPA_GRID, tolerance=1.):
@@ -1689,6 +1754,19 @@ class ConceptModel:
             p = np.einsum('ij,ji->i', t, self._head_read(head, y, graph=graph))
             scores[(kappa, graph)] = np.log(np.maximum(p, 1e-300))
         head['kappa'], head['graph'] = current
+        if head.get('target_sum') is not None and head.get('embeddings') is not None:
+            # how much the projected follower profile of the concept enters its base measure
+            weight = float(head.get('semantic_weight', 1.))
+            readings = {}
+            for value in (0., .25, .5, .75, 1.):
+                head['semantic_weight'] = value
+                q = self._head_read(head, y, graph=current[1])
+                readings[value] = np.log(np.maximum(np.einsum('ij,ji->i', t, q), 1e-300))
+            winner = max(readings, key=lambda value: float(readings[value].mean()))
+            if winner != weight and self._paired_accepts(readings[winner] - readings[weight], tolerance):
+                head['semantic_weight'] = winner
+            else:
+                head['semantic_weight'] = weight
         best = max(candidates, key=lambda candidate: float(scores[candidate].mean()))
         if best != current and self._paired_accepts(scores[best] - scores[current], tolerance):
             head['kappa'], head['graph'] = best
