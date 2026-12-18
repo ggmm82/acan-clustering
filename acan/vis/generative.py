@@ -189,6 +189,19 @@ layout = dbc.Container([
     dcc.ConfirmDialog(id='lm-delete-confirm', message='Eliminare il progetto scelto con tutte le sue copie salvate? Non si può annullare.'),
     html.Div(id='lm-manage-status', role='status', className='small'),
     ], title='Gestisci il progetto: pausa, ripresa, nome, eliminazione')], start_collapsed=True, className='my-2'),
+    dbc.Accordion([dbc.AccordionItem([
+        html.P("Ogni progetto tiene la copia migliore, le ultime tre e una ogni cento passi. Qui vedi lo spazio del server: "
+               "«Tieni solo la migliore» restituisce quello delle copie vecchie (restano la migliore e l'ultima), "
+               "«Elimina i progetti scelti» toglie i progetti interi con tutte le loro copie. Un progetto in corso non si tocca."),
+        html.Div(id='lm-storage-summary', className='small'),
+        dcc.Dropdown(id='lm-clean-jobs', multi=True, placeholder='Progetti da ripulire o eliminare'),
+        dbc.Row([
+            dbc.Col(dbc.Button('Tieni solo la migliore', id='lm-clean-prune', outline=True, color='primary'), md=4),
+            dbc.Col(dbc.Button('Elimina i progetti scelti', id='lm-clean-delete', outline=True, color='danger'), md=4),
+        ], className='my-1'),
+        dcc.ConfirmDialog(id='lm-clean-confirm', message='Eliminare i progetti scelti con tutte le loro copie salvate? Non si può annullare.'),
+        html.Div(id='lm-clean-status', role='status', className='small'),
+    ], title='Spazio su disco: pulisci i progetti vecchi')], start_collapsed=True, className='my-2'),
 ]), className='my-3', color='primary', outline=True),
     dbc.Card(dbc.CardBody([
     html.H4('5 · Usalo da altri programmi (API compatibile OpenAI)'),
@@ -885,6 +898,59 @@ def register(app):
             return 'Progetto eliminato.',(refresh or 0)+1,None
         except ValueError as exc:
             return str(exc),dash.no_update,dash.no_update
+
+    @app.callback(Output('lm-storage-summary','children'),Output('lm-clean-jobs','options'),
+                  Input('lm-state','data'),State('lm-workspace','data'))
+    def storage_panel(state,workspace):
+        if not workspace:return dash.no_update,dash.no_update
+        size=long_training._bytes
+        try:
+            data=backend(workspace,'/storage')
+        except ValueError as exc:
+            return str(exc),dash.no_update
+        summary=[html.B('Spazio libero sul server: '),
+                 f"{size(data.get('disk_free') or 0)} di {size(data.get('disk_total') or 0)} · "
+                 f"progetti {size(data.get('jobs_bytes') or 0)} · testi {size(data.get('corpora_bytes') or 0)}"]
+        if (data.get('disk_free') or 0) < 1024**3:
+            summary.append(html.Span(' · quasi pieno: ripulisci o elimina qualche progetto',className='text-danger'))
+        options=[]
+        for job in data.get('jobs') or []:
+            if job['status'] in ('queued','preparing','running','pausing'):continue
+            nll=job.get('validation_nll')
+            copies=job.get('checkpoints') or {}
+            step=f"passo {job['step']}" if job.get('step') is not None else 'non avviato'
+            label=(f"{job.get('name') or job['id']} · {long_training.STATUS.get(job['status'],job['status'])} · {step}"
+                   f"{'' if nll is None else f' · NLL {nll:.4f}'} · {size(job.get('bytes') or 0)}"
+                   f" ({copies.get('milestone',{}).get('count',0)} milestone)")
+            options.append(dict(label=label,value=job['id']))
+        return html.Div(summary),options
+
+    @app.callback(Output('lm-clean-status','children'),Output('lm-clean-jobs','value'),
+                  Output('lm-clean-confirm','displayed'),
+                  Input('lm-clean-prune','n_clicks'),Input('lm-clean-delete','n_clicks'),
+                  Input('lm-clean-confirm','submit_n_clicks'),
+                  State('lm-workspace','data'),State('lm-clean-jobs','value'),prevent_initial_call=True)
+    def clean_storage(prune_clicks,delete_clicks,confirmed,workspace,chosen):
+        action=dash.ctx.triggered_id
+        size=long_training._bytes
+        if action=='lm-clean-delete':
+            if not chosen:return 'Scegli prima i progetti da eliminare.',dash.no_update,False
+            return dash.no_update,dash.no_update,True
+        try:
+            if action=='lm-clean-prune':
+                if not chosen:raise ValueError('Scegli prima i progetti da ripulire.')
+                result=backend(workspace,'/storage/prune','POST',dict(job_ids=chosen,keep=1,milestones=False),timeout=120)
+                skipped=f" · saltati perché in corso: {len(result['skipped'])}" if result.get('skipped') else ''
+                return (f"Spazio restituito: {size(result.get('bytes') or 0)}; restano la copia migliore e l'ultima "
+                        f"di ogni progetto{skipped}.",None,False)
+            if action=='lm-clean-confirm' and confirmed:
+                result=backend(workspace,'/storage/delete','POST',dict(job_ids=chosen or []),timeout=120)
+                skipped=f" · saltati perché in corso: {len(result['skipped'])}" if result.get('skipped') else ''
+                return (f"Progetti eliminati: {len(result.get('deleted') or [])} "
+                        f"({size(result.get('bytes') or 0)} liberati){skipped}.",None,False)
+        except ValueError as exc:
+            return str(exc),dash.no_update,False
+        return dash.no_update,dash.no_update,False
 
     @app.callback(Output('lm-evaluation-id','data'),Output('lm-eval-status','children'),
                   Input('lm-evaluate','n_clicks'),State('lm-workspace','data'),State('lm-job','value'),

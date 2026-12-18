@@ -20,7 +20,7 @@ COMMON = dict(protocol='controlled-v1', routing_profile='concept-pairs-v1', arch
               passes=0, warm_start=False, vocabulary=32000, concept_piece=1_000_000)
 TABULAR = dict(tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
-               tabular_decode_temperature=1.0)
+               tabular_decode_temperature=1.0, tabular_growth_every=200_000, tabular_symbol_keys=3)
 # The old concept model is read-only for saved checkpoints: these options stay accepted for projects created before
 # the switch, but the GUI and the profile of new projects never send them.
 LEGACY = dict(concept_memory_mb=0, concept_context=512, concept_network_growth=True,
@@ -34,7 +34,8 @@ EXTRA = {**COMMON, **TABULAR, **LEGACY}
 RETIRED = ('context_refinement', 'concept_depth', 'concept_document', 'concept_paths', 'graft_fraction', 'distillation_weight',
            'distillation_temperature', 'cp_weight', 'native_size', 'native_attention', 'base_model', 'batch_size', 'accumulation',
            'learning_rate', 'slots', 'window', 'lora_rank', 'gradient_checkpointing', 'control_of', 'concept_network',
-           'concept_network_only', 'early_stop_patience', 'early_stop_min_delta')
+           'concept_network_only', 'early_stop_patience', 'early_stop_min_delta',
+           'tabular_seed_keys', 'tabular_seed_step', 'tabular_seed_least')
 
 
 def validate_options(options, legacy=False):
@@ -63,7 +64,9 @@ def validate_options(options, legacy=False):
                                ('tabular_max_concepts', 2, 'Concetti massimi'),
                                ('tabular_max_tokens', 0, 'Token massimi'),
                                ('tabular_step_rows', 1, 'Token per passo'),
-                               ('tabular_max_rows', 0, 'Righe di addestramento')]:
+                               ('tabular_max_rows', 0, 'Righe di addestramento'),
+                               ('tabular_growth_every', 0, 'Token tra due proposte di crescita'),
+                               ('tabular_symbol_keys', 0, 'Colonne della chiave del simbolo precedente')]:
             value = extra[key]
             if isinstance(value, bool) or not isinstance(value, int) or value < lo:
                 raise ValueError(f'{label}: un intero maggiore o uguale a {lo}.')
