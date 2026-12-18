@@ -344,6 +344,17 @@ class SymbolCutsTest(unittest.TestCase):
         self.assertAlmostEqual(float(head['probability'].sum(1).min()), 1.0, places=9)
         self.assertLessEqual(self.model.concepts()[-1], 160)
 
+    def test_a_name_spread_over_the_block_is_born_as_a_concept(self):
+        # the symbols 30, 31, 32 are frequent in the block and each decides what follows: the growth
+        # gives them a concept of their own, judged on the held-out rows that carry the name
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=160, seed=5, symbol_keys=3)
+        model.fit(self.docs[:30], calibration_sequences=self.docs[50:60])
+        before = model.concepts()[-1]
+        model.partial_fit(self.docs[30:55], calibration_sequences=self.docs[50:60])
+        self.assertGreaterEqual(model.concepts()[-1], before + 3)
+        head = model.model.observed_targets['y']
+        self.assertEqual(head['counts'].shape[0], model.concepts()[-1])
+
     def test_a_model_with_the_keys_saves_and_loads_its_groups(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'model.pkl'

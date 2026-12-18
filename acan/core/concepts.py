@@ -156,6 +156,12 @@ class ConceptModel:
             s.update(PV=s['Cm'].copy(), PP=np.outer(s['C'], self.root_p), PG=np.outer(s['C'], self.root_g))
         return s
 
+    @staticmethod
+    def _rows(data, rows):
+        """The rows ``rows`` of a data tuple: numeric, mask, categorical one-hot and what the level above gives."""
+        head = tuple(part[rows] for part in data[:3])
+        return head + tuple(part[rows] for part in data[3:]) if len(data) > 3 else head
+
     def _root_scale(self, x, onehot):
         """Scale of the root for every row: unit variance, the frequencies and the impurity of the table."""
         return (np.ones_like(x), np.broadcast_to(self.root_p, onehot.shape),
@@ -1063,6 +1069,65 @@ class ConceptModel:
                 self._parents_grow('append', None, column=column)
                 self._head_append(1)
 
+        groups = self._group_ids(onehot)
+
+        # 1b. Birth by name: when the rows of one symbol name are spread over several concepts, no
+        # single concept holds enough of them for a cut, yet the name asks for a concept of its own.
+        # The rows the block gives that name are the concept, with the laws of a birth; it is accepted
+        # only if the held-out rows that carry that name read better from it by more than their paired
+        # standard error, and only when there are enough of them to say so.
+        tried, accepted = 0, 0
+        named = []
+        for index, value_all in enumerate(groups):
+            names = value_all[value_all >= 0]
+            tokens, frequency = np.unique(names, return_counts=True)
+            named.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
+        turn = 0
+        grown = False
+        while (any(turn < len(item) for item in named) and accepted < self.growth_splits
+               and tried < self.growth_trials and len(statistics['C']) < self.max_concepts):
+            for item in named:                                    # one name per group, most frequent first
+                if (turn >= len(item) or accepted >= self.growth_splits or tried >= self.growth_trials
+                        or len(statistics['C']) >= self.max_concepts):
+                    continue
+                value, index = item[turn]
+                rows_of = np.flatnonzero(groups[index] == value)
+                if len(rows_of) < self.birth_rows:
+                    continue
+                focus = None
+                if head is not None:
+                    focus = np.flatnonzero(cal_groups[index] == value) if index < len(cal_groups) else np.zeros(0, int)
+                    if len(focus) < 8:                            # too few held-out rows of that name: no evidence
+                        continue
+                tried += 1
+                born = self._statistics(np.ones((len(rows_of), 1)), self._rows(data, rows_of))
+                factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
+                born = {key: value_*factor for key, value_ in born.items()}
+                cand = {key: np.concatenate([value_, born[key]]) for key, value_ in statistics.items()}
+                above = self._above_membership(data, weights)
+                column = None if above is None else above[rows_of].mean(0)
+                if head is None:
+                    gain = self._score(cand, cal, weights, rows) - base
+                else:
+                    cand_head = self._head_candidate(head, 'append', extra=block_counts(rows_of))
+                    cand_parents = self._candidate_parents('append', column=column)
+                    before = self._head_score(statistics, cal, weights, head, values_all[focus], focus)
+                    score = self._head_score(cand, cal, weights, cand_head, values_all[focus], focus,
+                                             parents=cand_parents)
+                    gain = score - before
+                if not self._paired_accepts(gain):
+                    continue
+                statistics = cand
+                self._parents_grow('append', None, column=column)
+                self._head_append(1)
+                accepted += 1
+                grown = True
+                if head is None:
+                    base = self._score(statistics, cal, weights, rows)
+            turn += 1
+        if grown and head is not None:
+            target_base = self._head_score(statistics, cal, weights, head, targets, rows)
+
         def split_attempt(ci, left, right, focus=None):
             nonlocal statistics, base, target_base
             if len(left) < 8 or len(right) < 8:
@@ -1119,8 +1184,6 @@ class ConceptModel:
                 reading = np.einsum('nk,kn->k', t_cal, worth) / mass
                 for ci in np.flatnonzero(counts >= self.split_rows):
                     priority[ci] = -float(reading[ci])
-        tried, accepted = 0, 0
-        groups = self._group_ids(onehot)
         for ci in np.argsort(-priority):
             if accepted >= self.growth_splits or tried >= self.growth_trials or not np.isfinite(priority[ci]):
                 break
