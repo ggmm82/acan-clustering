@@ -115,7 +115,10 @@ class ConceptModel:
     birth_rows = 32                                             # rows a birth needs at least
     split_rows = 48                                             # rows a concept needs in the block to propose a split
     merge_cosine = 0.988                                        # two centres this aligned are proposed for union
-    growth_candidates = 2                                       # splits and unions tried per block
+    growth_candidates = 2                                       # unions tried per block
+    growth_splits = 8                                           # divisions accepted per block
+    growth_cuts = 3                                             # cuts on a key bucket tried per concept
+    growth_trials = 24                                          # divisions judged per block
     calibration_rows = 1024                                     # held-out rows that judge a proposed structure
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
@@ -910,6 +913,32 @@ class ConceptModel:
             parents = np.delete(parents, drop, axis=1)
         return parents
 
+    def _key_cuts(self, here, onehot):
+        """Rows of a concept divided along the buckets of the categorical columns (the symbol keys).
+
+        The bucket columns say which symbol came last: a cut along one of them turns a region of
+        the table into a concept for a lexical context, which can then keep its own counts of the
+        next symbol. Only cuts that leave at least eight rows on each side are proposed, the most
+        frequent buckets first, at most ``growth_cuts`` per concept.
+        """
+        cuts = []
+        if not len(here):
+            return cuts
+        for block in self._blocks():
+            if block.stop > onehot.shape[1]:
+                continue
+            codes = onehot[here][:, block].argmax(1)
+            values, frequency = np.unique(codes, return_counts=True)
+            for value in values[np.argsort(-frequency)]:
+                inside = codes == value
+                left, right = here[inside], here[~inside]
+                if len(left) < 8 or len(right) < 8:
+                    continue
+                cuts.append((left, right))
+                if len(cuts) >= self.growth_cuts:
+                    return cuts
+        return cuts
+
     def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None):
         """Propose births, splits and unions to the working level, judged on calibration rows.
 
@@ -921,7 +950,10 @@ class ConceptModel:
         label of an observed target and its values for the calibration rows — the proposals are
         judged on the log-likelihood of what the model is for, those target values, splits rank
         the concepts that read their own targets worst, and every candidate carries its own head
-        and parents so the comparison is exact.
+        and parents so the comparison is exact. A concept is first cut along the buckets of the
+        categorical columns (the symbol keys), which is how a region becomes a lexical context;
+        only when none of those cuts earns its standard error does it fall back to the geometric
+        median.
         """
         cal = self._seen(self.encoder.transform(calibration))[0]
         rows = np.arange(len(cal[0]))
@@ -937,7 +969,7 @@ class ConceptModel:
                 head, targets = candidate, values[rows]
         base = None if head is not None else self._score(statistics, cal, weights, rows)
         target_base = None if head is None else self._head_score(statistics, cal, weights, head, targets, rows)
-        x, mask, hard = data[0], data[1], weight.argmax(1)
+        x, mask, onehot, hard = data[0], data[1], data[2], weight.argmax(1)
 
         # 1. Birth: the rows read worst ask for a concept of their own.
         novel = np.argsort(reading)[:max(self.birth_rows, int(round(self.novelty*len(x))))]
@@ -967,6 +999,32 @@ class ConceptModel:
                 self._parents_grow('append', None, column=column)
                 self._head_append(1)
 
+        def split_attempt(ci, left, right):
+            nonlocal statistics, base, target_base
+            if len(left) < 8 or len(right) < 8:
+                return False
+            fraction = len(left)/float(len(left)+len(right))
+            share = np.maximum(mask[left].sum(0), 1e-12)
+            shift = (x[left]*mask[left]).sum(0)/share - statistics['U'][ci]/max(float(statistics['C'][ci]), 1e-12)
+            cand = self._split_statistics(statistics, ci, fraction, shift)
+            if head is None:
+                gain = self._score(cand, cal, weights, rows) - base
+            else:
+                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction)
+                cand_parents = self._candidate_parents('split', ci)
+                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
+                gain = score - target_base
+            if not self._paired_accepts(gain):
+                return False
+            statistics = cand
+            if head is None:
+                base = self._score(statistics, cal, weights, rows)
+            else:
+                target_base = score
+            self._parents_grow('split', ci)
+            self._head_split(ci, fraction)
+            return True
+
         # 2. Split: the concepts whose block rows disagree most with their own variance (or, with a
         # judged target, the concepts that read their own targets worst).
         counts = np.bincount(hard, minlength=len(statistics['C']))
@@ -983,18 +1041,30 @@ class ConceptModel:
                     here = np.asarray(here)
                     priority[ci] = float(np.median(((x[here]-centre[ci])**2/variance[ci]*mask[here]).sum(1)/mask[here].sum(1)))
             else:
-                home = self._route(statistics, tuple(block[rows] for block in cal[:3]), weights)[0].argmax(1)
-                for ci in np.unique(home):
-                    if counts[ci] < self.split_rows:
-                        continue
-                    priority[ci] = -float(target_base[home == ci].mean())
-        tried = 0
+                t_cal = self._route(statistics, tuple(block[rows] for block in cal[:3]), weights)[0]
+                worth = np.log(np.maximum(self._head_read(head, targets), 1e-300))
+                mass = np.maximum(t_cal.sum(0), 1e-12)
+                reading = np.einsum('nk,kn->k', t_cal, worth) / mass
+                for ci in np.flatnonzero(counts >= self.split_rows):
+                    priority[ci] = -float(reading[ci])
+        tried, accepted = 0, 0
         for ci in np.argsort(-priority):
-            if tried >= self.growth_candidates or not np.isfinite(priority[ci]):
+            if accepted >= self.growth_splits or tried >= self.growth_trials or not np.isfinite(priority[ci]):
                 break
             if counts[ci] < self.split_rows or len(statistics['C']) >= self.max_concepts:
                 continue
             here = np.flatnonzero(hard == ci)
+            cut = False
+            for left, right in self._key_cuts(here, onehot):
+                if len(statistics['C']) >= self.max_concepts or tried >= self.growth_trials:
+                    break
+                tried += 1
+                if split_attempt(ci, left, right):
+                    accepted += 1
+                    cut = True
+                    break
+            if cut:
+                continue
             weight_mask = mask[here]
             centre = np.maximum(weight_mask.sum(0), 1e-12)
             mean = (x[here]*weight_mask).sum(0)/centre
@@ -1003,27 +1073,8 @@ class ConceptModel:
             median = float(np.median(x[here, axis]))
             left, right = here[x[here, axis] <= median], here[x[here, axis] > median]
             tried += 1
-            if len(left) < 8 or len(right) < 8:
-                continue
-            fraction = len(left)/float(len(left)+len(right))
-            share = np.maximum(mask[left].sum(0), 1e-12)
-            shift = (x[left]*mask[left]).sum(0)/share - statistics['U'][ci]/max(float(statistics['C'][ci]), 1e-12)
-            cand = self._split_statistics(statistics, ci, fraction, shift)
-            if head is None:
-                gain = self._score(cand, cal, weights, rows) - base
-            else:
-                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction)
-                cand_parents = self._candidate_parents('split', ci)
-                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
-                gain = score - target_base
-            if self._paired_accepts(gain):
-                statistics = cand
-                if head is None:
-                    base = self._score(statistics, cal, weights, rows)
-                else:
-                    target_base = score
-                self._parents_grow('split', ci)
-                self._head_split(ci, fraction)
+            if split_attempt(ci, left, right):
+                accepted += 1
 
         # 3. Union: two collinear centres are one concept described twice.
         top = np.argsort(-statistics['C'])[:32]
