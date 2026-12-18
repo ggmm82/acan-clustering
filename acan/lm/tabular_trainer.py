@@ -294,6 +294,8 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                     growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
                     symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
                     seed_keys=int(config.get('tabular_seed_keys', 512) or 0),
+                    seed_step=int(config.get('tabular_seed_step', 64) or 0),
+                    seed_least=int(config.get('tabular_seed_least', 48) or 48),
                     max_rows=max_rows_opt,
                     progress=report,
                     calibration_sequences=calibration,

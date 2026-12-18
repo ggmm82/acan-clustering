@@ -81,7 +81,7 @@ class TabularNextTokenModel:
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
                  covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0, seed_keys=0,
-                 **concept_options):
+                 seed_step=0, seed_least=48, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -97,6 +97,8 @@ class TabularNextTokenModel:
         self.growth_every = max(0, int(growth_every))
         self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbol
         self.seed_keys = max(0, int(seed_keys))        # concepts given at fit to the most frequent symbols
+        self.seed_step = max(0, int(seed_step))        # concepts given per block to the symbols that appear
+        self.seed_least = max(1, int(seed_least))      # rows a symbol needs in a block to earn a concept
         self.symbol_bits = 5
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
         self._calibration_docs = []
@@ -319,7 +321,7 @@ class TabularNextTokenModel:
                                       [held], hierarchical=True)
             if self.symbol_keys and self.seed_keys:
                 model.seed_keys('y', self._frames(documents, with_targets=True), top=self.seed_keys,
-                                bits=self.symbol_bits,
+                                bits=self.symbol_bits, least=16,
                                 names=[f'key{j}' for j in range(self.symbol_keys)])
                 model.select_target_kappa('y', [held])
         finally:
@@ -367,7 +369,14 @@ class TabularNextTokenModel:
                                    targets=block_targets)
             for part, targets in self._frames(documents, with_targets=True):
                 self.model.update_observed_target('y', part, targets)
-            if pairs is not None and getattr(self.model, '_growth_rows', None) != attempt:
+            born = 0
+            if self.symbol_keys and self.seed_step and block_targets is not None and len(frame):
+                before = len(self.model.statistics['C'])
+                self.model.seed_keys('y', [(frame, block_targets)], top=self.seed_step, least=self.seed_least,
+                                     bits=self.symbol_bits,
+                                     names=[f'key{j}' for j in range(self.symbol_keys)])
+                born = len(self.model.statistics['C']) - before
+            if pairs is not None and (born or getattr(self.model, '_growth_rows', None) != attempt):
                 self.model.select_target_kappa('y', [pairs])
         if progress is not None:
             progress(dict(phase='done', rows=len(frame), total=len(frame), concepts=self.concepts()))
@@ -727,6 +736,8 @@ class TabularNextTokenModel:
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits, seed_keys=self.seed_keys,
+            seed_step=self.seed_step, seed_least=self.seed_least,
+            seed_symbols={label: list(values) for label, values in (getattr(cm, 'key_symbols', None) or {}).items()},
             key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
         )
         levels = list(getattr(cm, 'levels', None) or ())
@@ -794,7 +805,8 @@ class TabularNextTokenModel:
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
             auto_dim=meta.get('auto_dim', True), symbol_keys=meta.get('symbol_keys', 0),
-            seed_keys=meta.get('seed_keys', 0),
+            seed_keys=meta.get('seed_keys', 0), seed_step=meta.get('seed_step', 0),
+            seed_least=meta.get('seed_least', 48),
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(
@@ -874,6 +886,7 @@ class TabularNextTokenModel:
                 head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
         cm.observed_targets = {'y': head}
+        cm.key_symbols = {label: set(values) for label, values in (meta.get('seed_symbols') or {}).items()}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
             stats_lv = {key: tensors[f'lv.{i}.{key}'].astype(np.float64)

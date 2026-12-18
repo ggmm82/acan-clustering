@@ -120,6 +120,7 @@ class ConceptModel:
     growth_cuts = 3                                             # cuts on a key bucket tried per concept
     growth_trials = 24                                          # divisions judged per block
     calibration_rows = 2048                                     # held-out rows that judge a proposed structure
+    seed_cap = 1400                                             # ceiling on the concepts born from the symbol keys
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
                  judged_rows=2000, merge_fraction=.05, em_steps=3, restarts=1, restart_rows=5000,
@@ -138,6 +139,7 @@ class ConceptModel:
         self.kappa, self.seed, self.judged_rows = kappa, seed, judged_rows
         self.merge_fraction, self.em_steps = merge_fraction, em_steps
         self.restarts, self.restart_rows = restarts, restart_rows
+        self.key_symbols = {}                                    # symbols that already have a concept of their own
 
     # ---- nodes: additive statistics --------------------------------------------
     def _blocks(self):
@@ -1582,14 +1584,17 @@ class ConceptModel:
         head['probability'] = self._head_read(head)
         return self
 
-    def seed_keys(self, label, chunks, top=512, bits=5, least=32, names=None):
+    def seed_keys(self, label, chunks, top=512, bits=5, least=32, names=None, skip=None):
         """Give a concept to each of the most frequent symbols read from the key columns.
 
         The key columns say which symbol came last. One concept per frequent symbol is what turns
         those columns into memory: its statistics are the rows that follow that symbol, its parents
         the concepts of the level above those rows belong to, and its head the counts of the symbol
         that follows. The concepts enter with the laws of a birth — the mass of an average concept,
-        the head from the rows' own histogram — so the additive stream goes on refining them.
+        the head from the rows' own histogram — so the additive stream goes on refining them. It is
+        called at fit on the whole fit corpus and then on every block of the stream: a symbol gets a
+        concept the first time enough rows follow it, and ``key_symbols`` remembers it so the same
+        symbol never gets two. The room ends at ``seed_cap`` concepts, the cost of the dense head.
         """
         head = getattr(self, 'observed_targets', {}).get(label)
         names = list(names) if names is not None else list(getattr(self.encoder, 'categorical', None) or ())
@@ -1598,6 +1603,7 @@ class ConceptModel:
         chunks = list(chunks)
         if not chunks:
             return self
+        known = set(getattr(self, 'key_symbols', {}).get(label) or ()) if skip is None else set(skip)
         mask = (1 << int(bits)) - 1
 
         def symbols(frame):
@@ -1611,8 +1617,9 @@ class ConceptModel:
             for token, count in zip(tokens, counts):
                 frequency[int(token)] = frequency.get(int(token), 0) + int(count)
         chosen = [token for token, count in sorted(frequency.items(), key=lambda item: (-item[1], item[0]))
-                  if count >= int(least)]
-        room = max(int(self.max_concepts) - len(self.statistics['C']), 0)
+                  if count >= int(least) and int(token) not in known]
+        ceiling = min(int(self.max_concepts), int(getattr(self, 'seed_cap', self.max_concepts)))
+        room = max(ceiling - len(self.statistics['C']), 0)
         chosen = chosen[:min(int(top), room)]
         if not chosen:
             return self
@@ -1664,6 +1671,9 @@ class ConceptModel:
         head['mass'] = head['counts'].sum(1, keepdims=True)
         head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
         head['probability'] = self._head_read(head)
+        if not hasattr(self, 'key_symbols'):
+            self.key_symbols = {}
+        self.key_symbols[label] = known | set(chosen)
         return self
 
     def refine_category(self, label):

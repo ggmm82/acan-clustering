@@ -323,7 +323,33 @@ class SeedKeysTest(unittest.TestCase):
             self.seeded.save(path)
             loaded = UnifiedTabularLM.load(path)
         self.assertEqual(loaded.seed_keys, 6)
+        self.assertEqual(loaded.model.key_symbols['y'], set(self.seeded.model.key_symbols['y']))
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
+
+    def test_the_symbols_of_a_new_block_get_a_concept_as_the_stream_runs(self):
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=96, seed=5, symbol_keys=3,
+                                 seed_keys=4, seed_step=8, seed_least=8)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        before = model.concepts()[-1]
+        known = set(model.model.key_symbols['y'])
+        self.assertEqual(len(known), 4)
+        block = self.docs[14:18]
+        model.partial_fit(block, calibration_sequences=self.docs[18:22])
+        self.assertGreater(model.concepts()[-1], before)
+        self.assertTrue(known < set(model.model.key_symbols['y']))
+        for symbol in model.model.key_symbols['y']:
+            self.assertIsInstance(symbol, int)
+        self.assertLessEqual(model.concepts()[-1], 96)
+        # the same block sown twice: the second time no symbol gets a second concept
+        frames = [model._table(ids) for ids in block]
+        frame = model._pack(frames, [], False)
+        targets = np.concatenate([np.asarray(ids, np.int64)[1:] for ids in block])
+        model.model.seed_keys('y', [(frame, targets)], top=64, least=8, names=['key0', 'key1', 'key2'])
+        sown = len(model.model.key_symbols['y'])
+        rows = model.model.observed_targets['y']['counts'].shape[0]
+        model.model.seed_keys('y', [(frame, targets)], top=64, least=8, names=['key0', 'key1', 'key2'])
+        self.assertEqual(len(model.model.key_symbols['y']), sown)
+        self.assertEqual(model.model.observed_targets['y']['counts'].shape[0], rows)
 
 
 if __name__ == '__main__':
