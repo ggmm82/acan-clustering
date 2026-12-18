@@ -272,6 +272,50 @@ b,?,no
             backend.assert_called_once_with('a'*64, '/jobs/job/delete', 'POST', {})
         self.assertIsNone(result['lm-job']['value'])
 
+    def test_the_old_copies_are_freed_from_the_page(self):
+        from unittest.mock import patch
+        storage = dict(disk_free=2 * 1024**3, disk_total=10 * 1024**3, jobs_bytes=1024**3, corpora_bytes=1024**2,
+                       jobs=[dict(id='job', name='Prova', status='paused', step=104, validation_nll=6.9377,
+                                  bytes=900 * 1024**2, checkpoints=dict(milestone=dict(count=2, bytes=1),
+                                                                        step=dict(count=3, bytes=1), best=dict(count=1, bytes=1))),
+                             dict(id='live', name='In corso', status='running', step=3, validation_nll=7.5,
+                                  bytes=1, checkpoints={})])
+        with patch('acan.vis.generative.backend', return_value=storage) as backend:
+            result = self.invoke('..lm-storage-summary.children...lm-clean-jobs.options', [('lm-state', 'data', None)],
+                                 [('lm-workspace', 'data', 'a'*64)])
+            backend.assert_called_once_with('a'*64, '/storage')
+        self.assertIn('Spazio libero', str(result['lm-storage-summary']['children']))
+        self.assertEqual([item['value'] for item in result['lm-clean-jobs']['options']], ['job'])
+        self.assertIn('NLL 6.9377', result['lm-clean-jobs']['options'][0]['label'])
+        with patch('acan.vis.generative.backend', return_value=dict(pruned=[dict(id='job', bytes=1)], skipped=[],
+                                                                    bytes=512 * 1024**2)) as backend:
+            result = self.invoke('..lm-clean-status.children...lm-clean-jobs.value...lm-clean-confirm.displayed',
+                                 [('lm-clean-prune', 'n_clicks', 1), ('lm-clean-delete', 'n_clicks', 0),
+                                  ('lm-clean-confirm', 'submit_n_clicks', 0)],
+                                 [('lm-workspace', 'data', 'a'*64), ('lm-clean-jobs', 'value', ['job'])],
+                                 changed='lm-clean-prune.n_clicks')
+            backend.assert_called_once_with('a'*64, '/storage/prune', 'POST',
+                                            dict(job_ids=['job'], keep=1, milestones=False), timeout=120)
+        self.assertIn('Spazio restituito', result['lm-clean-status']['children'])
+        self.assertFalse(result['lm-clean-confirm']['displayed'])
+        with patch('acan.vis.generative.backend', return_value=dict(deleted=['job'], skipped=[], bytes=1)) as backend:
+            result = self.invoke('..lm-clean-status.children...lm-clean-jobs.value...lm-clean-confirm.displayed',
+                                 [('lm-clean-prune', 'n_clicks', 0), ('lm-clean-delete', 'n_clicks', 1),
+                                  ('lm-clean-confirm', 'submit_n_clicks', 0)],
+                                 [('lm-workspace', 'data', 'a'*64), ('lm-clean-jobs', 'value', ['job'])],
+                                 changed='lm-clean-delete.n_clicks')
+            backend.assert_not_called()                                # asks first: nothing is deleted at once
+        self.assertTrue(result['lm-clean-confirm']['displayed'])
+        with patch('acan.vis.generative.backend', return_value=dict(deleted=['job'], skipped=[], bytes=1024)) as backend:
+            result = self.invoke('..lm-clean-status.children...lm-clean-jobs.value...lm-clean-confirm.displayed',
+                                 [('lm-clean-prune', 'n_clicks', 0), ('lm-clean-delete', 'n_clicks', 0),
+                                  ('lm-clean-confirm', 'submit_n_clicks', 1)],
+                                 [('lm-workspace', 'data', 'a'*64), ('lm-clean-jobs', 'value', ['job'])],
+                                 changed='lm-clean-confirm.submit_n_clicks')
+            backend.assert_called_once_with('a'*64, '/storage/delete', 'POST', dict(job_ids=['job']), timeout=120)
+        self.assertIn('Progetti eliminati: 1', result['lm-clean-status']['children'])
+        self.assertFalse(result['lm-clean-confirm']['displayed'])
+
     def test_public_defaults_survive_worker_catalog_loading(self):
         result = self.invoke('..lm-public-dataset.options', [('lm-state', 'data', None),
                              ('lm-public-dataset', 'value', 'dante-it')])

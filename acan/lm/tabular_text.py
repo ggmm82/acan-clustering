@@ -227,7 +227,8 @@ class MultiViewTabularEncoder:
     """
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
-                 ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True):
+                 ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
+                 segments=32):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -250,6 +251,7 @@ class MultiViewTabularEncoder:
         self.max_local_order = max(1, int(max_local_order))
         self.ema_horizons = tuple(sorted({int(h) for h in ema_horizons if int(h) >= 2}))
         self.episodic = bool(episodic)
+        self.segments = max(1, int(segments))              # phase of the position inside a segment
         self._names, self._slices = self._build_schema()
 
     def _build_schema(self):
@@ -312,11 +314,16 @@ class MultiViewTabularEncoder:
             names += [f'ema_{h}_{j}' for j in range(self.context_dim)]
         names += [f'global_prefix_{j}' for j in range(self.context_dim)]
         names.append('log_prefix_length')
+        names += ['position_sin', 'position_cos']
+        if self.episodic:
+            names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
+            names.append('episodic_support')
         return names
 
     @property
     def compact_width(self):
-        return self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
+        width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1 + 2
+        return width + self.target_dim + 1 if self.episodic else width
 
     @property
     def view_slices(self):
@@ -525,6 +532,11 @@ class MultiViewTabularEncoder:
             merged['ep_sources'] = srcs
         return merged
 
+    def _phase(self, log_position):
+        # Where the position falls inside its segment of segments rows: the phase of the step.
+        position = np.round(np.expm1(np.asarray(log_position, np.float32))).astype(np.int64)
+        return ((position % self.segments) + 0.5) / float(self.segments)
+
     def compact_features_from_views(self, views, positions=None):
         """Build the non-redundant continuous predictor matrix ``X in R^{P x compact_width}`` for ``ConceptModel``."""
         lx = views['local_x']
@@ -538,6 +550,11 @@ class MultiViewTabularEncoder:
         gx = views['global_x']
         blocks.append(gx[sl, :d_x])
         blocks.append(gx[sl, -1:])
+        angle = 2*np.pi*self._phase(gx[sl, -1:])                # where the position falls in its segment
+        blocks.append(np.hstack([np.sin(angle), np.cos(angle)]))
+        if self.episodic:                                       # the document's own cue memory, row by row
+            blocks.append(views['ep_mu'][sl])
+            blocks.append(views['ep_support'][sl][:, None])
         return np.hstack(blocks).astype(np.float32)
 
     def compact_row_from_snap(self, snap):
@@ -549,6 +566,11 @@ class MultiViewTabularEncoder:
         gx = snap['global_x']
         parts.append(gx[:d_x])
         parts.append(gx[-1:])
+        angle = float(2*np.pi*self._phase(np.array([[gx[-1]]], np.float32))[0, 0])
+        parts.append(np.array([np.sin(angle), np.cos(angle)], np.float32))
+        if self.episodic:
+            parts.append(snap['ep_mu'])
+            parts.append(np.array([snap['ep_support']], np.float32))
         return np.concatenate(parts).astype(np.float32)
 
     def discrete_keys_from_views(self, views, positions=None):
