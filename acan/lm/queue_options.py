@@ -20,7 +20,8 @@ COMMON = dict(protocol='controlled-v1', routing_profile='concept-pairs-v1', arch
               passes=0, warm_start=False, vocabulary=32000, concept_piece=1_000_000)
 TABULAR = dict(tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
-               tabular_decode_temperature=1.0)
+               tabular_decode_temperature=1.0, tabular_growth_every=200_000, tabular_symbol_keys=3,
+               tabular_seed_keys=512, tabular_seed_step=64, tabular_seed_least=48)
 # The old concept model is read-only for saved checkpoints: these options stay accepted for projects created before
 # the switch, but the GUI and the profile of new projects never send them.
 LEGACY = dict(concept_memory_mb=0, concept_context=512, concept_network_growth=True,
@@ -63,7 +64,12 @@ def validate_options(options, legacy=False):
                                ('tabular_max_concepts', 2, 'Concetti massimi'),
                                ('tabular_max_tokens', 0, 'Token massimi'),
                                ('tabular_step_rows', 1, 'Token per passo'),
-                               ('tabular_max_rows', 0, 'Righe di addestramento')]:
+                               ('tabular_max_rows', 0, 'Righe di addestramento'),
+                               ('tabular_growth_every', 0, 'Token tra due proposte di crescita'),
+                               ('tabular_symbol_keys', 0, 'Colonne della chiave del simbolo precedente'),
+                               ('tabular_seed_keys', 0, 'Concetti per i simboli più frequenti'),
+                               ('tabular_seed_step', 0, 'Concetti nuovi per blocco dai simboli del flusso'),
+                               ('tabular_seed_least', 1, 'Righe minime di un simbolo nel blocco')]:
             value = extra[key]
             if isinstance(value, bool) or not isinstance(value, int) or value < lo:
                 raise ValueError(f'{label}: un intero maggiore o uguale a {lo}.')
