@@ -312,11 +312,15 @@ class MultiViewTabularEncoder:
             names += [f'ema_{h}_{j}' for j in range(self.context_dim)]
         names += [f'global_prefix_{j}' for j in range(self.context_dim)]
         names.append('log_prefix_length')
+        if self.episodic:
+            names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
+            names.append('episodic_support')
         return names
 
     @property
     def compact_width(self):
-        return self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
+        width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
+        return width + self.target_dim + 1 if self.episodic else width
 
     @property
     def view_slices(self):
@@ -538,6 +542,9 @@ class MultiViewTabularEncoder:
         gx = views['global_x']
         blocks.append(gx[sl, :d_x])
         blocks.append(gx[sl, -1:])
+        if self.episodic:                                       # the document's own cue memory, row by row
+            blocks.append(views['ep_mu'][sl])
+            blocks.append(views['ep_support'][sl][:, None])
         return np.hstack(blocks).astype(np.float32)
 
     def compact_row_from_snap(self, snap):
@@ -549,6 +556,9 @@ class MultiViewTabularEncoder:
         gx = snap['global_x']
         parts.append(gx[:d_x])
         parts.append(gx[-1:])
+        if self.episodic:
+            parts.append(snap['ep_mu'])
+            parts.append(np.array([snap['ep_support']], np.float32))
         return np.concatenate(parts).astype(np.float32)
 
     def discrete_keys_from_views(self, views, positions=None):

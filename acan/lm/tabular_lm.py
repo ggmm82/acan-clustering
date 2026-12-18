@@ -83,7 +83,7 @@ class TabularNextTokenModel:
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
                  covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0,
-                 **concept_options):
+                 episodic=False, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -95,6 +95,7 @@ class TabularNextTokenModel:
         self.embed_dim = int(embed_dim)
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
+        self.episodic = bool(episodic)                 # per-document cue memory of the encoder
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
         self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbols
@@ -163,7 +164,7 @@ class TabularNextTokenModel:
             max_local_order=3,
             anchor_dim=min(16, d_ctx),
             eos=self.eos,
-            episodic=False,
+            episodic=self.episodic,
         )
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.compact_feature_names)
@@ -826,6 +827,7 @@ class TabularNextTokenModel:
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
             auto_dim=meta.get('auto_dim', True), symbol_keys=meta.get('symbol_keys', 0),
+            episodic=bool(meta.get('episodic', False)),
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(

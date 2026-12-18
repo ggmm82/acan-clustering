@@ -365,6 +365,34 @@ class SymbolCutsTest(unittest.TestCase):
         np.testing.assert_allclose(loaded.logp(self.ids), self.model.logp(self.ids), rtol=1e-5, atol=1e-5)
 
 
+class EpisodicEncodingTest(unittest.TestCase):
+    """The document's own cue memory is a column group of the causal table, read like the others."""
+
+    vocab, docs = make_corpus()
+
+    def test_the_episodic_cols_are_added_read_and_saved(self):
+        plain = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+        plain.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=True)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        width = model.causal_encoder.target_dim
+        self.assertEqual(len(model._names), len(plain._names) + width + 1)
+        self.assertEqual([n for n in model._names if n.startswith('episodic_')],
+                         [f'episodic_sem_{j}' for j in range(width)] + ['episodic_support'])
+        ids = self.docs[22]
+        distribution = model.distribution(ids[:20])
+        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
+        np.testing.assert_allclose(model.cursor(ids[:20]).distribution(), distribution, rtol=1e-6, atol=1e-9)
+        self.assertTrue(np.isfinite(model.logp(ids)).all())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        self.assertEqual(loaded._names, model._names)
+        self.assertTrue(loaded.causal_encoder.episodic)
+        np.testing.assert_allclose(loaded.logp(ids), model.logp(ids), rtol=1e-5, atol=1e-5)
+
+
 if __name__ == '__main__':
     unittest.main()
 

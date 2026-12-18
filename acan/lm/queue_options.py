@@ -20,7 +20,8 @@ COMMON = dict(protocol='controlled-v1', routing_profile='concept-pairs-v1', arch
               passes=0, warm_start=False, vocabulary=32000, concept_piece=1_000_000)
 TABULAR = dict(tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
-               tabular_decode_temperature=1.0, tabular_growth_every=200_000, tabular_symbol_keys=3)
+               tabular_decode_temperature=1.0, tabular_growth_every=200_000, tabular_symbol_keys=3,
+               tabular_covariance=False, tabular_episodic=True)
 # The old concept model is read-only for saved checkpoints: these options stay accepted for projects created before
 # the switch, but the GUI and the profile of new projects never send them.
 LEGACY = dict(concept_memory_mb=0, concept_context=512, concept_network_growth=True,
@@ -112,7 +113,8 @@ def validate_options(options, legacy=False):
         if any(not isinstance(extra[key], bool) for key in ('concept_network_growth', 'concept_receptive_growth')):
             raise ValueError('Parametro non valido: concept_network_growth o concept_receptive_growth')
         selected = {**COMMON, **TABULAR, **LEGACY}
-    if any(not isinstance(extra[key], bool) for key in ('chat_probes', 'auto_resume', 'warm_start')):
+    if any(not isinstance(extra[key], bool) for key in ('chat_probes', 'auto_resume', 'warm_start',
+                                                           'tabular_covariance', 'tabular_episodic')):
         raise ValueError('Parametro non valido: chat_probes, auto_resume o warm_start')
     if isinstance(extra['passes'], bool) or not isinstance(extra['passes'], (int, float)) or not 0 <= extra['passes'] <= 1000:
         raise ValueError('Giri sul testo: da 0 (usa i passi) a 1000.')

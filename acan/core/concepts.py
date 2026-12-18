@@ -272,7 +272,7 @@ class ConceptModel:
         Only the working level, after the search: the search stays linear in the attributes.
         """
         block = np.array([j for j, name in enumerate(self.encoder.numeric) if name not in self.labels], int)
-        if not (self.covariance and self.labels and 1 < len(block) <= self.covariance_attributes
+        if not (self.covariance and 1 < len(block) <= self.covariance_attributes
                 and bool((data[1][:, block] > 0).all())):
             return
         plain, before = self.statistics, self._score(self.statistics, data, weights, judged)
