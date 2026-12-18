@@ -248,6 +248,44 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(restored['kappa'], head['kappa'])
         np.testing.assert_allclose(loaded.logp(calibration[2]), expected, rtol=1e-5, atol=1e-5)
 
+class SymbolKeysTest(unittest.TestCase):
+    """The identity of the last symbol enters the table as bucket columns of the graph."""
+
+    vocab, docs = make_corpus()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = UnifiedTabularLM(
+            cls.vocab, embed_dim=12, max_concepts=24, seed=5, symbol_keys=3,
+        ).fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
+        cls.ids = cls.docs[22]
+
+    def test_the_last_symbol_is_a_column_of_the_causal_table(self):
+        model = self.model
+        self.assertEqual(model.model.encoder.categorical, ['key0', 'key1', 'key2'])
+        frame = model._table(self.ids)
+        self.assertEqual(list(frame.columns), list(model._names) + ['key0', 'key1', 'key2'])
+        np.testing.assert_array_equal(frame['key0'].to_numpy().astype(int), self.ids[:-1] & 31)
+        np.testing.assert_array_equal(frame['key1'].to_numpy().astype(int), (self.ids[:-1] >> 5) & 31)
+        self.assertEqual(model.model.statistics['N'].shape[1], model.model.encoder.width)
+
+    def test_the_reading_and_the_cursor_use_the_same_table(self):
+        distribution = self.model.distribution(self.ids[:16])
+        np.testing.assert_allclose(self.model.cursor(self.ids[:16]).distribution(), distribution, rtol=1e-6, atol=1e-9)
+        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
+
+    def test_a_model_with_the_keys_saves_and_loads_the_same_reading(self):
+        expected = self.model.logp(self.ids)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            self.model.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        self.assertEqual(loaded.symbol_keys, 3)
+        self.assertEqual(loaded.model.encoder.categorical, ['key0', 'key1', 'key2'])
+        np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
+
+
 if __name__ == '__main__':
     unittest.main()
 

@@ -68,7 +68,7 @@ class _CausalTableCursor:
         self.ids.append(int(token))
 
     def distribution(self):
-        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap))
+        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap), last=self.ids[-1] if self.ids else None)
 
 
 class TabularNextTokenModel:
@@ -80,7 +80,7 @@ class TabularNextTokenModel:
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -94,6 +94,8 @@ class TabularNextTokenModel:
         self.covariance = bool(covariance)
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
+        self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbol
+        self.symbol_bits = 5
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
         self._calibration_docs = []
         self._calibration_cache = None
@@ -165,6 +167,24 @@ class TabularNextTokenModel:
         return self.causal_encoder
 
     # ---- text -> causal table ------------------------------------------------------
+    def _with_keys(self, frame, last):
+        """Add the identity of the last symbol to rows, as bucket columns the concepts can read.
+
+        The embeddings say how similar two contexts look; the buckets say which symbol came
+        last (``symbol_bits`` bits each, ``symbol_keys`` columns: 32**3 holds 32768 symbols).
+        A concept can then hold the memory of a lexical context, not only of a region.
+        """
+        if not self.symbol_keys or last is None or not len(frame):
+            return frame
+        last = np.asarray(last, np.int64).reshape(-1)
+        if len(last) != len(frame):
+            return frame
+        mask = (1 << self.symbol_bits) - 1
+        frame = frame.copy()
+        for j in range(self.symbol_keys):
+            frame[f'key{j}'] = ((last >> (self.symbol_bits*j)) & mask).astype(str)
+        return frame
+
     def _table(self, ids, positions=None):
         ids = np.asarray(ids, np.int64).reshape(-1)
         if len(ids) < 2 or self.causal_encoder is None:
@@ -174,7 +194,8 @@ class TabularNextTokenModel:
         pos = pos[(pos >= 0) & (pos < len(ids))]
         if not len(pos):
             return pd.DataFrame(columns=self._names)
-        return pd.DataFrame(self.causal_encoder.compact_features_from_views(views, pos), columns=self._names)
+        frame = pd.DataFrame(self.causal_encoder.compact_features_from_views(views, pos), columns=self._names)
+        return self._with_keys(frame, ids[pos])
 
     @staticmethod
     def _pack(frames, targets, with_targets):
@@ -339,8 +360,9 @@ class TabularNextTokenModel:
         return self
 
     # ---- reading -------------------------------------------------------------------
-    def distribution_row(self, row):
+    def distribution_row(self, row, last=None):
         frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
+        frame = self._with_keys(frame, None if last is None else np.asarray([last], np.int64))
         probability, _ = self.model.predict_proba(frame, 'y')
         return np.asarray(probability[0], np.float64)
 
@@ -646,6 +668,7 @@ class TabularNextTokenModel:
             token = int(full[pos])
             row = enc.compact_features_from_views(views, np.array([src], np.int64))[0]
             frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
+            frame = self._with_keys(frame, np.asarray([full[src]], np.int64))
             t = self.model.assignments(frame)[0]
             prob = np.asarray(self.model.predict_proba(frame, 'y')[0][0], np.float64)
             best_k = int(np.argmax(t))
@@ -688,6 +711,8 @@ class TabularNextTokenModel:
             episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
+            symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits,
+            key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
         )
         levels = list(getattr(cm, 'levels', None) or ())
         meta['levels'] = [dict(depth=int(lv.get('depth', i + 1)), concepts=int(lv.get('concepts', 0)))
@@ -712,7 +737,7 @@ class TabularNextTokenModel:
             tensors['head.prior'] = np.ascontiguousarray(np.asarray(head['prior']).reshape(-1), np.float64)
         for i, part in enumerate(shallow):
             tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
-        for key in STAT_KEYS:
+        for key in STAT_KEYS + ('N',):
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
             if cm.above is not None and key in cm.above:
@@ -753,7 +778,8 @@ class TabularNextTokenModel:
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
-            auto_dim=meta.get('auto_dim', True), **(meta.get('concept_options') or {}),
+            auto_dim=meta.get('auto_dim', True), symbol_keys=meta.get('symbol_keys', 0),
+            **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(
             obj.vocabulary,
@@ -769,11 +795,19 @@ class TabularNextTokenModel:
         obj.encoder = enc
         obj._names = list(meta['feature_names'])
         obj._doc_p90 = float(meta.get('doc_p90', 0.0))
+        obj.symbol_bits = int(meta.get('symbol_bits', 5) or 5)
         cm = ConceptModel(max_concepts=obj.max_concepts, seed=obj.seed,
                           covariance=obj.covariance, **obj.concept_options)
         encoder = Encoder()
         encoder.numeric = list(obj._names)
-        encoder.categorical, encoder.categories, encoder.offsets, encoder.width = [], {}, {}, 0
+        keys = {name: list(values) for name, values in (meta.get('key_categories') or {}).items()}
+        encoder.categorical = list(keys)
+        encoder.categories = keys
+        encoder.offsets, width = {}, 0
+        for name in encoder.categorical:
+            encoder.offsets[name] = width
+            width += len(encoder.categories[name])
+        encoder.width = width
         encoder.mean = tensors['cm.mean'].astype(np.float64)
         encoder.std = tensors['cm.std'].astype(np.float64)
         cm.encoder = encoder
@@ -790,12 +824,16 @@ class TabularNextTokenModel:
         cm.cross = None
         cm.cov = np.zeros(0, int)
         cm.statistics = {key: tensors[f'st.{key}'].astype(np.float64) for key in STAT_KEYS if f'st.{key}' in tensors}
+        if 'st.N' in tensors:
+            cm.statistics['N'] = tensors['st.N'].astype(np.float64)
         cm.statistics.setdefault('N', np.zeros((len(cm.statistics['C']), 0), np.float64))
         cm.above = (
             {key: tensors[f'ab.{key}'].astype(np.float64) for key in STAT_KEYS if f'ab.{key}' in tensors}
             if meta.get('above') else None
         )
         if cm.above is not None:
+            if 'ab.N' in tensors:
+                cm.above['N'] = tensors['ab.N'].astype(np.float64)
             cm.above.setdefault('N', np.zeros((len(cm.above['C']), 0), np.float64))
         categories = meta.get('categories') or [f't{v}' for v in range(obj.vocabulary)]
         head = dict(categories=list(categories), kappa=float(meta['head_kappa']),

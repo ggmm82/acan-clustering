@@ -292,6 +292,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                     seed=seed,
                     decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
                     growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
+                    symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
                     max_rows=max_rows_opt,
                     progress=report,
                     calibration_sequences=calibration,
