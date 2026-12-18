@@ -148,7 +148,9 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     )
 
     evaluation = judge if judge else tune
-    calibration = tune if (judge and tune) else None
+    # Held-out rows: tune when judge exists, otherwise the evaluation slice itself. They never take
+    # part in training, so they can also judge whether the concept structure may grow block by block.
+    calibration = (tune if (judge and tune) else (evaluation or None)) if config.get('concept_network_growth', True) else None
     eval_batch = None
 
     if previous:
@@ -289,6 +291,10 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                     max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
                     seed=seed,
                     decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+                    growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
+                    symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
+                    covariance=bool(config.get('tabular_covariance', False)),
+                    episodic=bool(config.get('tabular_episodic', True)),
                     max_rows=max_rows_opt,
                     progress=report,
                     calibration_sequences=calibration,

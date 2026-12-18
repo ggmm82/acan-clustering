@@ -242,6 +242,43 @@ class TestProjectManagementAndSeries(unittest.TestCase):
         self.assertFalse(folder.exists())
         self.assertEqual(self.client.get('/state', headers=self.headers).get_json()['jobs'], [])
 
+    def test_storage_and_cleaning_the_old_copies(self):
+        other = {**self.headers, 'X-ACAN-Workspace': 'b'*64}
+        store = self.app.store
+        folder = store.directory('jobs', self.job['id'])
+        for name in ('step-000000000010-x', 'step-000000000020-y', 'milestone-step-000000000100-z', 'best-abc'):
+            path = folder / 'checkpoints' / name
+            path.mkdir(parents=True, exist_ok=True)
+            (path / 'manifest.json').write_text('{}')
+            (path / 'state.json').write_text('{}')
+            (path / 'model.pkl').write_bytes(b'x' * 64)
+        store.update(self.job['id'], status='running', progress=dict(step=20, validation_nll=3.5))
+        listing = self.client.get('/storage', headers=self.headers).get_json()
+        self.assertGreater(listing['disk_total'], 0)
+        self.assertGreaterEqual(listing['disk_free'], 0)
+        entry = listing['jobs'][0]
+        self.assertEqual(entry['id'], self.job['id'])
+        self.assertGreaterEqual(entry['bytes'], 4 * 64)
+        self.assertEqual(entry['checkpoints']['milestone']['count'], 1)
+        self.assertEqual(self.client.get('/storage', headers=other).get_json()['jobs'], [])
+        # a project at work is never pruned nor deleted in bulk
+        self.assertEqual(self.client.post(f"/jobs/{self.job['id']}/prune", headers=self.headers).status_code, 400)
+        bulk = self.client.post('/storage/prune', headers=self.headers, json=dict(job_ids=[self.job['id']])).get_json()
+        self.assertEqual(bulk['pruned'], [])
+        self.assertEqual(bulk['skipped'], [self.job['id']])
+        # paused: the old copies and the milestones give their space back, the best and the last stay
+        store.update(self.job['id'], status='paused')
+        pruned = self.client.post(f"/jobs/{self.job['id']}/prune", headers=self.headers).get_json()
+        self.assertGreater(pruned['bytes'], 0)
+        self.assertEqual(sorted(path.name for path in (folder / 'checkpoints').iterdir()),
+                         ['best-abc', 'step-000000000020-y'])
+        # and a paused project goes whole; nobody else can delete it
+        self.assertEqual(self.client.post('/storage/delete', headers=other, json=dict(job_ids=[self.job['id']])).status_code, 404)
+        gone = self.client.post('/storage/delete', headers=self.headers, json=dict(job_ids=[self.job['id']])).get_json()
+        self.assertEqual(gone['deleted'], [self.job['id']])
+        self.assertGreater(gone['bytes'], 0)
+        self.assertFalse(folder.exists())
+
     def test_verifications_of_a_project_are_listed(self):
         import json
         with self.app.store.db() as db:
