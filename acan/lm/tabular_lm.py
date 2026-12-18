@@ -80,7 +80,8 @@ class TabularNextTokenModel:
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0, seed_keys=0,
+                 **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -95,6 +96,7 @@ class TabularNextTokenModel:
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
         self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbol
+        self.seed_keys = max(0, int(seed_keys))        # concepts given at fit to the most frequent symbols
         self.symbol_bits = 5
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
         self._calibration_docs = []
@@ -312,8 +314,14 @@ class TabularNextTokenModel:
         try:
             model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
             categories = [f't{v}' for v in range(self.vocabulary)]
+            held = next(self._frames(validation, with_targets=True))
             model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [next(self._frames(validation, with_targets=True))], hierarchical=True)
+                                      [held], hierarchical=True)
+            if self.symbol_keys and self.seed_keys:
+                model.seed_keys('y', self._frames(documents, with_targets=True), top=self.seed_keys,
+                                bits=self.symbol_bits,
+                                names=[f'key{j}' for j in range(self.symbol_keys)])
+                model.select_target_kappa('y', [held])
         finally:
             model.report = None
         self.model = model
@@ -718,7 +726,7 @@ class TabularNextTokenModel:
             episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
-            symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits,
+            symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits, seed_keys=self.seed_keys,
             key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
         )
         levels = list(getattr(cm, 'levels', None) or ())
@@ -786,6 +794,7 @@ class TabularNextTokenModel:
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
             auto_dim=meta.get('auto_dim', True), symbol_keys=meta.get('symbol_keys', 0),
+            seed_keys=meta.get('seed_keys', 0),
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(

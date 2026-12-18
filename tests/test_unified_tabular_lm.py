@@ -286,6 +286,46 @@ class SymbolKeysTest(unittest.TestCase):
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
 
+class SeedKeysTest(unittest.TestCase):
+    """The most frequent symbols get a concept of their own at fit: the keys become memory."""
+
+    vocab, docs = make_corpus()
+
+    @classmethod
+    def setUpClass(cls):
+        kwargs = dict(embed_dim=12, max_concepts=64, seed=5, symbol_keys=3)
+        cls.plain = UnifiedTabularLM(cls.vocab, **kwargs).fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
+        cls.seeded = UnifiedTabularLM(cls.vocab, seed_keys=6, **kwargs).fit(cls.docs[:18],
+                                                                          calibration_sequences=cls.docs[18:22])
+        cls.ids = cls.docs[22]
+
+    def test_every_seeded_symbol_is_a_concept_of_the_working_level(self):
+        before, after = self.plain.concepts()[-1], self.seeded.concepts()[-1]
+        self.assertEqual(after - before, 6)
+        model = self.seeded.model
+        head = model.observed_targets['y']
+        self.assertEqual(head['counts'].shape[0], after)
+        self.assertEqual(head['shallow'][-1]['counts'].shape[0], model.levels[-2]['concepts'])
+        self.assertEqual(np.asarray(model.levels[-1]['parents']).shape, (model.levels[-2]['concepts'], after))
+        self.assertEqual(len(head['prior']), self.vocab)
+        self.assertAlmostEqual(float(head['probability'].sum(1).min()), 1.0, places=6)
+
+    def test_the_symbols_born_as_concepts_read_the_next_symbol_better(self):
+        plain = float(np.mean([-self.plain.logp(self.ids).mean()]))
+        seeded = float(np.mean([-self.seeded.logp(self.ids).mean()]))
+        self.assertTrue(np.isfinite(seeded))
+        self.assertLess(seeded, plain)
+
+    def test_a_seeded_model_saves_and_loads_the_same_reading(self):
+        expected = self.seeded.logp(self.ids)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            self.seeded.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        self.assertEqual(loaded.seed_keys, 6)
+        np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == '__main__':
     unittest.main()
 

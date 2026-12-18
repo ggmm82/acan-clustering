@@ -119,7 +119,7 @@ class ConceptModel:
     growth_splits = 8                                           # divisions accepted per block
     growth_cuts = 3                                             # cuts on a key bucket tried per concept
     growth_trials = 24                                          # divisions judged per block
-    calibration_rows = 1024                                     # held-out rows that judge a proposed structure
+    calibration_rows = 2048                                     # held-out rows that judge a proposed structure
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
                  judged_rows=2000, merge_fraction=.05, em_steps=3, restarts=1, restart_rows=5000,
@@ -1579,6 +1579,90 @@ class ConceptModel:
         best = max(candidates, key=lambda candidate: float(scores[candidate].mean()))
         if best != current and self._paired_accepts(scores[best] - scores[current], tolerance):
             head['kappa'], head['graph'] = best
+        head['probability'] = self._head_read(head)
+        return self
+
+    def seed_keys(self, label, chunks, top=512, bits=5, least=32, names=None):
+        """Give a concept to each of the most frequent symbols read from the key columns.
+
+        The key columns say which symbol came last. One concept per frequent symbol is what turns
+        those columns into memory: its statistics are the rows that follow that symbol, its parents
+        the concepts of the level above those rows belong to, and its head the counts of the symbol
+        that follows. The concepts enter with the laws of a birth — the mass of an average concept,
+        the head from the rows' own histogram — so the additive stream goes on refining them.
+        """
+        head = getattr(self, 'observed_targets', {}).get(label)
+        names = list(names) if names is not None else list(getattr(self.encoder, 'categorical', None) or ())
+        if head is None or 'counts' not in head or not names or int(top) < 1:
+            return self
+        chunks = list(chunks)
+        if not chunks:
+            return self
+        mask = (1 << int(bits)) - 1
+
+        def symbols(frame):
+            code = np.zeros(len(frame), np.int64)
+            for j, name in enumerate(names):
+                code |= (frame[name].astype(np.int64).to_numpy() & mask) << (int(bits)*j)
+            return code
+        frequency = {}
+        for frame, values in chunks:
+            tokens, counts = np.unique(symbols(frame), return_counts=True)
+            for token, count in zip(tokens, counts):
+                frequency[int(token)] = frequency.get(int(token), 0) + int(count)
+        chosen = [token for token, count in sorted(frequency.items(), key=lambda item: (-item[1], item[0]))
+                  if count >= int(least)]
+        room = max(int(self.max_concepts) - len(self.statistics['C']), 0)
+        chosen = chosen[:min(int(top), room)]
+        if not chosen:
+            return self
+        columns = {token: i for i, token in enumerate(chosen)}
+        width = head['counts'].shape[1]
+        parts = {token: [] for token in chosen}
+        above_parts = {token: [] for token in chosen}
+        counts = np.zeros((len(chosen), width))
+        weights = self._weights(0.)
+        for frame, values in chunks:
+            if not len(frame):
+                continue
+            data = self._seen(self.encoder.transform(frame))[0]
+            above = self._above_membership(data, weights)
+            code = symbols(frame)
+            values = np.asarray(values, np.int64)
+            for token, i in columns.items():
+                rows = np.flatnonzero(code == token)
+                if not len(rows):
+                    continue
+                parts[token].append(self._statistics(np.ones((len(rows), 1)), tuple(block[rows] for block in data)))
+                if above is not None:
+                    above_parts[token].append(above[rows])
+                np.add.at(counts[i], values[rows], 1.)
+        totals, factors = {}, {}
+        mean_mass = float(self.statistics['C'].mean())
+        for token in chosen:
+            total = parts[token][0]
+            for part in parts[token][1:]:
+                total = {key: value + part[key] for key, value in total.items()}
+            totals[token] = total
+            factors[token] = mean_mass / max(float(total['C'][0]), 1e-12)
+        statistics = {key: np.concatenate([value, np.concatenate([totals[token][key]*factors[token] for token in chosen])])
+                      for key, value in self.statistics.items()}
+        levels = getattr(self, 'levels', None) or ()
+        if len(levels) >= 2 and levels[-1].get('parents') is not None:
+            columns_parents = []
+            for token in chosen:
+                if above_parts[token]:
+                    share = np.concatenate(above_parts[token]).mean(0)
+                else:
+                    share = np.full(np.asarray(levels[-1]['parents']).shape[0], 1. / max(np.asarray(levels[-1]['parents']).shape[0], 1))
+                share = np.asarray(share, np.float64)
+                columns_parents.append(share / max(float(share.sum()), 1e-12))
+            levels[-1]['parents'] = np.concatenate([np.asarray(levels[-1]['parents'], np.float64),
+                                                    np.stack(columns_parents, axis=1)], axis=1)
+        self._set_statistics(statistics)
+        head['counts'] = np.vstack([head['counts'], counts])
+        head['mass'] = head['counts'].sum(1, keepdims=True)
+        head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
         head['probability'] = self._head_read(head)
         return self
 
