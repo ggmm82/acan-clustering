@@ -644,7 +644,7 @@ class ConceptModel:
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
 
-    def partial_fit(self, frame, labels=(), step=.5, calibration=None, judged=None):
+    def partial_fit(self, frame, labels=(), step=.5, calibration=None, judged=None, targets=None):
         """One online natural-EM step on a new block, keeping the concepts learned so far.
 
         ``step`` is the rate of the natural-EM update ``S' = (1-step) S + step batch``; ``None``
@@ -662,7 +662,9 @@ class ConceptModel:
         (the two children add back to the parent) and a union adds them, so nothing learned is lost.
         ``judged`` — the label of an observed target and its values for the calibration rows —
         makes the proposals judged on the log-likelihood of those values instead of the
-        unsupervised reading of the features.
+        unsupervised reading of the features; ``targets``, when given, are the values of the
+        same target column for the rows of the block, from which each new concept starts its
+        counts.
         """
         if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
             return self.fit(frame, labels)
@@ -680,7 +682,7 @@ class ConceptModel:
         if (calibration is not None and len(calibration)
                 and (not self.growth_every or grown is None or self.rows - grown >= self.growth_every)):
             self._growth_rows = self.rows
-            statistics = self._grow(statistics, data, t, reading, calibration, weights, judged=judged)
+            statistics = self._grow(statistics, data, t, reading, calibration, weights, judged=judged, block_targets=targets)
         self._set_statistics(statistics)
         return self
 
@@ -793,16 +795,31 @@ class ConceptModel:
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
     @staticmethod
-    def _head_candidate(head, operation, first=None, second=None, fraction=None):
-        """A copy of an observed head after a growth operation, without changing the model."""
+    @staticmethod
+    def _head_candidate(head, operation, first=None, second=None, fraction=None, extra=None):
+        """A copy of an observed head after a growth operation, without changing the model.
+
+        ``extra`` carries the counts of the target among the block's rows that each new or divided
+        concept claims (a histogram over the categories): a division adds the histogram of its own
+        rows to its share of the parent's counts, a birth starts from the histogram of the rows it
+        was born for. So a candidate is judged with the evidence it really brings, and two
+        children of a key cut read their own next symbols instead of the parent's.
+        """
         child = dict(head)
         counts = np.array(head['counts'], dtype=np.float64, copy=True)
         if operation == 'split':
             born = counts[first] * (1. - fraction)
             counts[first] = counts[first] * fraction
+            if extra is not None and extra[0] is not None:
+                counts[first] = counts[first] + extra[0]
+            if extra is not None and extra[1] is not None:
+                born = born + extra[1]
             counts = np.vstack([counts, born[None]])
         elif operation == 'append':
-            counts = np.vstack([counts, np.zeros((1, counts.shape[1]))])
+            new = np.zeros((1, counts.shape[1]))
+            if extra is not None:
+                new = new + np.asarray(extra, np.float64)[None, :]
+            counts = np.vstack([counts, new])
         elif operation == 'merge':
             counts[first] = counts[first] + counts[second]
             counts = np.delete(counts, second, axis=0)
@@ -939,7 +956,7 @@ class ConceptModel:
                     return cuts
         return cuts
 
-    def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None):
+    def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None, block_targets=None):
         """Propose births, splits and unions to the working level, judged on calibration rows.
 
         The calibration rows took no part in any estimate, so a proposal is kept when their paired
@@ -967,6 +984,16 @@ class ConceptModel:
             values = np.asarray(judged[1], np.int64)
             if candidate is not None and 'counts' in candidate and len(values) == len(cal[0]):
                 head, targets = candidate, values[rows]
+        block_values = None
+        if head is not None and block_targets is not None:
+            block_values = np.asarray(block_targets, np.int64).reshape(-1)
+            if len(block_values) != len(data[0]):
+                block_values = None
+        def block_counts(part):
+            """Counts of the target among those block rows (empty when the block brought none)."""
+            if block_values is None:
+                return None
+            return np.bincount(block_values[part], minlength=head['counts'].shape[1]).astype(np.float64)
         base = None if head is not None else self._score(statistics, cal, weights, rows)
         target_base = None if head is None else self._head_score(statistics, cal, weights, head, targets, rows)
         x, mask, onehot, hard = data[0], data[1], data[2], weight.argmax(1)
@@ -986,7 +1013,7 @@ class ConceptModel:
             if head is None:
                 gain = self._score(cand, cal, weights, rows) - base
             else:
-                cand_head = self._head_candidate(head, 'append')
+                cand_head = self._head_candidate(head, 'append', extra=block_counts(novel))
                 cand_parents = self._candidate_parents('append', column=column)
                 score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
                 gain = score - target_base
@@ -1010,7 +1037,8 @@ class ConceptModel:
             if head is None:
                 gain = self._score(cand, cal, weights, rows) - base
             else:
-                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction)
+                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction,
+                                                  extra=(block_counts(left), block_counts(right)))
                 cand_parents = self._candidate_parents('split', ci)
                 score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
                 gain = score - target_base

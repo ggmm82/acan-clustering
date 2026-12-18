@@ -336,7 +336,9 @@ class TabularNextTokenModel:
         so the reading stays the same law, and whenever the structure is proposed its
         smoothing is chosen again on the same held-out rows as the counts grow. The held-out
         rows bring their targets: the proposals are judged on the log-likelihood of what the
-        model is for, the next symbol, and not on the unsupervised reading of the features.
+        model is for, the next symbol, and not on the unsupervised reading of the features;
+        the block brings its own, so every new or divided concept is judged with the counts
+        of the symbols it really claims.
         """
         if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
             return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
@@ -344,12 +346,17 @@ class TabularNextTokenModel:
         if not documents:
             return self
         frame = self._pack([self._table(ids) for ids in documents if len(ids) >= 2], [], False)
+        block_targets = np.concatenate([np.asarray(ids, np.int64)[1:] for ids in documents if len(ids) >= 2]) \
+            if len(frame) else None
+        if block_targets is not None and len(block_targets) != len(frame):
+            block_targets = None
         if len(frame):
             pairs = self._calibration_pairs(calibration_sequences) if calibration_sequences is not None else None
             calibration = pairs[0] if pairs is not None else self._calibration_frame(calibration_sequences)
             judged = None if pairs is None else ('y', pairs[1])
             attempt = getattr(self.model, '_growth_rows', None)
-            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration, judged=judged)
+            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration, judged=judged,
+                                   targets=block_targets)
             for part, targets in self._frames(documents, with_targets=True):
                 self.model.update_observed_target('y', part, targets)
             if pairs is not None and getattr(self.model, '_growth_rows', None) != attempt:

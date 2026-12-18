@@ -130,6 +130,26 @@ class OnlineGrowthTests(unittest.TestCase):
         self.assertTrue(np.isfinite(head["probability"]).all())
         self.assertGreaterEqual(len(graph.statistics["C"]), before)
 
+    def test_a_candidate_head_carries_the_counts_of_the_block(self):
+        rng = np.random.default_rng(4)
+        frame = pd.DataFrame(rng.normal(size=(80, 2)), columns=["a", "b"])
+        graph = ConceptModel(max_concepts=8, covariance=False, seed=0).fit(frame)
+        labels = np.tile([0, 1], 40)
+        graph.fit_observed_target("t", ["no", "si"], [(frame, labels)], [(frame, labels)])
+        head = graph.observed_targets["t"]
+        spiked = np.zeros(head["counts"].shape[1])
+        spiked[1] = 30.
+        split = ConceptModel._head_candidate(head, "split", 0, fraction=.5, extra=(spiked, spiked * 0.))
+        self.assertAlmostEqual(float(split["counts"][0, 1] - head["counts"][0, 1] * .5), 30.)
+        self.assertAlmostEqual(float(split["counts"][-1, 1] - head["counts"][0, 1] * .5), 0.)
+        born = ConceptModel._head_candidate(head, "append", extra=spiked)
+        self.assertEqual(born["counts"].shape[0], head["counts"].shape[0] + 1)
+        self.assertAlmostEqual(float(born["counts"][-1, 1]), 30.)
+        self.assertAlmostEqual(float(born["mass"][-1, 0]), 30.)
+        if head["counts"].shape[0] >= 2:
+            merged = ConceptModel._head_candidate(head, "merge", 0, 1)
+            self.assertEqual(merged["counts"].shape[0], head["counts"].shape[0] - 1)
+
     def test_partial_fit_with_calibration_births_a_concept_for_a_new_group(self):
         rng = np.random.default_rng(1)
         centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
