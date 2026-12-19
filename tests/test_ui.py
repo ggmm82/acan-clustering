@@ -460,6 +460,28 @@ class QueueRowTest(unittest.TestCase):
             label = row.children[3].children[1].children
             self.assertIn(expected, label)
 
+    def test_the_page_knows_the_tabular_model_from_its_structure_too(self):
+        from acan.vis.long_training import concept_summary, queue_table
+        job = self.job("learn", 5000)
+        job["progress"].pop("tabular_next", None)          # a summary without the flag, as the worker sent it
+        job["progress"]["structure"]["label"] = "lettura e statistiche"
+        table = queue_table([job])
+        row = table.children[1].children[0]
+        label = row.children[3].children[1].children
+        self.assertIn("lettura e statistiche", label)
+        summary = concept_summary(job["progress"], job["config"], status="running")
+        texts = []
+        def walk(node):
+            if isinstance(node, str):
+                texts.append(node)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+            elif hasattr(node, "children"):
+                walk(node.children)
+        walk(summary)
+        self.assertIn("lettura e statistiche", " ".join(texts))
+
     def test_the_queue_row_shows_the_rows_when_the_total_is_not_known(self):
         from acan.vis.long_training import queue_table
         table = queue_table([self.job("head", 0)])

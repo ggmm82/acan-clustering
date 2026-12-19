@@ -902,7 +902,7 @@ class ConceptModel:
             if review_rows and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
                 self._review(held, self.train_weights)
-            self._tell('learn', rows=rows, total=max(total or 0, rows), concepts=int(len(self.statistics['C'])),
+            self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])),
                        levels=[int(len(lv['mass'])) for lv in self.levels])
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows

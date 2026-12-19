@@ -85,7 +85,7 @@ def queue_table(items):
             share = 100*step/max(job['config']['total_steps'], 1)
         label = '—' if job['status'] == 'created' else f"passo {step:,} di {job['config']['total_steps']:,}" if total else f'passo {step:,}'
         structure = progress.get('structure') or {}
-        if progress.get('tabular_next') and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
+        if tabular_progress(progress) and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
             phase = structure.get('phase')
             done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
             if phase == 'tokens':
@@ -603,8 +603,24 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     ])])
 
 
+FIT_PHASES = ('levels', 'learn', 'head')
+
+
+def tabular_progress(progress):
+    """The model is the tabular one: it says so, or its structure is in a phase of the block fit.
+
+    The old concept network also had a ``scale`` phase, with the width of the pieces: that one is not
+    this model.
+    """
+    progress = progress or {}
+    structure = progress.get('structure') or {}
+    phase = structure.get('phase')
+    return (bool(progress.get('tabular_next')) or phase in FIT_PHASES
+            or (phase == 'scale' and 'width' not in structure))
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
-    if progress.get('tabular_next'):
+    if tabular_progress(progress):
         return _tabular_summary(progress, config, checkpoint_bytes, status)
 
 
