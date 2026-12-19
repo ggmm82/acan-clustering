@@ -80,7 +80,7 @@ class TabularNextTokenModel:
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, episodic=True, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -92,12 +92,11 @@ class TabularNextTokenModel:
         self.embed_dim = int(embed_dim)
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
+        self.episodic = bool(episodic)                 # the document's own memory: a slice of every row
         self.segments = max(1, int(segments))           # phase of the position inside a segment
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
-        self._calibration_docs = []
-        self._calibration_cache = None
         self.multiview = True if multiview is None else bool(multiview)
         if not self.multiview:
             raise ValueError('Il modello unico è tabulare: multiview deve restare attivo.')
@@ -118,14 +117,62 @@ class TabularNextTokenModel:
             return max(4, min(self.vocabulary - 1, max(16, min(req, 32))))
         return max(4, min(req, max(self.vocabulary - 1, 4)))
 
+    @staticmethod
+    def _source(sequences, max_rows=None):
+        """A callable that returns a fresh iterator of documents: a list is one, a corpus is read lazily.
+
+        The whole corpus never has to live in memory: a big corpus is passed as a callable that yields
+        its documents one by one (from a bundle of tokens), and every pass asks it again.
+        """
+        if not callable(sequences):
+            documents = list(sequences)
+            if max_rows:
+                documents = TabularNextTokenModel._trim_causal_sequences(documents, max_rows)
+            return lambda: iter(documents)
+
+        def read():
+            rows = 0
+            for doc in sequences():
+                ids = np.asarray(doc, np.int64).reshape(-1)
+                if len(ids) < 2:
+                    continue
+                if max_rows:
+                    room = int(max_rows) - rows
+                    if room < 2:
+                        return
+                    ids = ids[:room + 1]
+                rows += len(ids) - 1
+                yield ids
+
+        return read
+
+    @staticmethod
+    def _sample_tokens(source, limit=2_000_000):
+        """The first ``limit`` tokens of the corpus, read once: the statistics of the codec, not the corpus."""
+        parts, total = [], 0
+        for doc in source():
+            arr = np.asarray(doc, np.int64).reshape(-1)
+            if not len(arr):
+                continue
+            room = limit - total
+            parts.append(arr[:room])
+            total += min(len(arr), room)
+            if total >= limit:
+                break
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
+
     def _ensure_causal_encoder(self, sequences):
-        doc_lens = [len(s) for s in sequences if len(s) >= 2]
+        doc_lens = [len(s) for s in (sequences() if callable(sequences) else sequences) if len(s) >= 2]
         if doc_lens:
             self._doc_p90 = float(np.percentile(doc_lens, 90))
         if self.causal_encoder is not None:
             return self.causal_encoder
-        non_empty = [np.asarray(s, np.int64).reshape(-1) for s in sequences if len(s) > 0]
-        sample = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.int64)
+        if callable(sequences):
+            sample = self._sample_tokens(self._source(sequences))
+        else:
+            non_empty = [np.asarray(s, np.int64).reshape(-1) for s in sequences if len(s) > 0]
+            sample = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.int64)
+            sample = sample[:2_000_000]
         sample = sample[(sample >= 0) & (sample < self.vocabulary)]
         L = self._target_width()
         d_ctx = min(L, max(8, min(16, L // 2 if L >= 24 else L)))
@@ -164,6 +211,7 @@ class TabularNextTokenModel:
             anchor_dim=min(16, d_ctx),
             eos=self.eos,
             segments=self.segments,
+            episodic=self.episodic,
         )
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.compact_feature_names)
@@ -228,70 +276,6 @@ class TabularNextTokenModel:
                 documents.append(ids)
         return documents
 
-    def _calibration_frame(self, sequences=None):
-        """Held-out rows a structure proposal is judged on, sampled to ``calibration_rows``."""
-        if sequences is None and self._calibration_cache is not None:
-            return self._calibration_cache
-        documents = self._documents(sequences) if sequences is not None else (self._calibration_docs or [])
-        cap = int(getattr(self.model, 'calibration_rows', 1024) or 1024)
-        # A row per token, so the first tokens of the held-out text already hold more rows than are judged.
-        budget, take = cap + len(documents) + 1, []
-        for ids in documents:
-            if len(ids) < 2 or budget <= 0:
-                continue
-            piece = ids[:max(2, min(len(ids), budget))]
-            take.append(piece)
-            budget -= len(piece) - 1
-        frames = [self._table(ids) for ids in take]
-        frames = [frame for frame in frames if len(frame)]
-        if not frames:
-            return None
-        frame = self._pack(frames, [], False)
-        if len(frame) > cap:
-            keep = np.unique(np.linspace(0, len(frame) - 1, cap).round().astype(int))
-            frame = frame.iloc[keep].reset_index(drop=True)
-        if sequences is None:
-            self._calibration_cache = frame
-        return frame
-
-    def _calibration_pairs(self, sequences, cap=None):
-        """Held-out rows and the symbol that follows them, sampled to ``calibration_rows``.
-
-        They serve the recalibration of the lexical head's smoothing while the counts grow: the
-        rows never took part in any count, so the candidate readings can be compared fairly.
-        Only the text the caller gives is used: the rows kept from the fit may later become
-        training rows of the stream, and a reading chosen on counts that contain them would
-        overfit.
-        """
-        documents = self._documents(sequences) if sequences is not None else []
-        cap = int(cap or getattr(self.model, 'calibration_rows', 1024) or 1024)
-        budget, frames, targets = cap + len(documents) + 1, [], []
-        for ids in documents:
-            if len(ids) < 2 or budget <= 0:
-                continue
-            piece = ids[:max(2, min(len(ids), budget))]
-            table = self._table(piece)
-            if len(table):
-                frames.append(table)
-                targets.append(np.asarray(piece, np.int64)[1:])
-            budget -= len(piece) - 1
-        if not frames:
-            return None
-        frame, values = self._pack(frames, targets, True)
-        if len(frame) > cap:
-            keep = np.unique(np.linspace(0, len(frame) - 1, cap).round().astype(int))
-            frame, values = frame.iloc[keep].reset_index(drop=True), values[keep]
-        return frame, values
-
-    def _calibration_pool(self, sequences):
-        """The held-out rows a cut along a symbol name is judged on.
-
-        Larger than the sample every other proposal is judged on: a cut on one name changes the
-        reading only for the rows that carry that name, and the paired test needs enough of them.
-        """
-        cap = int(getattr(self.model, 'calibration_pool', 2048) or 2048)
-        return self._calibration_pairs(sequences, cap=cap)
-
     # ---- learning ------------------------------------------------------------------
     def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
             resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
@@ -300,80 +284,38 @@ class TabularNextTokenModel:
         ``resume`` is a state saved by ``checkpoint(phase, state)``: the passes it names are not run
         again; ``learned`` is the model already found in those passes (levels and statistics).
         """
-        documents = self._documents(sequences, max_rows)
-        if not documents:
-            self._clear_reports()
-            return self
-        self._ensure_causal_encoder(space_sequences if space_sequences is not None else documents)
+        source = self._source(sequences, max_rows)
         validation = self._documents(calibration_sequences)
         if not validation:
+            documents = self._documents(list(source()) if callable(sequences) else sequences, max_rows)
+            if not documents:
+                self._clear_reports()
+                return self
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
+            source = lambda: iter(documents)
+        self._ensure_causal_encoder(space_sequences if space_sequences is not None else source)
         model = learned if learned is not None else ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
                                                                  covariance=self.covariance, **self.concept_options)
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
         try:
-            model.fit_chunks(lambda skip=0: self._frames(documents, skip=skip), labels=(), progress=progress,
+            model.fit_chunks(lambda skip=0: self._frames(source(), skip=skip), labels=(), progress=progress,
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
             categories = [f't{v}' for v in range(self.vocabulary)]
             held = next(self._frames(validation, with_targets=True))
             if 'y' not in getattr(model, 'observed_targets', {}):
-                model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
+                model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
                                           [held], hierarchical=True,
                                           embeddings=self.causal_encoder.target_embeddings)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
         self.model = model
-        self._calibration_docs = [np.asarray(ids, np.int64) for ids in validation]
-        self._calibration_cache = None
         if progress is not None:
             rows = int(getattr(model, 'rows', 0))
             progress(dict(phase='done', rows=rows, total=rows, concepts=self.concepts()))
-        self._clear_reports()
-        return self
-
-    def partial_fit(self, sequences, max_rows=None, step=None, progress=None, calibration_sequences=None):
-        """One incremental step on a new block: additive geometry, additive lexical counts, growth.
-
-        The default ``step=None`` adds the block's sufficient statistics to the ones already
-        accumulated (no forgetting), so the concepts keep sharpening with every token read; a
-        fixed rate is kept for callers that ask for it. The geometry may also grow (a concept
-        for unrecognized rows, a split of a heterogeneous concept, the union of two collinear
-        ones), judged on rows the block never saw; the lexical head follows the new concepts,
-        so the reading stays the same law, and whenever the structure is proposed its
-        smoothing is chosen again on the same held-out rows as the counts grow. The held-out
-        rows bring their targets: the proposals are judged on the log-likelihood of what the
-        model is for, the next symbol, and not on the unsupervised reading of the features;
-        the block brings its own, so every new or divided concept is judged with the counts
-        of the symbols it really claims.
-        """
-        if self.model is None or 'y' not in getattr(self.model, 'observed_targets', {}):
-            return self.fit(sequences, max_rows=max_rows, progress=progress, calibration_sequences=calibration_sequences)
-        documents = self._documents(sequences, max_rows)
-        if not documents:
-            return self
-        frame = self._pack([self._table(ids) for ids in documents if len(ids) >= 2], [], False)
-        block_targets = np.concatenate([np.asarray(ids, np.int64)[1:] for ids in documents if len(ids) >= 2]) \
-            if len(frame) else None
-        if block_targets is not None and len(block_targets) != len(frame):
-            block_targets = None
-        if len(frame):
-            pairs = self._calibration_pairs(calibration_sequences) if calibration_sequences is not None else None
-            pool = self._calibration_pool(calibration_sequences) if calibration_sequences is not None else None
-            calibration = pool[0] if pool is not None else (pairs[0] if pairs is not None else None)
-            judged = None if pool is None else ('y', pool[1])
-            attempt = getattr(self.model, '_growth_rows', None)
-            self.model.partial_fit(frame, labels=(), step=step, calibration=calibration, judged=judged,
-                                   targets=block_targets)
-            for part, targets in self._frames(documents, with_targets=True):
-                self.model.update_observed_target('y', part, targets)
-            if pairs is not None and getattr(self.model, '_growth_rows', None) != attempt:
-                self.model.select_target_kappa('y', [pairs])
-        if progress is not None:
-            progress(dict(phase='done', rows=len(frame), total=len(frame), concepts=self.concepts()))
         self._clear_reports()
         return self
 
@@ -691,7 +633,7 @@ class TabularNextTokenModel:
             rows=int(getattr(cm, 'rows', 0) or 0),
             feature_names=self._names, ema_horizons=list(enc.ema_horizons),
             max_local_order=int(enc.max_local_order), anchor_dim=int(enc.anchor_dim),
-            doc_p90=float(self._doc_p90),
+            episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             segments=self.segments, semantic_weight=float(head.get('semantic_weight', 1.)),
@@ -764,7 +706,7 @@ class TabularNextTokenModel:
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
-            auto_dim=meta.get('auto_dim', True),
+            auto_dim=meta.get('auto_dim', True), episodic=bool(meta.get('episodic', True)),
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(
@@ -775,7 +717,7 @@ class TabularNextTokenModel:
             ema_horizons=tuple(meta.get('ema_horizons') or cls.EMA_HORIZONS),
             max_local_order=int(meta.get('max_local_order', 3)),
             anchor_dim=int(meta.get('anchor_dim', 16)),
-            eos=obj.eos, segments=int(meta.get('segments', 32)),
+            eos=obj.eos, segments=int(meta.get('segments', 32)), episodic=bool(meta.get('episodic', True)),
             profile_embeddings=(np.asarray(tensors['enc.target_embeddings'], np.float32)
                                 if meta.get('profile') else None),
             phase=bool(meta.get('segments')),
@@ -789,6 +731,8 @@ class TabularNextTokenModel:
         encoder = Encoder()
         encoder.numeric = list(obj._names)
         keys = {name: list(values) for name, values in (meta.get('key_categories') or {}).items()}
+        if any(name.startswith(('key', 'back')) for name in keys):
+            raise ValueError('Checkpoint di una versione precedente (colonne di chiave): va riaddestrato.')
         encoder.categorical = list(keys)
         encoder.categories = keys
         encoder.offsets, width = {}, 0

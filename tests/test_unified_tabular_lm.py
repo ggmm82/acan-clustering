@@ -15,24 +15,6 @@ from acan.core.concepts import ConceptModel
 from acan.lm.unified_tabular_lm import UnifiedTabularLM
 
 
-def make_growth_corpus(seed=17, length=40):
-    rng = np.random.default_rng(seed)
-    vocabulary = 48
-    pools = {1: np.arange(10, 17), 2: np.arange(17, 24), 3: np.arange(24, 31)}
-
-    def document(topic):
-        ids = rng.choice(pools[topic], size=length).astype(np.int64)
-        ids[0] = topic
-        ids[3:6] = [7, 8, int(rng.integers(31, 40))]
-        ids[-1] = 0
-        return ids
-
-    first = [document(int(rng.choice([1, 2]))) for _ in range(16)]
-    later = [document(3) for _ in range(10)]
-    calibration = [document(int(rng.choice([1, 2]))) for _ in range(2)] + [document(3) for _ in range(4)]
-    return vocabulary, first, later, calibration
-
-
 def make_corpus(seed=3, docs=24, length=48):
     rng = np.random.default_rng(seed)
     vocabulary = 32
@@ -128,127 +110,6 @@ class UnifiedTabularLMTest(unittest.TestCase):
         self.assertGreater(float(np.abs(expected - head['prior'][None, :]).mean()), 1e-4)
 
 
-class OnlineGrowthTest(unittest.TestCase):
-    """The structure is not decided at the start: a block may add, split and unite concepts."""
-
-    def test_a_block_with_a_new_topic_grows_the_structure_and_is_read_better(self):
-        vocabulary, first, later, calibration = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first, calibration_sequences=calibration)
-        before = len(model.model.statistics['C'])
-        nll_before = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
-        after = before
-        for _ in range(2):
-            model.partial_fit(later, calibration_sequences=calibration)
-            after = len(model.model.statistics['C'])
-            if after > before:
-                break
-        self.assertGreater(after, before)
-        head = model.model.observed_targets['y']
-        self.assertEqual(head['counts'].shape[0], after)
-        self.assertEqual(head['probability'].shape[0], after)
-        self.assertEqual(len(model.model.levels[-1]['mass']), after)
-        parents = np.asarray(model.model.levels[-1]['parents'])
-        self.assertEqual(parents.shape, (len(model.model.levels[-2]['mass']), after))
-        np.testing.assert_allclose(parents.sum(0), 1.0)
-        np.testing.assert_allclose(model.model.levels[-1]['mass'].sum(), 1.0)
-        nll_after = float(np.mean([-model.logp(doc).mean() for doc in calibration[2:]]))
-        self.assertLess(nll_after, nll_before)
-        distribution = model.distribution(calibration[2][:12])
-        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
-
-    def test_the_grown_model_saves_and_loads_the_same_reading(self):
-        vocabulary, first, later, calibration = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first, calibration_sequences=calibration)
-        model.partial_fit(later, calibration_sequences=calibration)
-        documents = calibration[2]
-        expected = model.logp(documents)
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'model.pkl'
-            model.save(path)
-            loaded = UnifiedTabularLM.load(path)
-        self.assertEqual(len(loaded.model.statistics['C']), len(model.model.statistics['C']))
-        np.testing.assert_allclose(loaded.logp(documents), expected, rtol=1e-5, atol=1e-5)
-        info = loaded.graph(top=16, decode=lambda ids: [str(int(i)) for i in ids])
-        self.assertGreater(info['shown'], 0)
-        loaded.partial_fit(later[:4], calibration_sequences=calibration)
-        self.assertTrue(np.all(np.isfinite(loaded.logp(documents))))
-
-    def test_adding_rows_updates_every_level_of_the_head(self):
-        vocabulary, first, later, calibration = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first, calibration_sequences=calibration)
-        head = model.model.observed_targets['y']
-        masses = [float(part['mass'].sum()) for part in head['shallow']] + [float(head['mass'].sum())]
-        model.partial_fit(later, calibration_sequences=[])
-        rows = float(sum(len(doc) - 1 for doc in later))
-        after = [float(part['mass'].sum()) for part in head['shallow']] + [float(head['mass'].sum())]
-        for before_mass, after_mass in zip(masses, after):
-            self.assertAlmostEqual(after_mass - before_mass, rows, places=3)
-        np.testing.assert_allclose(head['probability'].sum(1), 1.0)
-
-    def test_without_calibration_the_structure_does_not_grow(self):
-        vocabulary, first, later, _ = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first)
-        before = len(model.model.statistics['C'])
-        total = float(model.model.statistics['C'].sum())
-        seen = int(model.model.rows)
-        model.partial_fit(later, calibration_sequences=[])
-        self.assertEqual(len(model.model.statistics['C']), before)
-        rows = float(sum(len(doc) - 1 for doc in later))
-        self.assertAlmostEqual(float(model.model.statistics['C'].sum()) - total, rows, places=3)
-        self.assertEqual(int(model.model.rows), seen + int(rows))
-
-
-    def test_the_smoothing_of_the_head_is_chosen_again_as_the_counts_grow(self):
-        vocabulary, first, later, calibration = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first, calibration_sequences=calibration)
-        cm = model.model
-        head = cm.observed_targets['y']
-        pairs = model._calibration_pairs(calibration)
-        self.assertIsNotNone(pairs)
-        self.assertEqual(len(pairs[0]), len(pairs[1]))
-        t = cm.assignments(pairs[0])
-        y = pairs[1]
-        head['kappa'], head['graph'] = 1024.0, True          # out of the grid and the wrong prior mode
-        bad = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
-        cm.select_target_kappa('y', [pairs])
-        fixed = float(np.mean(np.log(np.maximum(np.einsum('ij,ji->i', t, cm._head_read(head, y)), 1e-300))))
-        self.assertGreater(fixed, bad)
-        self.assertNotEqual(head['kappa'], 1024.0)
-        np.testing.assert_allclose(head['probability'], cm._head_read(head))
-
-    def test_the_reading_mode_and_the_smoothing_survive_a_save(self):
-        vocabulary, first, later, calibration = make_growth_corpus()
-        model = UnifiedTabularLM(
-            vocabulary, embed_dim=12, max_concepts=256, seed=5, growth_every=0, covariance=False,
-        ).fit(first, calibration_sequences=calibration)
-        cm = model.model
-        head = cm.observed_targets['y']
-        head['graph'] = False
-        head['target_sum'] = None                            # the plain prior mode: the frequency of the table
-        head['probability'] = cm._head_read(head)
-        np.testing.assert_allclose(
-            head['probability'],
-            categorical_reading(head['counts'], head['mass'], head['distinct'], head['prior'], head['kappa'], np))
-        expected = model.logp(calibration[2])
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'model.pkl'
-            model.save(path)
-            loaded = UnifiedTabularLM.load(path)
-        restored = loaded.model.observed_targets['y']
-        self.assertIs(restored['graph'], False)
-        self.assertEqual(restored['kappa'], head['kappa'])
-        np.testing.assert_allclose(loaded.logp(calibration[2]), expected, rtol=1e-5, atol=1e-5)
-
 class CodecTest(unittest.TestCase):
     """The generative layer is only the codec: text into the causal table, the next token back."""
 
@@ -265,7 +126,7 @@ class CodecTest(unittest.TestCase):
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
         prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
-                    'log_prefix_length', 'position_', 'profile_')
+                    'log_prefix_length', 'position_', 'profile_', 'episodic_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(model.model.encoder.categorical, [])
         head = model.model.observed_targets['y']
@@ -287,6 +148,25 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(loaded._names, self.model._names)
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
+
+    def test_the_episodic_slice_is_part_of_every_row_and_reads_only_the_past(self):
+        model = self.model
+        episodic_cols = [n for n in model._names if n.startswith('episodic_')]
+        width = model.causal_encoder.target_dim
+        self.assertEqual(episodic_cols, [f'episodic_sem_{j}' for j in range(width)] + ['episodic_support'])
+        plain = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=False)
+        self.assertNotIn('episodic_support', plain._ensure_causal_encoder(self.docs[:18]).compact_feature_names)
+        # a pair of salient symbols seen again in the same document leaves a cue in the row
+        salience = model.causal_encoder.salience
+        x, b, w = [int(v) for v in np.argsort(-salience)[:3]]
+        f = int(self.ids[3])
+        doc = np.array([1, x, b, w, f, x, b, w, f, 0], np.int64)
+        self.assertGreater(float(model._table(doc)['episodic_support'].to_numpy().max()), 0.0)
+        # the row of a position never looks at what follows: the table of a prefix has the same rows
+        for cut in (5, 6, len(doc) - 1):
+            full = model._table(doc).iloc[:cut - 1]
+            prefix = model._table(doc[:cut])
+            np.testing.assert_allclose(prefix.to_numpy(np.float64), full.to_numpy(np.float64), rtol=1e-6, atol=1e-6)
 
     def test_the_decode_draws_from_the_distribution_without_guards(self):
         produced = self.model.generate(list(self.ids[:4]), 4, temperature=0.0, seed=0)
