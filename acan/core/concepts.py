@@ -810,9 +810,11 @@ class ConceptModel:
             basis = np.asarray(embeddings, np.float64) if columns is None else np.asarray(embeddings, np.float64)[columns]
             weight = float(head.get('semantic_weight', 1.))
             if weight > 0:
-                ratio = np.maximum(1. + weight * (semantic / np.maximum(head['mass'], 1e-12)) @ basis.T, 1e-6)
-                prior = prior * ratio
-            prior = prior / np.maximum(prior.sum(-1, keepdims=True), 1e-300)
+                # exponential family in the target basis: strictly positive and normalised, no
+                # category is zeroed; the weight is the temperature chosen on validation
+                score = np.clip(weight * (semantic / np.maximum(head['mass'], 1e-12)) @ basis.T, -30., 30.)
+                prior = prior * np.exp(score)
+                prior = prior / np.maximum(prior.sum(-1, keepdims=True), 1e-300)
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
     @staticmethod

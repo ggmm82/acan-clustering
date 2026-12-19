@@ -156,17 +156,14 @@ class TabularNextTokenModel:
         seen_norms = norms[counts > 2]
         med_norm = max(float(np.median(seen_norms)) if len(seen_norms) else float(np.median(norms)), 1e-6)
         e_y_table = (e_y.astype(np.float64) / norms * (2.5 * med_norm * np.tanh(norms / (2.5 * med_norm)))).astype(np.float32)
-        # The context aggregates (local lags, exponential traces, prefix mean) live in the dual
-        # basis of the target: the mean of E_y over the past is, by construction of the
-        # L^2(pi)-orthonormal basis, the projection of the follower profile the concept must read.
-        dual = np.asarray(e_y_table[:, :d_ctx], np.float64)
-        norms = np.maximum(np.linalg.norm(dual, axis=1, keepdims=True), 1e-6)
-        med = max(float(np.median(norms)), 1e-6)
-        e_dual = (dual / norms * np.tanh(norms / med)).astype(np.float32)
+        # The context aggregates stay in the context basis E_x (it tells which token came before, the
+        # geometry partitions by it); the follower profile of the last token E_y[w_t] is a group of
+        # columns of its own, in the target basis: the direction the head must read.
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
             target_embeddings=e_y_table,
-            context_embeddings=e_dual,
+            context_embeddings=e_x,
+            profile_embeddings=e_y_table,
             salience=sal,
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=3,
@@ -771,6 +768,7 @@ class TabularNextTokenModel:
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits, key_groups=self._key_groups(),
             segments=self.segments, semantic_weight=float(head.get('semantic_weight', 1.)),
+            profile=bool(enc.profile),
             key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
         )
         levels = list(getattr(cm, 'levels', None) or ())
@@ -852,6 +850,9 @@ class TabularNextTokenModel:
             max_local_order=int(meta.get('max_local_order', 3)),
             anchor_dim=int(meta.get('anchor_dim', 16)),
             eos=obj.eos, episodic=bool(meta.get('episodic', False)), segments=int(meta.get('segments', 32)),
+            profile_embeddings=(np.asarray(tensors['enc.target_embeddings'], np.float32)
+                                if meta.get('profile') else None),
+            phase=bool(meta.get('segments')),
         )
         obj.causal_encoder = enc
         obj.encoder = enc

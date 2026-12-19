@@ -404,14 +404,18 @@ class SemanticHeadTest(unittest.TestCase):
         cls.model = UnifiedTabularLM(cls.vocab, embed_dim=12, max_concepts=24, seed=5)
         cls.model.fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
 
-    def test_the_context_columns_live_in_the_basis_of_the_target(self):
+    def test_the_profile_of_the_last_token_lives_in_the_basis_of_the_target(self):
         enc = self.model.causal_encoder
-        context = enc.context_embeddings.astype(float)
-        target = enc.target_embeddings[:, :enc.context_dim].astype(float)
-        norms = np.linalg.norm(context, axis=1)*np.linalg.norm(target, axis=1)
-        rows = norms > 1e-9
-        cosine = (context*target).sum(1)[rows]/norms[rows]
-        np.testing.assert_allclose(cosine, 1.0, rtol=1e-4)          # parallel rows: same basis
+        self.assertTrue(enc.profile)
+        frame = self.model._table(self.docs[22])
+        columns = [name for name in frame.columns if name.startswith('profile_')]
+        self.assertEqual(len(columns), enc.target_dim)
+        row = 3
+        np.testing.assert_allclose(frame[columns].to_numpy()[row],
+                                   enc.profile_embeddings[self.docs[22][row]], rtol=1e-5, atol=1e-6)
+        # the context columns stay in the context basis: the two groups are both in the table
+        self.assertEqual(enc.context_embeddings.shape[1], enc.context_dim)
+        self.assertGreater(enc.context_dim, 0)
 
     def test_the_position_in_its_segment_is_a_column(self):
         names = self.model._names

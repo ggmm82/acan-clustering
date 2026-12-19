@@ -228,7 +228,7 @@ class MultiViewTabularEncoder:
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
                  ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
-                 segments=32):
+                 segments=32, profile_embeddings=None, phase=True):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -252,6 +252,11 @@ class MultiViewTabularEncoder:
         self.ema_horizons = tuple(sorted({int(h) for h in ema_horizons if int(h) >= 2}))
         self.episodic = bool(episodic)
         self.segments = max(1, int(segments))              # phase of the position inside a segment
+        self.phase = bool(phase)
+        self.profile = profile_embeddings is not None      # the follower profile of the last token
+        self.profile_embeddings = (self.target_embeddings if profile_embeddings is None
+                                   else np.asarray(profile_embeddings, np.float32))
+        self.profile_dim = int(self.profile_embeddings.shape[1]) if self.profile else 0
         self._names, self._slices = self._build_schema()
 
     def _build_schema(self):
@@ -314,7 +319,10 @@ class MultiViewTabularEncoder:
             names += [f'ema_{h}_{j}' for j in range(self.context_dim)]
         names += [f'global_prefix_{j}' for j in range(self.context_dim)]
         names.append('log_prefix_length')
-        names += ['position_sin', 'position_cos']
+        if self.phase:
+            names += ['position_sin', 'position_cos']
+        if self.profile:
+            names += [f'profile_{j}' for j in range(self.profile_dim)]
         if self.episodic:
             names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
             names.append('episodic_support')
@@ -322,7 +330,9 @@ class MultiViewTabularEncoder:
 
     @property
     def compact_width(self):
-        width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1 + 2
+        width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
+        width += 2 if self.phase else 0
+        width += self.profile_dim if self.profile else 0
         return width + self.target_dim + 1 if self.episodic else width
 
     @property
@@ -454,11 +464,18 @@ class MultiViewTabularEncoder:
                         ep_sources[t] = list(srcs)
                         ep_follow[t] = dict(fol) if with_follow else None
 
+        if self.episodic:
+            # the cue is a direction bounded in norm (<= 1) and a support in [0, 1]: a Gaussian attribute
+            norms = np.linalg.norm(ep_mu, axis=1, keepdims=True)
+            ep_mu = (ep_mu / np.maximum(norms, 1e-6) * np.tanh(norms)).astype(np.float32)
+            ep_sup = np.tanh(ep_sup)
+
         return dict(
             local_keys=local_keys,
             local_x=local_x,
             ema_views=ema_views,
             global_x=global_x,
+            profile_x=self.profile_embeddings[seg] if self.profile else np.zeros((T, 0), np.float32),
             ep_mu=ep_mu,
             ep_support=ep_sup,
             ep_hit=ep_hit,
@@ -479,6 +496,7 @@ class MultiViewTabularEncoder:
                 local_x=np.zeros((0, self._slices['local'][1] - self._slices['local'][0]), np.float32),
                 ema_views={h: np.zeros((0, self.context_dim + self.anchor_dim), np.float32) for h in self.ema_horizons},
                 global_x=np.zeros((0, self.context_dim + self.anchor_dim + 1), np.float32),
+                profile_x=np.zeros((0, self.profile_dim), np.float32),
                 ep_mu=np.zeros((0, self.target_dim), np.float32),
                 ep_support=np.zeros(0, np.float32),
                 ep_hit=np.zeros(0, np.float32),
@@ -514,6 +532,7 @@ class MultiViewTabularEncoder:
             local_x=np.vstack([p['local_x'] for p in parts]),
             ema_views={h: np.vstack([p['ema_views'][h] for p in parts]) for h in self.ema_horizons},
             global_x=np.vstack([p['global_x'] for p in parts]),
+            profile_x=np.vstack([p['profile_x'] for p in parts]),
             ep_mu=np.vstack([p['ep_mu'] for p in parts]),
             ep_support=np.concatenate([p['ep_support'] for p in parts]),
             ep_hit=np.concatenate([p['ep_hit'] for p in parts]),
@@ -550,8 +569,11 @@ class MultiViewTabularEncoder:
         gx = views['global_x']
         blocks.append(gx[sl, :d_x])
         blocks.append(gx[sl, -1:])
-        angle = 2*np.pi*self._phase(gx[sl, -1:])                # where the position falls in its segment
-        blocks.append(np.hstack([np.sin(angle), np.cos(angle)]))
+        if self.phase:
+            angle = 2*np.pi*self._phase(gx[sl, -1:])            # where the position falls in its segment
+            blocks.append(np.hstack([np.sin(angle), np.cos(angle)]))
+        if self.profile:                                        # the follower profile of the last token, E_y[w_t]
+            blocks.append(views['profile_x'][sl])
         if self.episodic:                                       # the document's own cue memory, row by row
             blocks.append(views['ep_mu'][sl])
             blocks.append(views['ep_support'][sl][:, None])
@@ -566,8 +588,11 @@ class MultiViewTabularEncoder:
         gx = snap['global_x']
         parts.append(gx[:d_x])
         parts.append(gx[-1:])
-        angle = float(2*np.pi*self._phase(np.array([[gx[-1]]], np.float32))[0, 0])
-        parts.append(np.array([np.sin(angle), np.cos(angle)], np.float32))
+        if self.phase:
+            angle = float(2*np.pi*self._phase(np.array([[gx[-1]]], np.float32))[0, 0])
+            parts.append(np.array([np.sin(angle), np.cos(angle)], np.float32))
+        if self.profile:
+            parts.append(snap['profile_x'])
         if self.episodic:
             parts.append(snap['ep_mu'])
             parts.append(np.array([snap['ep_support']], np.float32))
@@ -787,11 +812,16 @@ class MultiViewTabularEncoder:
                 mem1=mem1,
             )
 
+        if self.episodic:
+            norms = float(np.linalg.norm(ep_mu))
+            ep_mu = (ep_mu / max(norms, 1e-6) * np.tanh(norms)).astype(np.float32)
+            ep_sup = float(np.tanh(ep_sup))
         snap = dict(
             local_keys=local_keys,
             local_x=local_x,
             ema_views=ema_views,
             global_x=global_x,
+            profile_x=self.profile_embeddings[token] if self.profile else np.zeros(0, np.float32),
             ep_mu=ep_mu,
             ep_support=float(ep_sup),
             ep_count=ep_count,
