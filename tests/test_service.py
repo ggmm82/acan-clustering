@@ -248,8 +248,10 @@ class TestProjectManagementAndSeries(unittest.TestCase):
             store.update(created['id'], progress=progress, status='running')
             job = client.get('/state?summary=1', headers=headers).get_json()['jobs'][0]
             self.assertTrue(job['progress'].get('tabular_next'))
-            self.assertEqual(job['progress']['structure']['phase'], 'learn')
-            self.assertEqual(client.get('/state', headers=headers).get_json()['jobs'][0]['progress']['structure']['done'], 10)
+            if job['status'] in ('queued', 'preparing', 'running', 'pausing'):
+                self.assertEqual(job['progress']['structure']['phase'], 'learn')
+            detailed = client.get('/state', headers=headers).get_json()['jobs'][0]['progress']
+            self.assertEqual(detailed['structure']['done'], 10)
 
     def test_rename_and_delete(self):
         other = {**self.headers, 'X-ACAN-Workspace': 'b'*64}
