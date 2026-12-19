@@ -234,9 +234,13 @@ class TabularNextTokenModel:
         frame = pd.concat(frames, ignore_index=True)
         return (frame, np.concatenate(targets)) if with_targets else frame
 
-    def _frames(self, documents, with_targets=False):
-        frames, targets, pending = [], [], 0
+    def _frames(self, documents, with_targets=False, skip=0):
+        frames, targets, pending, seen = [], [], 0, 0
         for ids in documents:
+            rows = max(len(ids) - 1, 0)
+            if seen + rows <= skip:                             # a pass that goes on from where it stopped
+                seen += rows
+                continue
             table = self._table(ids)
             if not len(table):
                 continue
@@ -337,7 +341,13 @@ class TabularNextTokenModel:
         return self._calibration_pairs(sequences, cap=cap)
 
     # ---- learning ------------------------------------------------------------------
-    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
+    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
+            resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
+        """Learn from a corpus as the tabular model learns from a table: one call, four passes.
+
+        ``resume`` is a state saved by ``checkpoint(phase, state)``: the passes it names are not run
+        again; ``learned`` is the model already found in those passes (levels and statistics).
+        """
         documents = self._documents(sequences, max_rows)
         if not documents:
             self._clear_reports()
@@ -347,17 +357,21 @@ class TabularNextTokenModel:
         if not validation:
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
-        model = ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
-                             covariance=self.covariance, **self.concept_options)
+        model = learned if learned is not None else ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
+                                                                 covariance=self.covariance, **self.concept_options)
         model.key_groups = self._key_groups()
         model.report = progress
+        if resume and resume.get('encoder') is not None:
+            model.encoder = resume['encoder']
         try:
-            model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
+            model.fit_chunks(lambda skip=0: self._frames(documents, skip=skip), labels=(), progress=progress,
+                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
             categories = [f't{v}' for v in range(self.vocabulary)]
             held = next(self._frames(validation, with_targets=True))
-            model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [held], hierarchical=True,
-                                      embeddings=self.causal_encoder.target_embeddings)
+            if 'y' not in getattr(model, 'observed_targets', {}):
+                model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
+                                          [held], hierarchical=True,
+                                          embeddings=self.causal_encoder.target_embeddings)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None

@@ -439,6 +439,27 @@ class SemanticHeadTest(unittest.TestCase):
         np.testing.assert_allclose(zero, without, rtol=1e-6)     # a null profile is no profile
 
 
+class ResumableFitTest(unittest.TestCase):
+    """The chunked fit of the text table can stop after a pass and go on from its state."""
+
+    vocab, docs = make_corpus()
+
+    def test_a_fit_resumed_from_a_pass_ends_as_the_fit_itself(self):
+        states = {}
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
+                  checkpoint=lambda phase, state: states.__setitem__(phase, state))
+        fresh = float(np.mean([-model.logp(d).mean() for d in self.docs[22:]]))
+        self.assertIn('sample', states)
+        self.assertIn('scan', states)
+        for phase in ('sample', 'scan'):
+            again = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+            again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
+            nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))
+            self.assertEqual(again.concepts(), model.concepts())
+            self.assertAlmostEqual(nll, fresh, places=6)
+
+
 if __name__ == '__main__':
     unittest.main()
 
