@@ -234,9 +234,13 @@ class TabularNextTokenModel:
         frame = pd.concat(frames, ignore_index=True)
         return (frame, np.concatenate(targets)) if with_targets else frame
 
-    def _frames(self, documents, with_targets=False):
-        frames, targets, pending = [], [], 0
+    def _frames(self, documents, with_targets=False, skip=0):
+        frames, targets, pending, seen = [], [], 0, 0
         for ids in documents:
+            rows = max(len(ids) - 1, 0)
+            if seen + rows <= skip:                             # a pass that goes on from where it stopped
+                seen += rows
+                continue
             table = self._table(ids)
             if not len(table):
                 continue
@@ -337,7 +341,13 @@ class TabularNextTokenModel:
         return self._calibration_pairs(sequences, cap=cap)
 
     # ---- learning ------------------------------------------------------------------
-    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
+    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
+            resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
+        """Learn from a corpus as the tabular model learns from a table: one call, four passes.
+
+        ``resume`` is a state saved by ``checkpoint(phase, state)``: the passes it names are not run
+        again; ``learned`` is the model already found in those passes (levels and statistics).
+        """
         documents = self._documents(sequences, max_rows)
         if not documents:
             self._clear_reports()
@@ -347,17 +357,21 @@ class TabularNextTokenModel:
         if not validation:
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
-        model = ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
-                             covariance=self.covariance, **self.concept_options)
+        model = learned if learned is not None else ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
+                                                                 covariance=self.covariance, **self.concept_options)
         model.key_groups = self._key_groups()
         model.report = progress
+        if resume and resume.get('encoder') is not None:
+            model.encoder = resume['encoder']
         try:
-            model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
+            model.fit_chunks(lambda skip=0: self._frames(documents, skip=skip), labels=(), progress=progress,
+                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
             categories = [f't{v}' for v in range(self.vocabulary)]
             held = next(self._frames(validation, with_targets=True))
-            model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [held], hierarchical=True,
-                                      embeddings=self.causal_encoder.target_embeddings)
+            if 'y' not in getattr(model, 'observed_targets', {}):
+                model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
+                                          [held], hierarchical=True,
+                                          embeddings=self.causal_encoder.target_embeddings)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
@@ -1008,12 +1022,27 @@ class TabularNextTokenModel:
         return out
 
 
+def save_fit_state(path, state):
+    """The state of a pass of the chunked fit, so another run goes on from there."""
+    import pickle
+    with open(path, 'wb') as stream:
+        pickle.dump(state, stream, protocol=4)
+
+
+def load_fit_state(path):
+    import pickle
+    with open(path, 'rb') as stream:
+        return pickle.load(stream)
+
+
 def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None,
-                             progress=None, calibration_sequences=None, space_sequences=None, **options):
+                             progress=None, calibration_sequences=None, space_sequences=None,
+                             resume=None, checkpoint=None, checkpoint_rows=0, **options):
     """Train the unified tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
         vocabulary, embed_dim=embed_dim, semantic=semantic, eos=int(options.pop('eos', 0)), **options,
     )
     return model.fit(sequences, max_rows=max_rows, progress=progress,
-                     calibration_sequences=calibration_sequences, space_sequences=space_sequences)
+                     calibration_sequences=calibration_sequences, space_sequences=space_sequences,
+                     resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
