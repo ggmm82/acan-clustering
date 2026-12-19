@@ -135,10 +135,11 @@ def answers_view(entries, job=None):
     if not entries:
         return html.P('Ancora nessuna risposta: compaiono al primo salvataggio (ogni 10 passi, ogni 5 minuti e alla fine).', className='small text-muted')
     first, last = entries[0], entries[-1]
-    when = lambda entry: f"righe {entry['rows']:,}" if entry.get('rows') else f"passo {entry.get('step', 0):,}"
+    def when(entry, lead=''):
+        return f"righe {entry['rows']:,}" if entry.get('rows') else f"{lead}passo {entry.get('step', 0):,}"
     header = (f"Ultimo salvataggio: {when(last)}"
               + ('' if last.get('validation_nll') is None else f" · errore sul riferimento {last['validation_nll']:.3f}")
-              + (f" · confronto con {when(first)}" if len(entries) > 1 else ''))
+              + (f" · confronto con {when(first, 'il ')}" if len(entries) > 1 else ''))
     rows = []
     for index, item in enumerate(last['answers']):
         before = first['answers'][index]['answer'] if len(entries) > 1 and index < len(first['answers']) else None
