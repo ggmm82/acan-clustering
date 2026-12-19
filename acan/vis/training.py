@@ -134,17 +134,17 @@ def graph_stats(graph):
                 groups=sum(node.k() for node in graph.clusterModel.values()))
 
 
-PHASES = {'scale': 'Lettura 1 di 3 · scala degli attributi ed estrazione delle righe',
-          'scan': 'Lettura 2 di 3 · concetti specifici a blocchi',
+PHASES = {'scale': 'Lettura 1 di 2 · scala degli attributi',
           'levels': 'Ricerca dei livelli',
-          'finish': 'Lettura 3 di 3 · ogni riga aggiunta ai concetti finali'}
+          'learn': 'Lettura 2 di 2 · ogni riga aggiunta ai concetti'}
 
 
 def progress_view(status, rows):
     """Where the training is, as a share of the whole and as the quantities to show while it runs.
 
-    A table read in chunks goes through four phases (two readings, the search of the levels, a last
-    reading); a table held in memory only searches the levels. The search goes from the specific
+    A table read in chunks goes through two readings (the scale, the search of the levels on the
+    first rows, then every row added to the concepts as it is read); a table held in memory only
+    searches the levels. The search goes from the specific
     concepts to one concept adding together a twentieth at a time, twice (general concepts, then
     what several of them share): its share is how far the number of concepts has come, in logarithm.
     """
@@ -155,17 +155,17 @@ def progress_view(status, rows):
     chunked = rows > 20000
     seconds = status.get('seconds', 0.)
     part = 0.
-    if phase in ('scale', 'scan', 'finish'):
+    if phase in ('scale', 'learn'):
         total = status.get('total') or rows
         part = min(status.get('rows', 0)/max(total, 1), 1.)
     elif status.get('start', 0) > 1:
         within = 1-math.log(max(status['concepts'], 1))/math.log(status['start'])
         part = (status.get('search', 1)-1+within)/2
-    spans = {'scale': (0., .1), 'scan': (.1, .6), 'levels': (.6, .9), 'finish': (.9, 1.)} if chunked else {'levels': (0., 1.)}
+    spans = {'scale': (0., .1), 'levels': (.1, .4), 'learn': (.4, 1.)} if chunked else {'levels': (0., 1.)}
     low, high = spans.get(phase, (0., 1.))
     share = low+(high-low)*part
     facts = [('Righe di addestramento', f'{rows:,}')]
-    if phase in ('scale', 'scan', 'finish'):
+    if phase in ('scale', 'learn'):
         done = status.get('rows', 0)
         facts.append(('Righe lette in questa lettura', f"{done:,} di {status.get('total') or rows:,}"))
     if phase == 'levels':
@@ -174,7 +174,7 @@ def progress_view(status, rows):
         if status.get('score') is not None:
             facts.append(('Errore sulle righe non viste (meno è meglio)', f"{-status['score']:.4f}"))
     elif status.get('concepts') is not None:
-        facts.append(('Concetti nei blocchi' if phase == 'scan' else 'Concetti del livello di lavoro', f"{status['concepts']:,}"))
+        facts.append(('Concetti del livello di lavoro', f"{status['concepts']:,}"))
     facts.append(('Tempo trascorso', duration(seconds)))
     if share > .02:
         facts.append(('Tempo che manca, stima', duration(seconds*(1-share)/share)))

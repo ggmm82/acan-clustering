@@ -139,7 +139,7 @@ def measure(model, pieces, kinds=None, state=None):
     return float(-every.mean())
 
 
-def record_answers(directory, model, tokenizer, state, questions=None, new_tokens=64):
+def record_answers(directory, model, tokenizer, state, questions=None, new_tokens=64, rows=None):
     """The answers to the same questions at every save, as for every project (acan/lm/probes.py).
 
     Drawn with temperature 0.7 from a fixed seed: deterministic, so two saves differ only because the
@@ -157,6 +157,8 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
         paths.append(answer_path(model, ids, produced, tokenizer, state))
     entry = dict(step=state['step'], tokens_trained=state.get('tokens_trained'), validation_nll=state.get('validation_nll'),
                  seconds=time.monotonic()-started, answers=answers)
+    if rows is not None:
+        entry['rows'] = int(rows)
     with (Path(directory)/'answers.jsonl').open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(entry, ensure_ascii=False)+'\n')
     if any(paths):                                       # how the last answers were written: only the latest save, apart
