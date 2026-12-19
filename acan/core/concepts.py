@@ -644,9 +644,11 @@ class ConceptModel:
             step = self.chunk_rows
             self._total = len(frame)
 
+            take = (lambda pos: frame.iloc[pos:pos+step]) if hasattr(frame, 'iloc') else (lambda pos: frame[pos:pos+step])
+
             def read(skip=0):
                 start = max(int(skip or 0), 0)
-                return (frame.iloc[pos:pos+step] for pos in range(start, len(frame), step))
+                return (take(pos) for pos in range(start, len(frame), step))
 
             return self.fit_chunks(read, labels, encoder, progress)
         self.labels = list(labels)
@@ -862,7 +864,12 @@ class ConceptModel:
                 rows += len(frame)
                 if rows >= want:
                     break
-            first = bootstrap[0] if len(bootstrap) == 1 else pd.concat(bootstrap, ignore_index=True)
+            if len(bootstrap) == 1:
+                first = bootstrap[0]
+            elif hasattr(bootstrap[0], 'iloc'):
+                first = pd.concat(bootstrap, ignore_index=True)
+            else:
+                first = np.concatenate(bootstrap, axis=0)
             self.rows = rows
             self.encoder = self.encoder or Encoder().fit(first)
             self._learn(self.encoder.transform(first), progress)
@@ -899,6 +906,8 @@ class ConceptModel:
         t = self._route(self.statistics, data, weights)[0]
         part = self._statistics(t, data)
         self.statistics = {key: value+part[key] for key, value in self.statistics.items()}
+        if self.cross is not None:                              # features recognized together, additive too
+            self.cross = self.cross+self._cross(t, data)
         hard = self._statistics(self._hard(t), data)
         last = self.levels[-1]
         last['statistics'] = self.statistics
@@ -930,6 +939,10 @@ class ConceptModel:
         if not self._paired_accepts(after-before, tolerance=-.1):  # a union must not lose more than a tenth of its SE
             return False
         self.statistics = merged
+        if self.cross is not None:
+            union = self.cross.copy()
+            union[i] = union[i]+union[j]
+            self.cross = np.delete(union, j, axis=0)
         last = self.levels[-1]
         last['statistics'] = merged
         for key, value in last['table'].items():

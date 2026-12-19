@@ -99,3 +99,12 @@ class ChunkedFitTest(unittest.TestCase):
         self.assertEqual(again.rows, model.rows)
         self.assertEqual(again.concepts, model.concepts)
         np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])
+
+    def test_features_recognized_together_are_added_over_every_row(self):
+        model = ConceptModel(max_concepts=16, seed=0, covariance=True, refine_rows=160)
+        model.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40)
+        self.assertIsNotNone(model.cross)
+        self.assertEqual(model.cross.shape[0], len(model.statistics["C"]))
+        np.testing.assert_allclose(model.cross[:, 0, 0], model.statistics["Q"][:, 0], rtol=1e-8)
+        data = model.encoder.transform(self.frame)
+        self.assertTrue(np.isfinite(model._route(model.statistics, data, model.train_weights)[0]).all())

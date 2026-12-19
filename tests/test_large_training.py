@@ -52,15 +52,15 @@ class LargeTrainingTests(unittest.TestCase):
 
     def test_progress_is_a_share_of_the_whole_with_the_quantities_of_the_phase(self):
         self.assertEqual(progress_view(None, 500)['share'], 0.)
-        scan = progress_view(dict(phase='scan', rows=50000, total=100000, concepts=300, seconds=20., memory_mb=512.), 100000)
-        self.assertAlmostEqual(scan['share'], .1+.5*.5)
-        self.assertIn(('Concetti nei blocchi', '300'), scan['facts'])
-        self.assertIn(('Righe lette in questa lettura', '50,000 di 100,000'), scan['facts'])
+        read = progress_view(dict(phase='learn', rows=50000, total=100000, concepts=300, seconds=20., memory_mb=512.), 100000)
+        self.assertAlmostEqual(read['share'], .4+.5*.6)
+        self.assertIn(('Concetti del livello di lavoro', '300'), read['facts'])
+        self.assertIn(('Righe lette in questa lettura', '50,000 di 100,000'), read['facts'])
         small = progress_view(dict(phase='levels', concepts=10, start=100, search=1, score=-.5, seconds=3.), 800)
         self.assertAlmostEqual(small['share'], .25)                 # half of the first of two searches, in logarithm
         self.assertIn(('Errore sulle righe non viste (meno è meglio)', '0.5000'), small['facts'])
         shares = [progress_view(dict(phase=phase, rows=rows, total=10, concepts=5, start=50, search=search), 30000)['share']
-                  for phase, rows, search in (('scale', 5, 1), ('scan', 5, 1), ('levels', 0, 1), ('levels', 0, 2), ('finish', 5, 1))]
+                  for phase, rows, search in (('scale', 5, 1), ('levels', 0, 1), ('levels', 0, 2), ('learn', 5, 1))]
         self.assertEqual(shares, sorted(shares))                    # the phases follow one another
 
     def test_a_process_that_reports_may_take_longer_than_one_that_is_silent(self):
@@ -77,8 +77,9 @@ class LargeTrainingTests(unittest.TestCase):
         seen = []
         graph = train_native(frame, ['kind'], options, seen.append)
         phases = [item['phase'] for item in seen]
-        self.assertEqual(sorted(set(phases), key=phases.index), ['scale', 'scan', 'levels', 'finish'])
-        self.assertEqual(max(item['rows'] for item in seen if item['phase'] == 'scan'), 26000)   # every row, once
+        self.assertEqual(sorted(set(phases), key=phases.index), ['scale', 'levels', 'learn'])
+        self.assertEqual(max(item['rows'] for item in seen if item['phase'] == 'learn'), 26000)   # every row, once
+        self.assertEqual(max(item['rows'] for item in seen if item['phase'] == 'scale'), 26000)
         root = graph.clusterModel[graph.rootId]
         self.assertEqual(root.n, 26000)
         self.assertGreater(root.k(), 1)
