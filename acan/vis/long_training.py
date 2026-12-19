@@ -85,7 +85,7 @@ def queue_table(items):
             share = 100*step/max(job['config']['total_steps'], 1)
         label = '—' if job['status'] == 'created' else f"passo {step:,} di {job['config']['total_steps']:,}" if total else f'passo {step:,}'
         structure = progress.get('structure') or {}
-        if progress.get('tabular_next') and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
+        if tabular_progress(progress) and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
             phase = structure.get('phase')
             done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
             if phase == 'tokens':
@@ -101,6 +101,15 @@ def queue_table(items):
                 sub_txt = (f", blocco {structure['sub_step']}/{structure['sub_total']}"
                            if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
                 label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
+            elif phase in ('scale', 'levels', 'learn', 'head'):
+                names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
+                         'head': 'conteggio della testa'}
+                if piece:
+                    label = f"{names[phase]}: {done:,} di {piece:,} righe"
+                elif done:
+                    label = f"{names[phase]}: {done:,} righe"
+                else:
+                    label = names[phase]
             else:
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
@@ -126,9 +135,11 @@ def answers_view(entries, job=None):
     if not entries:
         return html.P('Ancora nessuna risposta: compaiono al primo salvataggio (ogni 10 passi, ogni 5 minuti e alla fine).', className='small text-muted')
     first, last = entries[0], entries[-1]
-    header = (f"Ultimo salvataggio: passo {last['step']:,}"
+    def when(entry, lead=''):
+        return f"righe {entry['rows']:,}" if entry.get('rows') else f"{lead}passo {entry.get('step', 0):,}"
+    header = (f"Ultimo salvataggio: {when(last)}"
               + ('' if last.get('validation_nll') is None else f" · errore sul riferimento {last['validation_nll']:.3f}")
-              + (f" · confronto con il passo {first['step']:,}" if len(entries) > 1 else ''))
+              + (f" · confronto con {when(first, 'il ')}" if len(entries) > 1 else ''))
     rows = []
     for index, item in enumerate(last['answers']):
         before = first['answers'][index]['answer'] if len(entries) > 1 and index < len(first['answers']) else None
@@ -138,7 +149,7 @@ def answers_view(entries, job=None):
         rows.append(html.Tr([html.Td(item['question']),
                              html.Td(media_view(before or '—', small=True)),
                              html.Td([media_view(item['answer'] or '(nessuna risposta)', small=True), how])]))
-    history = [html.Li(f"passo {entry['step']:,}" + ('' if entry.get('validation_nll') is None else f": {entry['validation_nll']:.3f}"))
+    history = [html.Li(when(entry) + ('' if entry.get('validation_nll') is None else f": {entry['validation_nll']:.3f}"))
                for entry in entries[-10:]]
     return html.Div([html.P(header, className='small'),
                      dbc.Table([html.Thead(html.Tr([html.Th('Domanda'), html.Th('Prima'), html.Th('Adesso')])), html.Tbody(rows)],
@@ -495,7 +506,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     ready = bool(reading(progress))
     piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
     structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
-    network_live = structure if structure.get('phase') == 'network' else None
+    fit_phases = ('network', 'scale', 'levels', 'learn', 'head')
+    network_live = structure if structure.get('phase') in fit_phases else None
     speed = progress.get('tokens_per_second')
     live_speed = (network_live.get('speed') if network_live and network_live.get('speed') else None) or speed
     sub_part = (min(1.0, max(0.0, float(network_live.get('done') or 0) / max(int(network_live.get('piece') or piece), 1)))
@@ -531,6 +543,14 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
             adv_note = f"lettura testo: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
         else:
             adv_note = f"documento ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
+    elif structure and structure.get('phase') in ('scale', 'levels', 'learn', 'head'):
+        adv_val = structure.get('label') or structure.get('phase')
+        if structure.get('piece'):
+            adv_note = f"{int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,} righe"
+        elif structure.get('done'):
+            adv_note = f"{int(structure.get('done') or 0):,} righe"
+        else:
+            adv_note = 'in corso'
     else:
         adv_val = f'{share:.1f}%' if 0 < share < 10 else f'{share:.0f}%'
         live_toks = int(network_live.get('learned') if network_live and network_live.get('learned') is not None else progress.get('tokens_trained', 0))
@@ -561,8 +581,10 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         else (f'{sum(c_levels):,}' if c_levels else '—')
     )
     used_note = 'concetti attivi per livello nel grafo DAG multi-genitore'
-    concepts_val = f'{sum(c_levels):,}' if c_levels else '—'
-    concepts_note = 'split conservativi e fusioni su statistiche sufficienti additive'
+    live_concepts = (network_live.get('concepts') if network_live else None)
+    concepts_val = (f'{sum(c_levels):,}' if c_levels else
+                    (f"{int(live_concepts):,}" if live_concepts else '—'))
+    concepts_note = 'unione delle coppie ridondanti e nuovo apprendimento del grafo a ogni raddoppio delle righe'
     col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
@@ -581,8 +603,24 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     ])])
 
 
+FIT_PHASES = ('levels', 'learn', 'head')
+
+
+def tabular_progress(progress):
+    """The model is the tabular one: it says so, or its structure is in a phase of the block fit.
+
+    The old concept network also had a ``scale`` phase, with the width of the pieces: that one is not
+    this model.
+    """
+    progress = progress or {}
+    structure = progress.get('structure') or {}
+    phase = structure.get('phase')
+    return (bool(progress.get('tabular_next')) or phase in FIT_PHASES
+            or (phase == 'scale' and 'width' not in structure))
+
+
 def concept_summary(progress, config, checkpoint_bytes=None, status=None):
-    if progress.get('tabular_next'):
+    if tabular_progress(progress):
         return _tabular_summary(progress, config, checkpoint_bytes, status)
 
 
@@ -593,7 +631,7 @@ def concept_summary(progress, config, checkpoint_bytes=None, status=None):
     piece = _effective_piece(config, progress)
     structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
     learning = structure if ready and step == 0 else None
-    network = structure if structure.get('phase') == 'network' else None
+    network = structure if structure.get('phase') in ('network', 'scale', 'levels', 'learn', 'head') else None
     live_speed = (network.get('speed') if network and network.get('speed') else None) or speed
     sub_part = (min(1., max(0., network.get('done', 0) / max(network.get('piece') or piece, 1)))
                 if network and ('done' in network) else 0.)

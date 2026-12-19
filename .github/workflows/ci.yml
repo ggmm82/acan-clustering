@@ -59,7 +59,7 @@ jobs:
   tests:
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

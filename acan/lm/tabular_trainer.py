@@ -22,7 +22,7 @@ import numpy as np
 from . import checkpoints
 from .retention import protect, retain_with_milestones
 from .store import atomic_json, digest_file, sync_directory
-from .tabular_lm import TabularNextTokenModel, train_tabular_next_token
+from .tabular_lm import TabularNextTokenModel, load_fit_state, save_fit_state, train_tabular_next_token
 from .unified_concept_lm import _split_documents
 
 
@@ -118,10 +118,148 @@ def _clean_saved_trace(trace, step_tokens, max_step=None):
     return cleaned
 
 
+class _Paused(Exception):
+    """The corpus fit stops at a chunk boundary: the state of the last pass is kept."""
+
+
+def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
+                      eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
+                      pause_requested):
+    """One fit over the whole corpus: two passes, the rows read once as they come, resumable.
+
+    The text table is learned as the tabular model learns a table: the scale, then the graph from
+    the first rows and the exact sums of every row added as the corpus is read, with the union of
+    redundant concepts proposed again every REVIEW_ROWS rows and judged on held-out rows. The
+    state saved after each phase lets the next run go on from there.
+    """
+    from .concept_trainer import piece_from_bundles, record_answers
+
+    fit_path = Path(directory) / 'fit_state.pkl'
+    resume = load_fit_state(fit_path) if fit_path.is_file() else None
+    limit = int(config.get('tabular_max_rows') or 0) or None
+    spans = [(int(a), int(b)) for a, b in (bundles or [(0, total)])]
+    counted = {'rows': 0}
+
+
+    def documents():
+        # the documents of the corpus, bundle by bundle: the corpus is never held whole in memory
+        for a, b in spans:
+            if a >= total:
+                break
+            piece = piece_from_bundles(train, bundles, bundle_offsets, a, min(b, total))
+            for doc in _split_documents(np.asarray(piece, np.int32), eos, max_context):
+                if len(doc) < 2:
+                    continue
+                if limit and counted['rows'] + len(doc) - 1 > limit:
+                    return
+                counted['rows'] += len(doc) - 1
+                yield doc
+    started = time.perf_counter()
+    names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
+             'head': 'conteggio della testa'}
+
+    def answers(model, rows, live=None):
+        record_answers(directory, model, tokenizer,
+                       dict(state, validation_nll=live if live is not None else state.get('validation_nll')),
+                       config.get('probe_prompts') or None, rows=rows)
+
+    def report(event):
+        phase = event.get('phase')
+        if phase is None:                          # a step of the search, not a phase of the fit
+            return
+        rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
+        if not piece and phase in ('scale', 'learn'):
+            piece = int(total or 0)                # the rows of the table are the tokens read
+        elapsed = max(time.perf_counter() - started, 1e-3)
+        if any(key in event for key in ('columns', 'dim', 'horizons')):
+            network = dict(state.get('network') or {})
+            network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
+                           dim=int(event.get('dim') or network.get('dim') or 0),
+                           horizon_names=list(event.get('horizons') or network.get('horizon_names') or []))
+            state['network'] = network
+        levels = event.get('levels')
+        if levels:
+            state['concepts_per_level'] = [int(count) for count in levels]
+        graph = event.get('graph')
+        if graph and graph.get('nodes'):
+            state['network_graph'] = graph
+            state['has_graph'] = True
+        state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
+                                  speed=(rows / elapsed) if rows else state.get('tokens_per_second'),
+                                  live_nll=event.get('live_nll', state.get('validation_nll')), seconds=elapsed,
+                                  concepts=event.get('concepts'), levels=levels, label=names.get(phase, phase))
+        state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
+        live = event.get('live_nll')
+        if live is not None:                       # a point of the curve while the head counts its targets
+            trace = list(state.get('network_trace') or [])
+            at = float(steps) * min(1.0, float(rows) / max(float(total), 1.0)) if total else float(steps)
+            trace.append([round(at, 4), round(float(live), 4)])
+            state['network_trace'] = trace[-512:]
+        store.update(identifier, progress=state)
+        if pause_requested():
+            raise _Paused()
+
+    def checkpoint(phase, snapshot):
+        if phase in ('scale', 'learn'):
+            save_fit_state(fit_path, snapshot)
+        state['fit_phases'] = phase
+
+    try:
+        model = train_tabular_next_token(
+            documents, vocab_size,
+            embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
+            semantic=True, eos=eos,
+            max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
+            seed=int(config.get('seed', 42)),
+            decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+            covariance=bool(config.get('tabular_covariance', False)),
+            episodic=bool(config.get('tabular_episodic', True)),
+            refine_rows=int(config.get('tabular_refine_rows', 20_000) or 20_000),
+            progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
+            decode=tokenizer.decode, answers=answers if config.get('chat_probes') else None,
+        )
+    except _Paused:
+        state.pop('structure', None)
+        store.update(identifier, status='paused', progress=state, error=None)
+        return None, state
+    eval_batch = model.prepare_eval_batch(evaluation, limit=2048) if evaluation else None
+    nll = (model.eval_batch_nll(eval_batch, kinds=kinds, state=state) if eval_batch is not None
+           else _measure_nll(model, evaluation, limit=2048, kinds=kinds, state=state))
+    ppl = float(math.exp(min(nll, 700.0)))
+    mem_b, mem_kib = _rss_bytes()
+    desc = model.describe(decode=tokenizer.decode)
+    graph = model.graph(top=64, decode=tokenizer.decode)
+    if graph and graph.get('nodes'):
+        state['network_graph'] = graph
+        state['has_graph'] = True
+    trace = list(state.get('network_trace') or [])
+    trace.append([float(steps), round(nll, 4)])
+    rows = int(counted['rows'])
+    best_prev = state.get('best_validation_nll')
+    state.update(step=steps, tokens_trained=rows, validation_nll=nll, validation_perplexity=ppl,
+                 best_validation_nll=nll if best_prev is None else min(nll, float(best_prev)),
+                 tokens_per_second=rows / max(time.perf_counter() - started, 1e-3),
+                 memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
+                 process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
+                 network_trace=trace[-512:], **desc)
+    state.pop('structure', None)
+    store.update(identifier, progress=state)
+    store.record(identifier, steps, {key: value for key, value in state.items()
+                                     if key not in ('structure', 'network_graph')}, progress=state)
+    _save_tabular_checkpoint(store, identifier, model, state, directory, identity,
+                             int(config.get('milestone_steps') or 0))
+    if fit_path.is_file():
+        fit_path.unlink()
+    if config.get('chat_probes'):
+        record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
+    store.update(identifier, status='completed', progress=state, error=None)
+    return model, state
+
+
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
                          piece, budget, identity, previous=None, should_pause=None):
     """Learn the unified ``ConceptModel`` hierarchy piece by piece on causal tabular rows with exact additive statistics."""
-    from .concept_trainer import corpus_bundles, piece_from_bundles, previous_checkpoint, record_answers
+    from .concept_trainer import corpus_bundles, previous_checkpoint
     from .media import token_kinds
 
     eos = tokenizer.eos_token_id
@@ -150,8 +288,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     evaluation = judge if judge else tune
     # Held-out rows: tune when judge exists, otherwise the evaluation slice itself. They never take
     # part in training, so they can also judge whether the concept structure may grow block by block.
-    calibration = (tune if (judge and tune) else (evaluation or None)) if config.get('concept_network_growth', True) else None
-    eval_batch = None
+    calibration = tune if (judge and tune) else (evaluation or None)
 
     if previous:
         model, state = load_tabular_checkpoint(previous)
@@ -159,8 +296,6 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         state['network_trace'] = _clean_saved_trace(state.get('network_trace'), step_tokens, max_step=start)
         with store.db() as db:
             db.execute('DELETE FROM metrics WHERE job=? AND step>?', (identifier, start))
-        if model is not None and evaluation:
-            eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
     else:
         model, start = None, 0
         if config.get('warm_start'):
@@ -169,17 +304,9 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                 warm_model, _ = load_tabular_checkpoint(src_cp)
                 if getattr(warm_model, 'vocabulary', 0) == vocab_size and getattr(warm_model, 'eos', 0) == eos:
                     model = warm_model
-                    if evaluation:
-                        eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
 
-        if model is not None:
-            init_nll = (
-                model.eval_batch_nll(eval_batch, kinds=kinds)
-                if eval_batch is not None
-                else _measure_nll(model, evaluation, kinds=kinds)
-            )
-        else:
-            init_nll = float(math.log(max(vocab_size, 2)))
+        init_nll = (_measure_nll(model, evaluation, kinds=kinds) if model is not None and evaluation
+                    else float(math.log(max(vocab_size, 2))))
         mem_b, mem_kib = _rss_bytes()
         state = dict(
             step=0,
@@ -209,10 +336,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         )
         if model is not None:
             state.update(model.describe(decode=tokenizer.decode))
-            if eval_batch is not None:
-                model.eval_batch_nll(eval_batch, kinds=kinds, state=state)
-            else:
-                _measure_nll(model, evaluation, kinds=kinds, state=state)
+            _measure_nll(model, evaluation, kinds=kinds, state=state)
 
     state.update(
         tabular_next=True,
@@ -223,180 +347,14 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if start == 0:
         store.record(identifier, 0, {k: v for k, v in state.items() if k not in ('structure', 'network_graph')}, progress=state)
 
-    save_steps = max(1, int(config.get('save_steps') or 10))
-    save_seconds = max(10, int(config.get('save_seconds') or 300))
     milestone_steps = int(config.get('milestone_steps') or 0)
-    max_rows_opt = int(config.get('tabular_max_rows') or 0) or None
-    last_save_time = time.monotonic()
 
-    for step in range(start + 1, steps + 1):
-        if pause_requested():
-            if model is not None and state.get('step', 0) > 0:
-                _save_tabular_checkpoint(store, identifier, model, state, directory, identity, milestone_steps)
-            state.pop('structure', None)
-            store.update(identifier, status='paused', progress=state)
-            return model, state
-
-        start_at, end_at = (step - 1) * step_tokens, min(step * step_tokens, total)
-        raw_piece = piece_from_bundles(train, bundles, bundle_offsets, start_at, end_at)
-        docs = _documents(raw_piece, eos, max_context, None)
-        if not docs:
-            continue
-
-        piece_len = sum(len(d) - 1 for d in docs)
-        # Measure prequential training NLL on a sample of the unread piece before learning it
-        pre_train_nll = _measure_nll(model, docs[:16], limit=512) if model is not None else float(state['baseline_nll'])
-
-        # Split large steps into balanced sub-blocks for smooth live progress and intra-step NLL trace
-        n_subs = 1 if (piece_len < 60_000 or len(docs) < 4) else min(4, max(2, piece_len // 60_000))
-        doc_splits = [list(chunk) for chunk in np.array_split(np.arange(len(docs)), n_subs) if len(chunk)]
-        sub_total = len(doc_splits)
-
-        step_t0 = time.perf_counter()
-        done_in_step = 0
-        base_trained = int(state.get('tokens_trained') or 0)
-        live_nll = state.get('validation_nll')
-
-        for sub_idx, idx_arr in enumerate(doc_splits, start=1):
-            if pause_requested() and model is not None and sub_idx > 1:
-                break
-            sub_docs = [docs[int(i)] for i in idx_arr]
-            sub_tokens = sum(len(d) - 1 for d in sub_docs)
-
-            def report(event, _done=done_in_step, _sub=sub_idx):
-                elapsed = max(time.perf_counter() - step_t0, 1e-3)
-                cur_done = _done + int(event.get('rows') or 0)
-                spd = cur_done / elapsed if cur_done > 0 else state.get('tokens_per_second')
-                state['structure'] = dict(
-                    phase='network',
-                    done=min(cur_done, piece_len),
-                    piece=piece_len,
-                    learned=base_trained + min(cur_done, piece_len),
-                    sub_step=_sub,
-                    sub_total=sub_total,
-                    speed=spd,
-                    live_nll=live_nll,
-                    seconds=elapsed,
-                    concepts=event.get('concepts'),
-                )
-                store.update(identifier, progress=state)
-
-            if model is None:
-                model = train_tabular_next_token(
-                    sub_docs,
-                    vocab_size,
-                    embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
-                    semantic=True,
-                    eos=eos,
-                    max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
-                    seed=seed,
-                    decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-                    growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
-                    symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
-                    covariance=bool(config.get('tabular_covariance', False)),
-                    episodic=bool(config.get('tabular_episodic', True)),
-                    max_rows=max_rows_opt,
-                    progress=report,
-                    calibration_sequences=calibration,
-                    space_sequences=docs,
-                )
-                if evaluation:
-                    eval_batch = model.prepare_eval_batch(evaluation, limit=2048)
-            else:
-                model.partial_fit(
-                    sub_docs,
-                    max_rows=max_rows_opt,
-                    progress=report,
-                    calibration_sequences=calibration,
-                )
-
-            done_in_step += sub_tokens
-            elapsed = max(time.perf_counter() - step_t0, 1e-3)
-            spd = done_in_step / elapsed
-            if sub_idx < sub_total and evaluation:
-                live_nll = (
-                    model.eval_batch_nll(eval_batch)
-                    if eval_batch is not None
-                    else _measure_nll(model, evaluation, limit=2048)
-                )
-                frac_step = round(float(step - 1) + min(0.995, float(done_in_step) / float(max(piece_len, 1))), 4)
-                trace = list(state.get('network_trace') or [])
-                trace.append([frac_step, round(live_nll, 4)])
-                state['network_trace'] = trace[-512:]
-            desc_live = model.describe()
-            morph_note = (desc_live['network_races'][-1]['choice'] if desc_live.get('network_races') else None)
-            state['structure'] = dict(
-                phase='network',
-                done=done_in_step,
-                piece=piece_len,
-                learned=base_trained + done_in_step,
-                sub_step=sub_idx,
-                sub_total=sub_total,
-                speed=spd,
-                live_nll=live_nll,
-                seconds=elapsed,
-                morph_note=morph_note,
-                network=desc_live.get('network'),
-            )
-            store.update(identifier, progress=state)
-
-        step_elapsed = max(time.perf_counter() - step_t0, 1e-3)
-        speed = done_in_step / step_elapsed
-
-        nll = (
-            model.eval_batch_nll(eval_batch, kinds=kinds, state=state)
-            if eval_batch is not None
-            else _measure_nll(model, evaluation, kinds=kinds, state=state)
-        )
-        ppl = float(math.exp(min(nll, 700.0)))
-        best_prev = state.get('best_validation_nll')
-        best_nll = nll if best_prev is None else min(nll, float(best_prev))
-        mem_b, mem_kib = _rss_bytes()
-
-        desc = model.describe(decode=tokenizer.decode)
-        graph = model.graph(top=64, decode=tokenizer.decode)
-        if graph and graph.get('nodes'):
-            state['network_graph'] = graph
-            state['has_graph'] = True
-
-        new_total_tokens = base_trained + done_in_step
-        trace = list(state.get('network_trace') or [])
-        trace.append([float(step), round(nll, 4)])
-
-        state.update(
-            step=step,
-            tokens_trained=new_total_tokens,
-            training_nll=pre_train_nll,
-            validation_nll=nll,
-            validation_perplexity=ppl,
-            best_validation_nll=best_nll,
-            tokens_per_second=speed,
-            memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
-            process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
-            network_trace=trace[-512:],
-            **desc,
-        )
-        if state.get('baseline_nll') is None:
-            state['baseline_nll'] = nll
-        state.pop('structure', None)
-        store.update(identifier, progress=state)
-        store.record(
-            identifier,
-            step,
-            {key: value for key, value in state.items() if key not in ('structure', 'network_graph')},
-            progress=state,
-        )
-
-        due_time = (time.monotonic() - last_save_time) >= save_seconds
-        if step % save_steps == 0 or due_time or step == steps:
-            _save_tabular_checkpoint(store, identifier, model, state, directory, identity, milestone_steps)
-            last_save_time = time.monotonic()
-            if config.get('chat_probes'):
-                record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
-
-    state['step'] = steps
-    store.update(identifier, status='completed', progress=state, error=None)
-    return model, state
+    if model is not None:
+        raise ValueError('Checkpoint del vecchio protocollo a passi: il modello ora si addestra in un solo fit '
+                         'a blocchi sul corpus; avvia un nuovo progetto.')
+    return _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets,
+                             total, eos, max_context, vocab_size, calibration, evaluation, state, steps,
+                             tokenizer, kinds, pause_requested)
 
 
 def load_tabular_checkpoint(directory):
