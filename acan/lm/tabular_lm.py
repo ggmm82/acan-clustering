@@ -68,9 +68,7 @@ class _CausalTableCursor:
         self.ids.append(int(token))
 
     def distribution(self):
-        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap),
-                                           last=self.ids[-1] if self.ids else None,
-                                           previous=self.ids[-2] if len(self.ids) > 1 else None)
+        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap))
 
 
 class TabularNextTokenModel:
@@ -82,8 +80,7 @@ class TabularNextTokenModel:
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, symbol_keys=0,
-                 episodic=False, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -95,12 +92,9 @@ class TabularNextTokenModel:
         self.embed_dim = int(embed_dim)
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
-        self.episodic = bool(episodic)                 # per-document cue memory of the encoder
         self.segments = max(1, int(segments))           # phase of the position inside a segment
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
-        self.symbol_keys = max(0, int(symbol_keys))    # bucket columns for the identity of the last symbols
-        self.symbol_bits = 5
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
         self._calibration_docs = []
         self._calibration_cache = None
@@ -169,7 +163,6 @@ class TabularNextTokenModel:
             max_local_order=3,
             anchor_dim=min(16, d_ctx),
             eos=self.eos,
-            episodic=self.episodic,
             segments=self.segments,
         )
         self.encoder = self.causal_encoder
@@ -177,45 +170,6 @@ class TabularNextTokenModel:
         return self.causal_encoder
 
     # ---- text -> causal table ------------------------------------------------------
-    def _with_keys(self, frame, last, previous=None):
-        """Add the identity of the last symbols to rows, as bucket columns the concepts can read.
-
-        The embeddings say how similar two contexts look; the buckets say which symbol came
-        last (``symbol_bits`` bits each, ``symbol_keys`` columns: 32**3 holds 32768 symbols) and
-        which came before it (``back0..``, the same digits of the symbol at t-2). A group of columns
-        is the exact name of a symbol (the digits are a bijection on 32768 tokens), so a concept can
-        hold the memory of a lexical context — one symbol or one pair — and not only of a region.
-        """
-        if not self.symbol_keys or last is None or not len(frame):
-            return frame
-        last = np.asarray(last, np.int64).reshape(-1)
-        if len(last) != len(frame):
-            return frame
-        mask = (1 << self.symbol_bits) - 1
-        frame = frame.copy()
-        for j in range(self.symbol_keys):
-            frame[f'key{j}'] = ((last >> (self.symbol_bits*j)) & mask).astype(str)
-        if previous is not None and len(previous) == len(last):
-            previous = np.asarray(previous, np.int64).reshape(-1)
-            for j in range(self.symbol_keys):
-                digits = ((previous >> (self.symbol_bits*j)) & mask).astype(str).astype(object)
-                digits[previous < 0] = None
-                frame[f'back{j}'] = digits
-        return frame
-
-    def _key_groups(self):
-        """The groups of key columns that name a symbol: the last one, and the pair with the one before.
-
-        ``ConceptModel`` cuts a concept along the name its key columns carry: the group of the last
-        symbol comes first, the pair (last, before) second. A concept for a pair is born only when
-        the held-out rows of that pair pay for it, and the reading falls back through the levels
-        above: the interaction of the two symbols is a concept of the graph, not a table.
-        """
-        if not self.symbol_keys:
-            return []
-        last = [f'key{j}' for j in range(self.symbol_keys)]
-        return [last, last + [f'back{j}' for j in range(self.symbol_keys)]]
-
     def _table(self, ids, positions=None):
         ids = np.asarray(ids, np.int64).reshape(-1)
         if len(ids) < 2 or self.causal_encoder is None:
@@ -225,18 +179,20 @@ class TabularNextTokenModel:
         pos = pos[(pos >= 0) & (pos < len(ids))]
         if not len(pos):
             return pd.DataFrame(columns=self._names)
-        frame = pd.DataFrame(self.causal_encoder.compact_features_from_views(views, pos), columns=self._names)
-        before = np.where(pos >= 1, ids[np.maximum(pos - 1, 0)], -1)
-        return self._with_keys(frame, ids[pos], before)
+        return pd.DataFrame(self.causal_encoder.compact_features_from_views(views, pos), columns=self._names)
 
     @staticmethod
     def _pack(frames, targets, with_targets):
         frame = pd.concat(frames, ignore_index=True)
         return (frame, np.concatenate(targets)) if with_targets else frame
 
-    def _frames(self, documents, with_targets=False):
-        frames, targets, pending = [], [], 0
+    def _frames(self, documents, with_targets=False, skip=0):
+        frames, targets, pending, seen = [], [], 0, 0
         for ids in documents:
+            rows = max(len(ids) - 1, 0)
+            if seen + rows <= skip:                             # a pass that goes on from where it stopped
+                seen += rows
+                continue
             table = self._table(ids)
             if not len(table):
                 continue
@@ -337,7 +293,13 @@ class TabularNextTokenModel:
         return self._calibration_pairs(sequences, cap=cap)
 
     # ---- learning ------------------------------------------------------------------
-    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None):
+    def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
+            resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
+        """Learn from a corpus as the tabular model learns from a table: one call, four passes.
+
+        ``resume`` is a state saved by ``checkpoint(phase, state)``: the passes it names are not run
+        again; ``learned`` is the model already found in those passes (levels and statistics).
+        """
         documents = self._documents(sequences, max_rows)
         if not documents:
             self._clear_reports()
@@ -347,17 +309,20 @@ class TabularNextTokenModel:
         if not validation:
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
-        model = ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
-                             covariance=self.covariance, **self.concept_options)
-        model.key_groups = self._key_groups()
+        model = learned if learned is not None else ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
+                                                                 covariance=self.covariance, **self.concept_options)
         model.report = progress
+        if resume and resume.get('encoder') is not None:
+            model.encoder = resume['encoder']
         try:
-            model.fit_chunks(lambda: self._frames(documents), labels=(), progress=progress)
+            model.fit_chunks(lambda skip=0: self._frames(documents, skip=skip), labels=(), progress=progress,
+                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
             categories = [f't{v}' for v in range(self.vocabulary)]
             held = next(self._frames(validation, with_targets=True))
-            model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
-                                      [held], hierarchical=True,
-                                      embeddings=self.causal_encoder.target_embeddings)
+            if 'y' not in getattr(model, 'observed_targets', {}):
+                model.fit_observed_target('y', categories, self._frames(documents, with_targets=True),
+                                          [held], hierarchical=True,
+                                          embeddings=self.causal_encoder.target_embeddings)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
@@ -413,10 +378,8 @@ class TabularNextTokenModel:
         return self
 
     # ---- reading -------------------------------------------------------------------
-    def distribution_row(self, row, last=None, previous=None):
+    def distribution_row(self, row):
         frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
-        frame = self._with_keys(frame, None if last is None else np.asarray([last], np.int64),
-                                None if previous is None else np.asarray([previous], np.int64))
         probability, _ = self.model.predict_proba(frame, 'y')
         return np.asarray(probability[0], np.float64)
 
@@ -488,54 +451,22 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    @staticmethod
-    def _penalised(distribution, seen, penalty=1.0, ngram=0, stop_set=()):
-        """Rewrite a distribution before the draw: repeated symbols weigh ``1/penalty``, repeated n-grams are barred."""
-        probs = np.maximum(np.asarray(distribution, dtype=np.float64).reshape(-1), 0.0).copy()
-        if penalty > 1.0 and seen:
-            repeats = np.unique(np.asarray(seen, np.int64))
-            repeats = repeats[(repeats >= 0) & (repeats < len(probs))]
-            probs[repeats] /= penalty
-        if ngram > 0 and len(seen) >= ngram:
-            tail = tuple(seen[-(ngram - 1):]) if ngram > 1 else ()
-            banned = {
-                int(seen[i + ngram - 1])
-                for i in range(len(seen) - ngram + 1)
-                if tuple(seen[i:i + ngram - 1]) == tail
-            }
-            banned -= {int(t) for t in (stop_set or ()) if t is not None}
-            if banned:
-                allowed = np.ones(len(probs), bool)
-                allowed[np.asarray(sorted(banned), np.int64)] = False
-                if allowed.any() and float(probs[allowed].sum()) > 0.0:
-                    probs[~allowed] = 0.0
-        total = float(probs.sum())
-        if total <= 0.0 or not np.isfinite(total):
-            return distribution
-        return probs / total
-
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None,
-                 repetition_penalty=1.15, no_repeat_ngram=3):
-        """Generate tokens causally. The decoder guard bars the loops of a deterministic argmax."""
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None):
+        """Decode the tokens of the distribution the model reads: only the draw, no guards."""
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
         stop_set = {int(t) for t in (stop or ()) if t is not None}
         temp = float(temperature) if temperature is not None else 0.0
         rng = np.random.default_rng(int(seed))
-        penalty = max(float(repetition_penalty or 1.0), 1.0)
-        ngram = max(int(no_repeat_ngram or 0), 0)
         prompt_list = [int(t) for t in prompt]
         cur = self.cursor(prompt_list) if cursor is None else cursor
-        produced, seen = [], list(prompt_list)
+        produced = []
         for _ in range(max(0, n_new)):
             dist = cur.distribution()
-            if penalty > 1.0 or ngram:
-                dist = self._penalised(dist, seen, penalty, ngram, stop_set)
             token = _draw_token(dist, temperature=temp, rng=rng)
             if stop_set and token in stop_set:
                 break
             produced.append(token)
-            seen.append(token)
             cur.observe(token, remember=False)
         return (prompt_list + produced) if return_with_prompt else produced
 
@@ -596,7 +527,6 @@ class TabularNextTokenModel:
                 predictor_columns=pred_cols,
                 table_columns=pred_cols + target_dim,
                 horizon_names=horizons,
-                episodic_active=False,
                 discrete_orders_active=0,
                 tabular=True,
                 head_parameters=head_params,
@@ -722,8 +652,6 @@ class TabularNextTokenModel:
             token = int(full[pos])
             row = enc.compact_features_from_views(views, np.array([src], np.int64))[0]
             frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
-            before = np.asarray([full[src - 1] if src >= 1 else -1], np.int64)
-            frame = self._with_keys(frame, np.asarray([full[src]], np.int64), before)
             t = self.model.assignments(frame)[0]
             prob = np.asarray(self.model.predict_proba(frame, 'y')[0][0], np.float64)
             best_k = int(np.argmax(t))
@@ -763,10 +691,9 @@ class TabularNextTokenModel:
             rows=int(getattr(cm, 'rows', 0) or 0),
             feature_names=self._names, ema_horizons=list(enc.ema_horizons),
             max_local_order=int(enc.max_local_order), anchor_dim=int(enc.anchor_dim),
-            episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
+            doc_p90=float(self._doc_p90),
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
-            symbol_keys=self.symbol_keys, symbol_bits=self.symbol_bits, key_groups=self._key_groups(),
             segments=self.segments, semantic_weight=float(head.get('semantic_weight', 1.)),
             profile=bool(enc.profile),
             key_categories={name: list(cm.encoder.categories[name]) for name in (cm.encoder.categorical or [])},
@@ -837,8 +764,7 @@ class TabularNextTokenModel:
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
-            auto_dim=meta.get('auto_dim', True), symbol_keys=meta.get('symbol_keys', 0),
-            episodic=bool(meta.get('episodic', False)),
+            auto_dim=meta.get('auto_dim', True),
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(
@@ -849,7 +775,7 @@ class TabularNextTokenModel:
             ema_horizons=tuple(meta.get('ema_horizons') or cls.EMA_HORIZONS),
             max_local_order=int(meta.get('max_local_order', 3)),
             anchor_dim=int(meta.get('anchor_dim', 16)),
-            eos=obj.eos, episodic=bool(meta.get('episodic', False)), segments=int(meta.get('segments', 32)),
+            eos=obj.eos, segments=int(meta.get('segments', 32)),
             profile_embeddings=(np.asarray(tensors['enc.target_embeddings'], np.float32)
                                 if meta.get('profile') else None),
             phase=bool(meta.get('segments')),
@@ -858,7 +784,6 @@ class TabularNextTokenModel:
         obj.encoder = enc
         obj._names = list(meta['feature_names'])
         obj._doc_p90 = float(meta.get('doc_p90', 0.0))
-        obj.symbol_bits = int(meta.get('symbol_bits', 5) or 5)
         cm = ConceptModel(max_concepts=obj.max_concepts, seed=obj.seed,
                           covariance=obj.covariance, **obj.concept_options)
         encoder = Encoder()
@@ -925,7 +850,6 @@ class TabularNextTokenModel:
                 head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
         cm.observed_targets = {'y': head}
-        cm.key_groups = [list(group) for group in (meta.get('key_groups') or [])]
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
             stats_lv = {key: tensors[f'lv.{i}.{key}'].astype(np.float64)
@@ -1008,12 +932,27 @@ class TabularNextTokenModel:
         return out
 
 
+def save_fit_state(path, state):
+    """The state of a pass of the chunked fit, so another run goes on from there."""
+    import pickle
+    with open(path, 'wb') as stream:
+        pickle.dump(state, stream, protocol=4)
+
+
+def load_fit_state(path):
+    import pickle
+    with open(path, 'rb') as stream:
+        return pickle.load(stream)
+
+
 def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None,
-                             progress=None, calibration_sequences=None, space_sequences=None, **options):
+                             progress=None, calibration_sequences=None, space_sequences=None,
+                             resume=None, checkpoint=None, checkpoint_rows=0, **options):
     """Train the unified tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
         vocabulary, embed_dim=embed_dim, semantic=semantic, eos=int(options.pop('eos', 0)), **options,
     )
     return model.fit(sequences, max_rows=max_rows, progress=progress,
-                     calibration_sequences=calibration_sequences, space_sequences=space_sequences)
+                     calibration_sequences=calibration_sequences, space_sequences=space_sequences,
+                     resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)

@@ -11,7 +11,7 @@ This module provides two levels of sequence-to-table encoding:
    whose **last ``L`` columns** are the canonical ``L^2(pi)``-orthonormal semantic vector
    ``Y_t = e_{w_{t+1}}`` of the next token to predict, and whose preceding predictor columns encode
    ``w_{0:t}`` across local lags, salience-gated temporal traces, the unbounded whole prefix, and
-   per-document episodic cues — with ``O(1)`` streaming state per token, ready for hierarchical
+   the follower profile of the last token, ready for
    concept discovery in :class:`acan.core.concepts.ConceptModel`.
 """
 
@@ -221,13 +221,13 @@ class MultiViewTabularEncoder:
 
     At every position ``t``, the causal prefix ``w_{0:t}`` is projected onto multiple complementary
     viewpoints (exact local order ``h = 1..max_local_order``, dyadic salience-weighted exponential
-    traces ``ema_horizons``, unbounded whole-prefix mean ``h = inf``, and causal episodic cue memory
-    in ``R^L``), while ``encode_table`` appends the ``L`` target columns ``Y_t = E_y[w_{t+1}]`` at the
+    traces ``ema_horizons``, unbounded whole-prefix mean ``h = inf``, and the follower profile of the last
+    token in ``R^L``), while ``encode_table`` appends the ``L`` target columns ``Y_t = E_y[w_{t+1}]`` at the
     right end of every row. ``features_document`` and ``step`` match causally at every position.
     """
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
-                 ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
+                 ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0,
                  segments=32, profile_embeddings=None, phase=True):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
@@ -250,7 +250,6 @@ class MultiViewTabularEncoder:
         self.salience = np.asarray(salience, np.float32)
         self.max_local_order = max(1, int(max_local_order))
         self.ema_horizons = tuple(sorted({int(h) for h in ema_horizons if int(h) >= 2}))
-        self.episodic = bool(episodic)
         self.segments = max(1, int(segments))              # phase of the position inside a segment
         self.phase = bool(phase)
         self.profile = profile_embeddings is not None      # the follower profile of the last token
@@ -280,12 +279,6 @@ class MultiViewTabularEncoder:
         names += [f'global_anchor_{j}' for j in range(self.anchor_dim)]
         names.append('log_prefix_length')
         slices['global'] = (s_glob, len(names))
-
-        if self.episodic:
-            s_ep = len(names)
-            names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
-            names.append('episodic_support')
-            slices['episodic'] = (s_ep, len(names))
 
         return names, slices
 
@@ -323,9 +316,6 @@ class MultiViewTabularEncoder:
             names += ['position_sin', 'position_cos']
         if self.profile:
             names += [f'profile_{j}' for j in range(self.profile_dim)]
-        if self.episodic:
-            names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
-            names.append('episodic_support')
         return names
 
     @property
@@ -333,7 +323,7 @@ class MultiViewTabularEncoder:
         width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
         width += 2 if self.phase else 0
         width += self.profile_dim if self.profile else 0
-        return width + self.target_dim + 1 if self.episodic else width
+        return width
 
     @property
     def view_slices(self):
@@ -398,92 +388,12 @@ class MultiViewTabularEncoder:
         log_pos = np.log1p(np.arange(T, dtype=np.float32))[:, None]
         global_x = np.hstack([glob_arr, anchor, log_pos])
 
-        # 4. Causal episodic prefix retrieval: exact salient cue -> follower-identity table for ConditionalReading.
-        ep_mu = np.zeros((T, L), np.float32)
-        ep_sup = np.zeros(T, np.float32)
-        ep_hit = np.zeros(T, np.float32)
-        ep_count = np.zeros(T, np.float32)
-        ep_distinct = np.zeros(T, np.float32)
-        ep_kappa = np.ones(T, np.float32)
-        ep_sources = [None] * T
-        ep_follow = [None] * T
-        if self.episodic and T >= 3:
-            mem2 = {}
-            mem1 = {}
-            seg_list = seg.tolist()
-            ey_seg = self.target_embeddings[seg]
-            sal_seg = self.salience
-            for t in range(1, T):
-                pw, wt = seg_list[t - 1], seg_list[t]
-                cey = ey_seg[t]
-                if t >= 2:
-                    w_prev2 = seg_list[t - 2]
-                    if max(float(sal_seg[w_prev2]), float(sal_seg[pw])) > 0.12:
-                        kp = (w_prev2, pw)
-                        rec = mem2.get(kp)
-                        if rec is None:
-                            mem2[kp] = [1.0, cey.copy(), [t - 1], {wt: 1.0}]
-                        else:
-                            rec[0] += 1.0
-                            rec[1] = rec[1] + cey
-                            rec[3][wt] = rec[3].get(wt, 0.0) + 1.0
-                            if len(rec[2]) < 6:
-                                rec[2].append(t - 1)
-                if sal_seg[pw] > 0.55:
-                    r1 = mem1.get(pw)
-                    if r1 is None:
-                        mem1[pw] = [1.0, cey.copy(), [t - 1], {wt: 1.0}]
-                    else:
-                        r1[0] += 1.0
-                        r1[1] = r1[1] + cey
-                        r1[3][wt] = r1[3].get(wt, 0.0) + 1.0
-                        if len(r1[2]) < 6:
-                            r1[2].append(t - 1)
-                nxt = seg_list[t + 1] if t + 1 < T else -1
-                hit2 = mem2.get((pw, wt)) if max(float(sal_seg[pw]), float(sal_seg[wt])) > 0.12 else None
-                if hit2 is not None:
-                    c2, u2, srcs, fol = hit2
-                    ep_mu[t] = u2 / np.float32(c2 + 1.0)
-                    ep_sup[t] = c2 * math.sqrt(float(sal_seg[pw]) * float(sal_seg[wt]))
-                    ep_count[t] = c2
-                    ep_distinct[t] = float(len(fol))
-                    ep_kappa[t] = 1.0
-                    ep_hit[t] = fol.get(nxt, 0.0)
-                    ep_sources[t] = list(srcs)
-                    ep_follow[t] = dict(fol) if with_follow else None
-                elif sal_seg[wt] > 0.55:
-                    hit1 = mem1.get(wt)
-                    if hit1 is not None:
-                        c1, u1, srcs, fol = hit1
-                        ep_mu[t] = u1 / np.float32(c1 + 2.0)
-                        ep_sup[t] = 0.4 * c1 * float(sal_seg[wt])
-                        ep_count[t] = c1
-                        ep_distinct[t] = float(len(fol))
-                        ep_kappa[t] = 2.0
-                        ep_hit[t] = fol.get(nxt, 0.0)
-                        ep_sources[t] = list(srcs)
-                        ep_follow[t] = dict(fol) if with_follow else None
-
-        if self.episodic:
-            # the cue is a direction bounded in norm (<= 1) and a support in [0, 1]: a Gaussian attribute
-            norms = np.linalg.norm(ep_mu, axis=1, keepdims=True)
-            ep_mu = (ep_mu / np.maximum(norms, 1e-6) * np.tanh(norms)).astype(np.float32)
-            ep_sup = np.tanh(ep_sup)
-
         return dict(
             local_keys=local_keys,
             local_x=local_x,
             ema_views=ema_views,
             global_x=global_x,
             profile_x=self.profile_embeddings[seg] if self.profile else np.zeros((T, 0), np.float32),
-            ep_mu=ep_mu,
-            ep_support=ep_sup,
-            ep_hit=ep_hit,
-            ep_count=ep_count,
-            ep_distinct=ep_distinct,
-            ep_kappa=ep_kappa,
-            ep_sources=ep_sources,
-            ep_follow=ep_follow,
         )
 
     def extract_views(self, ids, include_sources=False):
@@ -497,14 +407,6 @@ class MultiViewTabularEncoder:
                 ema_views={h: np.zeros((0, self.context_dim + self.anchor_dim), np.float32) for h in self.ema_horizons},
                 global_x=np.zeros((0, self.context_dim + self.anchor_dim + 1), np.float32),
                 profile_x=np.zeros((0, self.profile_dim), np.float32),
-                ep_mu=np.zeros((0, self.target_dim), np.float32),
-                ep_support=np.zeros(0, np.float32),
-                ep_hit=np.zeros(0, np.float32),
-                ep_count=np.zeros(0, np.float32),
-                ep_distinct=np.zeros(0, np.float32),
-                ep_kappa=np.ones(0, np.float32),
-                ep_sources=[],
-                ep_follow=[],
             )
         if ids.min() < 0 or ids.max() >= self.vocabulary:
             raise ValueError('Token fuori vocabolario nella sequenza.')
@@ -520,11 +422,7 @@ class MultiViewTabularEncoder:
             bounds.append((st, T))
 
         if len(bounds) == 1:
-            out = self._segment_views(ids, with_follow=include_sources)
-            if not include_sources:
-                out.pop('ep_sources', None)
-                out.pop('ep_follow', None)
-            return out
+            return self._segment_views(ids, with_follow=include_sources)
 
         parts = [self._segment_views(ids[a:b], with_follow=include_sources) for a, b in bounds]
         merged = dict(
@@ -533,22 +431,7 @@ class MultiViewTabularEncoder:
             ema_views={h: np.vstack([p['ema_views'][h] for p in parts]) for h in self.ema_horizons},
             global_x=np.vstack([p['global_x'] for p in parts]),
             profile_x=np.vstack([p['profile_x'] for p in parts]),
-            ep_mu=np.vstack([p['ep_mu'] for p in parts]),
-            ep_support=np.concatenate([p['ep_support'] for p in parts]),
-            ep_hit=np.concatenate([p['ep_hit'] for p in parts]),
-            ep_count=np.concatenate([p['ep_count'] for p in parts]),
-            ep_distinct=np.concatenate([p['ep_distinct'] for p in parts]),
-            ep_kappa=np.concatenate([p['ep_kappa'] for p in parts]),
         )
-        if include_sources:
-            merged['ep_follow'] = [f for p in parts for f in p['ep_follow']]
-            srcs = []
-            offset = 0
-            for (a, b), p in zip(bounds, parts):
-                for item in p['ep_sources']:
-                    srcs.append(None if item is None else [idx + offset for idx in item])
-                offset += (b - a)
-            merged['ep_sources'] = srcs
         return merged
 
     def _phase(self, log_position):
@@ -574,9 +457,6 @@ class MultiViewTabularEncoder:
             blocks.append(np.hstack([np.sin(angle), np.cos(angle)]))
         if self.profile:                                        # the follower profile of the last token, E_y[w_t]
             blocks.append(views['profile_x'][sl])
-        if self.episodic:                                       # the document's own cue memory, row by row
-            blocks.append(views['ep_mu'][sl])
-            blocks.append(views['ep_support'][sl][:, None])
         return np.hstack(blocks).astype(np.float32)
 
     def compact_row_from_snap(self, snap):
@@ -593,9 +473,6 @@ class MultiViewTabularEncoder:
             parts.append(np.array([np.sin(angle), np.cos(angle)], np.float32))
         if self.profile:
             parts.append(snap['profile_x'])
-        if self.episodic:
-            parts.append(snap['ep_mu'])
-            parts.append(np.array([snap['ep_support']], np.float32))
         return np.concatenate(parts).astype(np.float32)
 
     def discrete_keys_from_views(self, views, positions=None):
@@ -615,15 +492,6 @@ class MultiViewTabularEncoder:
         """Convert streaming ``snap['local_keys']`` into ``uint64`` codes (``0`` when absent, ``>= 1`` when present)."""
         return [np.uint64(int(k) + 1) if int(k) >= 0 else np.uint64(0) for k in snap['local_keys']]
 
-    def ep_stats_from_views(self, views, positions=None):
-        """Return ``(ep_count, ep_hit, ep_distinct)`` arrays for ``ConceptModel.streaming_target_probs``."""
-        sl = slice(None) if positions is None else np.asarray(positions, np.int64)
-        return (
-            views['ep_count'][sl].astype(np.float64),
-            views['ep_hit'][sl].astype(np.float64),
-            views['ep_distinct'][sl].astype(np.float64),
-        )
-
     def features_document(self, ids, positions=None):
         """Return causal multi-view tabular feature rows ``X in R^{P x width}`` for ``positions``."""
         ids = np.asarray(ids, np.int64).reshape(-1)
@@ -639,9 +507,6 @@ class MultiViewTabularEncoder:
         for h in self.ema_horizons:
             blocks.append(views['ema_views'][h][pos])
         blocks.append(views['global_x'][pos])
-        if self.episodic:
-            blocks.append(views['ep_mu'][pos])
-            blocks.append(views['ep_support'][pos][:, None])
         return np.hstack(blocks).astype(np.float32)
 
     def encode(self, ids, position=None):
@@ -678,14 +543,12 @@ class MultiViewTabularEncoder:
             glob_num=np.zeros(self.context_dim, np.float64),
             glob_den=0.0,
             pos_in_doc=0,
-            mem2={},
-            mem1={},
         )
 
     def step_views(self, state, token, record=True):
         """Advance causal streaming state by one ``token`` in ``O(1)`` time and return structured view snapshot.
 
-        With ``record=False`` the step neither copies nor extends the episodic tables of the document:
+        With ``record=False`` the step does not copy the state of the document:
         a symbol produced by the model updates the continuous state only, so the cost of the step stays
         independent of the document length (the memory is read, never duplicated).
         """
@@ -699,39 +562,10 @@ class MultiViewTabularEncoder:
         glob_num = state['glob_num'].copy()
         glob_den = float(state['glob_den'])
         pos = int(state['pos_in_doc'])
-        if record:
-            mem2 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem2'].items()}
-            mem1 = {k: [v[0], v[1].copy(), dict(v[2]) if len(v) > 2 else {}] for k, v in state['mem1'].items()}
-        else:
-            mem2, mem1 = state['mem2'], state['mem1']
 
         ex_t = self.context_embeddings[token]
         anchor = ex_t[:self.anchor_dim]
-        ey_t = self.target_embeddings[token]
         g_t = float(self.salience[token])
-
-        # Update episodic dictionary with completed transition into current known token w_t
-        if record and self.episodic and len(hist) >= 1:
-            pw = hist[-1]
-            if len(hist) >= 2:
-                w_prev2 = hist[-2]
-                if max(float(self.salience[w_prev2]), float(self.salience[pw])) > 0.12:
-                    kp = (w_prev2, pw)
-                    rec = mem2.get(kp)
-                    if rec is None:
-                        mem2[kp] = [1.0, ey_t.copy(), {token: 1.0}]
-                    else:
-                        rec[0] += 1.0
-                        rec[1] = rec[1] + ey_t
-                        rec[2][token] = rec[2].get(token, 0.0) + 1.0
-            if float(self.salience[pw]) > 0.55:
-                r1 = mem1.get(pw)
-                if r1 is None:
-                    mem1[pw] = [1.0, ey_t.copy(), {token: 1.0}]
-                else:
-                    r1[0] += 1.0
-                    r1[1] = r1[1] + ey_t
-                    r1[2][token] = r1[2].get(token, 0.0) + 1.0
 
         hist.append(token)
         V = self.vocabulary
@@ -768,28 +602,6 @@ class MultiViewTabularEncoder:
         glob_vec = (glob_num / max(glob_den, 1e-6)).astype(np.float32) if pos > 0 else np.zeros(self.context_dim, np.float32)
         global_x = np.concatenate([glob_vec, anchor, np.array([math.log1p(pos)], np.float32)]).astype(np.float32)
 
-        ep_mu = np.zeros(self.target_dim, np.float32)
-        ep_sup = np.float32(0.0)
-        ep_count = 0.0
-        ep_distinct = 0.0
-        ep_kappa = 1.0
-        ep_follow = None
-        if self.episodic and len(hist) >= 2:
-            pw = hist[-2]
-            hit2 = mem2.get((pw, token)) if max(float(self.salience[pw]), g_t) > 0.12 else None
-            if hit2 is not None:
-                c2, u2, fol = hit2
-                ep_mu = (u2 / np.float32(c2 + 1.0)).astype(np.float32)
-                ep_sup = np.float32(c2 * math.sqrt(float(self.salience[pw]) * g_t))
-                ep_count, ep_distinct, ep_kappa, ep_follow = float(c2), float(len(fol)), 1.0, fol
-            elif g_t > 0.55:
-                hit1 = mem1.get(token)
-                if hit1 is not None:
-                    c1, u1, fol = hit1
-                    ep_mu = (u1 / np.float32(c1 + 2.0)).astype(np.float32)
-                    ep_sup = np.float32(0.4 * c1 * g_t)
-                    ep_count, ep_distinct, ep_kappa, ep_follow = float(c1), float(len(fol)), 2.0, fol
-
         # Advance prefix accumulators for t + 1 (or reset if current token is EOS!)
         if token == self.eos:
             next_state = self.initial_state()
@@ -808,26 +620,14 @@ class MultiViewTabularEncoder:
                 glob_num=glob_num,
                 glob_den=glob_den,
                 pos_in_doc=pos + 1,
-                mem2=mem2,
-                mem1=mem1,
             )
 
-        if self.episodic:
-            norms = float(np.linalg.norm(ep_mu))
-            ep_mu = (ep_mu / max(norms, 1e-6) * np.tanh(norms)).astype(np.float32)
-            ep_sup = float(np.tanh(ep_sup))
         snap = dict(
             local_keys=local_keys,
             local_x=local_x,
             ema_views=ema_views,
             global_x=global_x,
             profile_x=self.profile_embeddings[token] if self.profile else np.zeros(0, np.float32),
-            ep_mu=ep_mu,
-            ep_support=float(ep_sup),
-            ep_count=ep_count,
-            ep_distinct=ep_distinct,
-            ep_kappa=ep_kappa,
-            ep_follow=ep_follow,
         )
         return snap, next_state
 
@@ -838,9 +638,6 @@ class MultiViewTabularEncoder:
         for h in self.ema_horizons:
             parts.append(snap['ema_views'][h])
         parts.append(snap['global_x'])
-        if self.episodic:
-            parts.append(snap['ep_mu'])
-            parts.append(np.array([snap['ep_support']], np.float32))
         return np.concatenate(parts).astype(np.float32), next_state
 
 
