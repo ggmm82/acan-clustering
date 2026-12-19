@@ -1022,12 +1022,27 @@ class TabularNextTokenModel:
         return out
 
 
+def save_fit_state(path, state):
+    """The state of a pass of the chunked fit, so another run goes on from there."""
+    import pickle
+    with open(path, 'wb') as stream:
+        pickle.dump(state, stream, protocol=4)
+
+
+def load_fit_state(path):
+    import pickle
+    with open(path, 'rb') as stream:
+        return pickle.load(stream)
+
+
 def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None,
-                             progress=None, calibration_sequences=None, space_sequences=None, **options):
+                             progress=None, calibration_sequences=None, space_sequences=None,
+                             resume=None, checkpoint=None, checkpoint_rows=0, **options):
     """Train the unified tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
         vocabulary, embed_dim=embed_dim, semantic=semantic, eos=int(options.pop('eos', 0)), **options,
     )
     return model.fit(sequences, max_rows=max_rows, progress=progress,
-                     calibration_sequences=calibration_sequences, space_sequences=space_sequences)
+                     calibration_sequences=calibration_sequences, space_sequences=space_sequences,
+                     resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)

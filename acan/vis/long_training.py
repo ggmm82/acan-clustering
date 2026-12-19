@@ -101,6 +101,11 @@ def queue_table(items):
                 sub_txt = (f", blocco {structure['sub_step']}/{structure['sub_total']}"
                            if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
                 label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
+            elif phase in ('scale', 'scan', 'levels', 'finish'):
+                names = {'scale': 'scala e campione', 'scan': 'scansione dei blocchi',
+                         'levels': 'strati del grafo', 'finish': 'statistiche su tutte le righe'}
+                label = (f"{names[phase]}: {done:,} di {piece:,} righe" if piece
+                         else names[phase])
             else:
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')

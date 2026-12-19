@@ -22,7 +22,7 @@ import numpy as np
 from . import checkpoints
 from .retention import protect, retain_with_milestones
 from .store import atomic_json, digest_file, sync_directory
-from .tabular_lm import TabularNextTokenModel, train_tabular_next_token
+from .tabular_lm import TabularNextTokenModel, load_fit_state, save_fit_state, train_tabular_next_token
 from .unified_concept_lm import _split_documents
 
 
@@ -116,6 +116,96 @@ def _clean_saved_trace(trace, step_tokens, max_step=None):
         if max_step is None or x <= float(max_step) + 1e-6:
             cleaned.append([round(x, 4), round(y, 4)])
     return cleaned
+
+
+class _Paused(Exception):
+    """The corpus fit stops at a chunk boundary: the state of the last pass is kept."""
+
+
+def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
+                      eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds):
+    """One fit over the whole corpus: the tabular passes, reported as phases, resumable per pass.
+
+    The text table is learned as the tabular model learns a table (the scale and the rows drawn, the
+    scan, the levels, the sums over every row), not a piece at a time: the phase is the unit of
+    progress, and the state saved after a pass (encoder, rows drawn, blocks of the scan) lets the
+    next run go on from there. At the end the validation is measured once and the checkpoint kept.
+    """
+    fit_path = Path(directory) / 'fit_state.pkl'
+    resume = load_fit_state(fit_path) if fit_path.is_file() else None
+    documents = _documents(piece_from_bundles(train, bundles, bundle_offsets, 0, total), eos, max_context, None)
+    started = time.perf_counter()
+    names = {'scale': 'scala e campione', 'scan': 'scansione dei blocchi',
+             'levels': 'strati del grafo', 'finish': 'statistiche su tutte le righe'}
+
+    def report(event):
+        phase = event.get('phase')
+        rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
+        elapsed = max(time.perf_counter() - started, 1e-3)
+        state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
+                                  speed=(rows / elapsed) if rows else state.get('tokens_per_second'),
+                                  live_nll=state.get('validation_nll'), seconds=elapsed,
+                                  concepts=event.get('concepts'), label=names.get(phase, phase))
+        state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
+        store.update(identifier, progress=state)
+        if pause_requested():
+            raise _Paused()
+
+    def checkpoint(phase, snapshot):
+        if phase in ('sample', 'scan'):
+            save_fit_state(fit_path, snapshot)
+        state['fit_phases'] = phase
+
+    try:
+        model = train_tabular_next_token(
+            documents, vocab_size,
+            embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
+            semantic=True, eos=eos,
+            max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
+            seed=int(config.get('seed', 42)),
+            decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
+            growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
+            symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
+            covariance=bool(config.get('tabular_covariance', False)),
+            episodic=bool(config.get('tabular_episodic', True)),
+            progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
+        )
+    except _Paused:
+        state.pop('structure', None)
+        store.update(identifier, status='paused', progress=state, error=None)
+        return None, state
+    eval_batch = model.prepare_eval_batch(evaluation, limit=2048) if evaluation else None
+    nll = (model.eval_batch_nll(eval_batch, kinds=kinds, state=state) if eval_batch is not None
+           else _measure_nll(model, evaluation, limit=2048, kinds=kinds, state=state))
+    ppl = float(math.exp(min(nll, 700.0)))
+    mem_b, mem_kib = _rss_bytes()
+    desc = model.describe(decode=tokenizer.decode)
+    graph = model.graph(top=64, decode=tokenizer.decode)
+    if graph and graph.get('nodes'):
+        state['network_graph'] = graph
+        state['has_graph'] = True
+    trace = list(state.get('network_trace') or [])
+    trace.append([float(steps), round(nll, 4)])
+    rows = int(getattr(model.model, 'rows', 0) or 0)
+    best_prev = state.get('best_validation_nll')
+    state.update(step=steps, tokens_trained=rows, validation_nll=nll, validation_perplexity=ppl,
+                 best_validation_nll=nll if best_prev is None else min(nll, float(best_prev)),
+                 tokens_per_second=rows / max(time.perf_counter() - started, 1e-3),
+                 memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
+                 process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
+                 network_trace=trace[-512:], **desc)
+    state.pop('structure', None)
+    store.update(identifier, progress=state)
+    store.record(identifier, steps, {key: value for key, value in state.items()
+                                     if key not in ('structure', 'network_graph')}, progress=state)
+    _save_tabular_checkpoint(store, identifier, model, state, directory, identity,
+                             int(config.get('milestone_steps') or 0))
+    if fit_path.is_file():
+        fit_path.unlink()
+    if config.get('chat_probes'):
+        record_answers(directory, model, tokenizer, state, config.get('probe_prompts') or None)
+    store.update(identifier, status='completed', progress=state, error=None)
+    return model, state
 
 
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
@@ -228,6 +318,11 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     milestone_steps = int(config.get('milestone_steps') or 0)
     max_rows_opt = int(config.get('tabular_max_rows') or 0) or None
     last_save_time = time.monotonic()
+
+    if config.get('architecture') == 'tabular-next' and model is None:
+        return _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets,
+                                 total, eos, max_context, vocab_size, calibration, evaluation, state, steps,
+                                 tokenizer, kinds)
 
     for step in range(start + 1, steps + 1):
         if pause_requested():
