@@ -125,12 +125,12 @@ class _Paused(Exception):
 def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
                       eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
                       pause_requested):
-    """One fit over the whole corpus: the tabular passes, reported as phases, resumable per pass.
+    """One fit over the whole corpus: two passes, the rows read once as they come, resumable.
 
-    The text table is learned as the tabular model learns a table (the scale and the rows drawn, the
-    scan, the levels, the sums over every row), not a piece at a time: the phase is the unit of
-    progress, and the state saved after a pass (encoder, rows drawn, blocks of the scan) lets the
-    next run go on from there. At the end the validation is measured once and the checkpoint kept.
+    The text table is learned as the tabular model learns a table: the scale, then the graph from
+    the first rows and the exact sums of every row added as the corpus is read, with the union of
+    redundant concepts proposed again every REVIEW_ROWS rows and judged on held-out rows. The
+    state saved after each phase lets the next run go on from there.
     """
     from .concept_trainer import piece_from_bundles, record_answers
 
@@ -155,8 +155,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                 counted['rows'] += len(doc) - 1
                 yield doc
     started = time.perf_counter()
-    names = {'scale': 'scala e campione', 'scan': 'scansione dei blocchi',
-             'levels': 'strati del grafo', 'finish': 'statistiche su tutte le righe'}
+    names = {'scale': 'scala', 'learn': 'lettura e statistiche'}
 
     def report(event):
         phase = event.get('phase')
@@ -172,7 +171,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             raise _Paused()
 
     def checkpoint(phase, snapshot):
-        if phase in ('sample', 'scan'):
+        if phase in ('scale', 'learn'):
             save_fit_state(fit_path, snapshot)
         state['fit_phases'] = phase
 

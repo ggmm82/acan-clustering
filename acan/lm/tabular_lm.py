@@ -75,6 +75,7 @@ class TabularNextTokenModel:
     """Unified ACAN 12 model: the tabular ``ConceptModel`` applied to the causal table of a text."""
 
     EMA_HORIZONS = (8, 64, 512)
+    REVIEW_ROWS = 200_000                 # rows between two proposals of union of the graph
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
                  segments=32, window=1_048_576, eos=0, factorized=False,
@@ -279,7 +280,7 @@ class TabularNextTokenModel:
     # ---- learning ------------------------------------------------------------------
     def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
             resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
-        """Learn from a corpus as the tabular model learns from a table: one call, four passes.
+        """Learn from a corpus as the tabular model learns from a table: one call, two passes.
 
         ``resume`` is a state saved by ``checkpoint(phase, state)``: the passes it names are not run
         again; ``learned`` is the model already found in those passes (levels and statistics).
@@ -300,11 +301,12 @@ class TabularNextTokenModel:
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
+        held = next(self._frames(validation, with_targets=True))
         try:
             model.fit_chunks(lambda skip=0: self._frames(source(), skip=skip), labels=(), progress=progress,
-                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
+                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
+                             calibration=held[0], review_rows=self.REVIEW_ROWS)
             categories = [f't{v}' for v in range(self.vocabulary)]
-            held = next(self._frames(validation, with_targets=True))
             if 'y' not in getattr(model, 'observed_targets', {}):
                 model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
                                           [held], hierarchical=True,

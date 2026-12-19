@@ -233,9 +233,9 @@ class ResumableFitTest(unittest.TestCase):
         model.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
                   checkpoint=lambda phase, state: states.__setitem__(phase, state))
         fresh = float(np.mean([-model.logp(d).mean() for d in self.docs[22:]]))
-        self.assertIn('sample', states)
-        self.assertIn('scan', states)
-        for phase in ('sample', 'scan'):
+        self.assertIn('scale', states)
+        self.assertIn('learn', states)
+        for phase in ('scale', 'learn'):
             again = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
             again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
             nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))

@@ -57,3 +57,45 @@ class ObservedTargetTests(unittest.TestCase):
         np.testing.assert_allclose(graph.predict_proba(frame.assign(key=99), "target")[0], prior)
         graph.fit_observed_target("target", categories, [(frame, y)], [(frame, y)])
         np.testing.assert_allclose(graph.predict_proba(frame.assign(key=keys), "target")[0], prior)
+
+
+class ChunkedFitTest(unittest.TestCase):
+    """The fit reads the table in chunks as it comes: same model as the fit, sums of every row."""
+
+    def setUp(self):
+        rng = np.random.default_rng(0)
+        centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
+        self.frame = pd.DataFrame(np.vstack([rng.normal(scale=.5, size=(120, 2)) + c for c in centres]),
+                                  columns=["a", "b"])
+        self.calibration = pd.DataFrame(np.vstack([rng.normal(scale=.5, size=(30, 2)) + c for c in centres]),
+                                        columns=["a", "b"])
+
+    def read(self, size):
+        return lambda skip=0: iter([self.frame.iloc[s:s+size]
+                                    for s in range(max(int(skip or 0), 0), len(self.frame), size)])
+
+    def test_the_chunked_fit_is_the_fit_on_the_same_rows(self):
+        whole = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(self.frame)
+        chunked = ConceptModel(max_concepts=16, seed=0, covariance=False).fit_chunks(self.read(40))
+        self.assertEqual(chunked.rows, whole.rows)
+        self.assertEqual(chunked.concepts, whole.concepts)
+        np.testing.assert_allclose(chunked.statistics["C"], whole.statistics["C"])
+        np.testing.assert_allclose(chunked.statistics["U"], whole.statistics["U"])
+        np.testing.assert_allclose(chunked.levels[-1]["mass"], whole.levels[-1]["mass"])
+
+    def test_reading_on_adds_the_sums_of_every_row_and_resumes(self):
+        states = {}
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        model.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40,
+                         checkpoint=lambda phase, state: states.__setitem__(phase, state))
+        self.assertEqual({"scale", "learn"}, set(states))
+        self.assertEqual(model.rows, len(self.frame))
+        self.assertAlmostEqual(float(model.statistics["C"].sum()), len(self.frame), places=6)
+        self.assertEqual(len(model.statistics["C"]), model.levels[-1]["concepts"])
+        self.assertAlmostEqual(float(model.levels[-1]["mass"].sum()), 1.0, places=9)
+        self.assertAlmostEqual(float(model.levels[-1]["table"]["C"].sum()), len(self.frame), places=6)
+        again = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        again.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40, resume=states["learn"])
+        self.assertEqual(again.rows, model.rows)
+        self.assertEqual(again.concepts, model.concepts)
+        np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])

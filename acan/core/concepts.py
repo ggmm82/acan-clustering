@@ -643,8 +643,12 @@ class ConceptModel:
         if len(frame) > self.refine_rows:                        # a large table is read a chunk at a time
             step = self.chunk_rows
             self._total = len(frame)
-            return self.fit_chunks(lambda: (frame[start:start+step] for start in range(0, len(frame), step)),
-                                   labels, encoder, progress)
+
+            def read(skip=0):
+                start = max(int(skip or 0), 0)
+                return (frame.iloc[pos:pos+step] for pos in range(start, len(frame), step))
+
+            return self.fit_chunks(read, labels, encoder, progress)
         self.labels = list(labels)
         self.encoder = encoder or Encoder().fit(frame)
         self.rows = len(frame)
@@ -765,43 +769,56 @@ class ConceptModel:
         return self
 
     def fit_chunks(self, read, labels=(), encoder=None, progress=None, resume=None, checkpoint=None,
-                   checkpoint_rows=0):
-        """Learn from a table too large to hold: ``read(skip)`` gives its rows as an iterator of frames.
+                   checkpoint_rows=0, calibration=None, review_rows=0):
+        """Learn from a table too large to hold, reading the rows as they come.
 
-        Four passes, each linear in the rows and with one chunk in memory:
-        1. the scale of every attribute and ``refine_rows`` rows drawn at random (smallest keys);
-        2. the scan: every row enters a block once, and the blocks are generalized (acan/core/scan.py);
-        3. the levels are found on the rows drawn, starting from the concepts of the scan;
-        4. every row is added to the concepts of the working level: the sums are over the whole table.
-        ``read(skip)`` starts from the first chunk boundary at or after ``skip`` rows, so a pass goes
-        on from where it stopped. ``checkpoint(phase, state)`` receives, at the end of every pass and
-        during the last one every ``checkpoint_rows`` rows, what is needed to go on from there (the
-        encoder, the rows drawn, the blocks of the scan, the sums of the pass that adds the rows);
+        Two passes. The first counts the scale of the attributes; the second reads the rows once,
+        a chunk at a time: the first ``refine_rows`` rows give the graph (``_learn``), each chunk
+        after them adds its exact statistics to the working level (sums over every row read so
+        far) and every ``review_rows`` rows the structure is proposed again from the sums alone —
+        the most redundant pair of concepts is united — and kept only if the held-out rows of
+        ``calibration`` read no worse than before by more than one paired standard error. Nothing
+        is drawn at random: the graph is the one the rows gave, and it sharpens as they arrive.
+        ``checkpoint(phase, state)`` saves what is needed to go on after the scale (``scale``) and
+        after the graph with its sums (``learn``, and in the read every ``checkpoint_rows`` rows);
         ``resume`` is the last such state: the passes it names are not run again.
         """
         def chunks(skip=0):
             try:
-                return read(skip)
-            except TypeError:
-                return read()
+                frames = read(skip)
+            except TypeError:                                    # a reader that always starts from the top
+                frames, left = read(), int(skip or 0)
+
+                def after():
+                    nonlocal left
+                    for frame in frames:
+                        if left >= len(frame):
+                            left -= len(frame)
+                            continue
+                        if left:
+                            frame = frame.iloc[left:] if hasattr(frame, 'iloc') else frame[left:]
+                            left = 0
+                        yield frame
+
+                return after()
+            return frames
 
         self.category_regions = {}
         self.observed_targets = {}
         self.labels = list(labels)
-        rng = np.random.default_rng(self.seed)
         resume = dict(resume or {})
         passed = resume.get('phase')
         total = getattr(self, '_total', None)
-        self.rows = int(resume.get('rows') or 0)
-        drawn_rows = int(resume.get('drawn_rows') or 0)
         if encoder is not None:
             self.encoder = encoder
-        if passed not in ('sample', 'scan', 'learn', 'finish'):
+        if resume.get('encoder') is not None and getattr(self, 'encoder', None) is None:
+            self.encoder = resume['encoder']
+        if passed not in ('sample', 'scale', 'scan', 'learn', 'finish'):
             base = None if getattr(self, 'encoder', None) is not None else Encoder()
             count = bar = square = None
-            seen, drawn, keys = {}, None, None
+            seen = {}
             self.rows = 0
-            for frame in chunks(0):                            # the scale and the draw, one read of the table
+            for frame in chunks(0):                                # the scale of the attributes
                 self.rows += len(frame)
                 if base is not None:
                     if count is None:
@@ -815,13 +832,6 @@ class ConceptModel:
                     count, bar, square = count+present.sum(0), bar+values.sum(0), square+(values*values).sum(0)
                     for c in base.categorical:
                         seen[c].update(frame[c].dropna().astype(str).unique())
-                key = rng.random(len(frame))
-                joined = frame if drawn is None else (pd.concat((drawn, frame)) if hasattr(drawn, 'iloc') else np.concatenate((drawn, frame)))
-                drawn, keys = joined, (key if keys is None else np.concatenate((keys, key)))
-                if len(keys) > self.refine_rows:
-                    keep = np.sort(np.argpartition(keys, self.refine_rows)[:self.refine_rows])
-                    drawn = drawn.iloc[keep] if hasattr(drawn, 'iloc') else drawn[keep]
-                    keys = keys[keep]
                 self._tell('scale', rows=self.rows, total=total)
             if base is not None:
                 base.mean = np.where(count > 0, bar/np.maximum(count, 1), 0.)
@@ -834,43 +844,107 @@ class ConceptModel:
                     start_at += len(base.categories[c])
                 base.width = start_at
                 self.encoder = base
-            sample = self.encoder.transform(drawn)
-            drawn_rows = len(drawn)
-            self._roots(sample)
             if checkpoint is not None:
-                checkpoint('sample', dict(phase='sample', rows=self.rows, drawn_rows=drawn_rows,
-                                          sample=sample, encoder=self.encoder))
+                checkpoint('scale', dict(phase='scale', rows=self.rows, encoder=self.encoder))
+
+        if passed in ('learn', 'finish'):
+            if resume.get('model'):
+                self.__dict__.update(resume['model'])
+            rows = int(resume.get('rows') or 0)
+            if getattr(self, 'encoder', None) is None:
+                self.encoder = resume.get('encoder')
         else:
-            sample = resume.get('sample')
-            if sample is None:
-                raise ValueError('Stato da riprendere senza le righe sorteggiate.')
-            self._roots(sample)
-        k = int(min(self.max_concepts, max(self.rows//self.rows_per_concept, 1)))
-        bins = self._block(k, self.rows)
-        if passed not in ('scan', 'learn', 'finish'):
-            blocks = Scan(self, bins)
+            # The graph from the first rows read: the rows as they come, no draw by chance.
+            bootstrap, rows = [], 0
+            want = max(int(self.refine_rows), 2)
             for frame in chunks(0):
-                blocks.push(self.encoder.transform(frame))
-                self._tell('scan', rows=blocks.rows, total=self.rows, concepts=blocks.concepts())
+                bootstrap.append(frame)
+                rows += len(frame)
+                if rows >= want:
+                    break
+            first = bootstrap[0] if len(bootstrap) == 1 else pd.concat(bootstrap, ignore_index=True)
+            self.rows = rows
+            self.encoder = self.encoder or Encoder().fit(first)
+            self._learn(self.encoder.transform(first), progress)
             if checkpoint is not None:
-                checkpoint('scan', dict(phase='scan', rows=self.rows, drawn_rows=drawn_rows,
-                                        sample=sample, encoder=self.encoder, blocks=blocks.save()))
-        elif passed == 'scan':
-            blocks = Scan(self, bins).load(resume.get('blocks') or {})
-            for frame in chunks(blocks.rows):                    # the rows not yet scanned
-                blocks.push(self.encoder.transform(frame))
-                self._tell('scan', rows=blocks.rows, total=self.rows, concepts=blocks.concepts())
-        else:
-            blocks = Scan(self, bins).load(resume.get('blocks') or {})
-        if passed not in ('learn', 'finish'):
-            self._learn(sample, progress, specific=blocks.result())
-            if checkpoint is not None:
-                checkpoint('learn', dict(phase='learn', rows=self.rows, drawn_rows=drawn_rows))
-        if self.rows > drawn_rows:
-            self._finish(chunks, start=int(resume.get('done') or 0) if passed == 'finish' else 0,
-                         sums=resume.get('total') if passed == 'finish' else None,
-                         checkpoint=checkpoint, checkpoint_rows=checkpoint_rows)
+                checkpoint('learn', self._state())
+        held = None if calibration is None else self.encoder.transform(calibration)
+        weights = self.train_weights
+        reviewed = int(rows)
+        saved = int(rows)
+        for frame in chunks(rows):                                 # every row after the first ones
+            self._add_rows(self.encoder.transform(frame), weights)
+            rows += len(frame)
+            self.rows = rows
+            if review_rows and held is not None and rows-reviewed >= int(review_rows):
+                reviewed = rows
+                self._review(held, weights)
+            self._tell('learn', rows=rows, total=max(total or 0, rows))
+            if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
+                saved = rows
+                checkpoint('learn', self._state())
+        self.rows = rows
+        if checkpoint is not None:
+            checkpoint('learn', self._state())
         return self
+
+    def _state(self):
+        """What is needed to go on from here: the graph with its sums, without the callbacks."""
+        model = {key: value for key, value in self.__dict__.items()
+                 if key not in ('report', '_total', 'encoder', 'label', 'progress')}
+        return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
+
+    def _add_rows(self, data, weights):
+        """Add the exact sums of the rows read to the working level: every row enters once."""
+        t = self._route(self.statistics, data, weights)[0]
+        part = self._statistics(t, data)
+        self.statistics = {key: value+part[key] for key, value in self.statistics.items()}
+        hard = self._statistics(self._hard(t), data)
+        last = self.levels[-1]
+        last['statistics'] = self.statistics
+        last['table'] = {key: value+hard[key] for key, value in last['table'].items()}
+        mass = self.statistics['C']
+        last['mass'] = mass/max(float(mass.sum()), 1e-12)
+        last['concepts'] = int(len(mass))
+
+    def _log_reading(self, s, data, weights):
+        """Log-likelihood of every row under ``s``: the same reading the route uses."""
+        prior = np.log(np.maximum(s['C'], 1e-300)/s['C'].sum())
+        return _logsumexp(self._log_density(s, data, weights)+prior, axis=1)
+
+    def _review(self, data, weights):
+        """Unite the most redundant pair of concepts when the held-out rows do not read worse."""
+        k = len(self.statistics['C'])
+        if k < 3:
+            return False
+        first, second = np.triu_indices(k, 1)
+        cost = self._pair_costs(self.statistics, first, second)
+        i, j = int(first[int(np.argmin(cost))]), int(second[int(np.argmin(cost))])
+        merged = {}
+        for key, value in self.statistics.items():
+            union = value.copy()
+            union[i] = union[i]+union[j]
+            merged[key] = np.delete(union, j, axis=0)
+        before = self._log_reading(self.statistics, data, weights)
+        after = self._log_reading(merged, data, weights)
+        if not self._paired_accepts(after-before, tolerance=-.1):  # a union must not lose more than a tenth of its SE
+            return False
+        self.statistics = merged
+        last = self.levels[-1]
+        last['statistics'] = merged
+        for key, value in last['table'].items():
+            union = value.copy()
+            union[i] = union[i]+union[j]
+            last['table'][key] = np.delete(union, j, axis=0)
+        if last.get('parents') is not None:
+            parents = np.asarray(last['parents'], np.float64).copy()
+            parents[:, i] = parents[:, i]+parents[:, j]
+            last['parents'] = np.delete(parents, j, axis=1)
+        mass = merged['C']
+        last['mass'] = mass/max(float(mass.sum()), 1e-12)
+        last['concepts'] = int(len(mass))
+        return True
+
 
     def _finish(self, read, counted=False, start=0, sums=None, checkpoint=None, checkpoint_rows=0):
         """Every row of the table is added to the concepts of the working level, as it recognizes them."""
