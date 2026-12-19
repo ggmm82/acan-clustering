@@ -1270,7 +1270,12 @@ layout = html.Div([
                               dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, step=0.05),
                               html.Small('Più bassa = più deterministico; più alta = più vario.', className='text-muted d-block')], md=3),
                  ], className='mb-2'),
-             ], id='lm-long-tabular-advanced', style={'display': 'none'}),
+                  dbc.Row([
+                     dbc.Col([dbc.Label('Righe su cui il grafo impara crescendo'),
+                               dbc.Input(id='lm-long-tabular-refine', type='number', value=20000, min=2),
+                               html.Small('Il grafo si ri-impara su tutte le righe lette a ogni raddoppio finché stanno dentro questo numero; oltre, le statistiche si sommano e ogni 200k righe si può unire una coppia di concetti.', className='text-muted d-block')], md=5),
+                  ], className='mb-2'),
+            ], id='lm-long-tabular-advanced', style={'display': 'none'}),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
          dbc.Button('Crea la coda e avvia', id='lm-long-start', color='primary', className='mt-2'),
          html.Div(id='lm-long-start-status', role='status', className='small mt-1'), folding=True),
@@ -1507,10 +1512,10 @@ def register(app):
                   State('lm-state', 'data'), State('lm-long-tabular-context', 'value'), State('lm-long-tabular-dim', 'value'),
                   State('lm-long-tabular-segments', 'value'), State('lm-long-tabular-concepts', 'value'),
                   State('lm-long-tabular-max-tokens', 'value'), State('lm-long-tabular-step-rows', 'value'),
-                  State('lm-long-tabular-temperature', 'value'),
+                  State('lm-long-tabular-temperature', 'value'), State('lm-long-tabular-refine', 'value'),
                   State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, save, milestone, questions, state, context=1_048_576, start_dim=32, segments=32,
-              max_concepts=4096, max_tokens=0, step_rows=200000, temperature=1.0, architecture='tabular-next'):
+              max_concepts=4096, max_tokens=0, step_rows=200000, temperature=1.0, refine=20000, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
@@ -1521,6 +1526,7 @@ def register(app):
                         tabular_feature_segments=int(segments or 32), tabular_max_concepts=int(max_concepts or 4096),
                         tabular_max_tokens=int(max_tokens or 0), tabular_step_rows=int(step_rows or 200000),
                         tabular_decode_temperature=float(temperature or 1.0),
+                        tabular_refine_rows=int(refine or 20000),
                         probe_prompts=[line.strip() for line in (questions or '').splitlines() if line.strip()][:6])
             result = backend(workspace, '/queues', 'POST', dict(base=base, corpora=list(corpora)), timeout=120)
             first_job = (result.get('jobs') or [{}])[0].get('id', dash.no_update)
