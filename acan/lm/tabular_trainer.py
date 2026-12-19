@@ -158,16 +158,36 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
     names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
              'head': 'conteggio della testa'}
 
+    def answers(model, rows, live=None):
+        record_answers(directory, model, tokenizer,
+                       dict(state, validation_nll=live if live is not None else state.get('validation_nll')),
+                       config.get('probe_prompts') or None, rows=rows)
+
     def report(event):
         phase = event.get('phase')
         if phase is None:                          # a step of the search, not a phase of the fit
             return
         rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
+        if not piece and phase in ('scale', 'learn'):
+            piece = int(total or 0)                # the rows of the table are the tokens read
         elapsed = max(time.perf_counter() - started, 1e-3)
+        if any(key in event for key in ('columns', 'dim', 'horizons')):
+            network = dict(state.get('network') or {})
+            network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
+                           dim=int(event.get('dim') or network.get('dim') or 0),
+                           horizon_names=list(event.get('horizons') or network.get('horizon_names') or []))
+            state['network'] = network
+        levels = event.get('levels')
+        if levels:
+            state['concepts_per_level'] = [int(count) for count in levels]
+        graph = event.get('graph')
+        if graph and graph.get('nodes'):
+            state['network_graph'] = graph
+            state['has_graph'] = True
         state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
                                   speed=(rows / elapsed) if rows else state.get('tokens_per_second'),
                                   live_nll=event.get('live_nll', state.get('validation_nll')), seconds=elapsed,
-                                  concepts=event.get('concepts'), label=names.get(phase, phase))
+                                  concepts=event.get('concepts'), levels=levels, label=names.get(phase, phase))
         state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
         live = event.get('live_nll')
         if live is not None:                       # a point of the curve while the head counts its targets
@@ -194,7 +214,9 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
             covariance=bool(config.get('tabular_covariance', False)),
             episodic=bool(config.get('tabular_episodic', True)),
+            refine_rows=int(config.get('tabular_refine_rows', 20_000) or 20_000),
             progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
+            decode=tokenizer.decode, answers=answers if config.get('chat_probes') else None,
         )
     except _Paused:
         state.pop('structure', None)

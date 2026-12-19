@@ -459,3 +459,11 @@ class QueueRowTest(unittest.TestCase):
             row = table.children[1].children[0]
             label = row.children[3].children[1].children
             self.assertIn(expected, label)
+
+    def test_the_queue_row_shows_the_rows_when_the_total_is_not_known(self):
+        from acan.vis.long_training import queue_table
+        table = queue_table([self.job("head", 0)])
+        row = table.children[1].children[0]
+        label = row.children[3].children[1].children
+        self.assertIn("conteggio della testa", label)
+        self.assertIn("1,000 righe", label)

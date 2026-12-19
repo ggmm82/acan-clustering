@@ -126,6 +126,38 @@ class ChunkedFitTest(unittest.TestCase):
         np.testing.assert_allclose(model.statistics["U"], same.statistics["U"])
         np.testing.assert_allclose(model.levels[-1]["mass"], same.levels[-1]["mass"])
 
+    def test_a_union_keeps_the_parents_a_distribution_and_the_reading_normalised(self):
+        from unittest import mock
+        def table(n, seed=1):
+            rng = np.random.default_rng(seed)
+            group = rng.integers(0, 6, n)
+            frame = pd.DataFrame(rng.normal(0, 1, (n, 3)) + group[:, None]*3., columns=list("abc"))
+            frame["kind"] = pd.Series(np.where(rng.random(n) < .9, group % 4, rng.integers(0, 4, n))).map(lambda v: f"k{v}")
+            return frame
+        frame, cal = table(400), table(80, 2)
+        model = ConceptModel(max_concepts=32, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(lambda skip=0: iter([frame.iloc[s:s+100] for s in range(max(int(skip or 0), 0), 400, 100)]),
+                         ["kind"])
+        self.assertGreater(len(model.levels), 1)
+        if model.levels[-1].get("parents") is None:
+            self.skipTest("nessun genitore da unire")
+        before = np.asarray(model.levels[-1]["parents"], np.float64)
+        np.testing.assert_allclose(before.sum(0), 1.0, atol=1e-9)
+        k = len(model.statistics["C"])
+        with mock.patch.object(ConceptModel, "_paired_accepts", staticmethod(lambda gain, tolerance=1.: True)):
+            merged = model._review(model.encoder.transform(cal), model.train_weights)
+        self.assertTrue(merged)
+        parents = np.asarray(model.levels[-1]["parents"], np.float64)
+        self.assertEqual(parents.shape[1], k - 1)
+        np.testing.assert_allclose(parents.sum(0), 1.0, atol=1e-9)
+        rng = np.random.default_rng(5)
+        labels = [f"c{i}" for i in range(4)]
+        model.fit_observed_target("t", labels, [(frame, rng.integers(0, 4, len(frame)))],
+                                  [(cal, rng.integers(0, 4, len(cal)))], hierarchical=True)
+        head = model.observed_targets["t"]
+        self.assertEqual(np.asarray(head["counts"]).shape[0], k - 1)
+        np.testing.assert_allclose(model._head_read(head).sum(1), 1.0, atol=1e-9)
+
     def test_features_recognized_together_are_added_over_every_row(self):
         model = ConceptModel(max_concepts=16, seed=0, covariance=True, refine_rows=160)
         model.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40)

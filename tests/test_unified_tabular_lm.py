@@ -266,3 +266,26 @@ class LiveHeadTest(unittest.TestCase):
         self.assertGreater(rows[-1], 200)
         self.assertLessEqual(rows[-1], int(model.model.rows))        # rows counted so far, never more
         self.assertTrue(all(event["concepts"] > 0 for event in heads))
+
+    def test_the_codec_the_graph_and_the_answers_are_reported_while_it_learns(self):
+        events, answers = [], []
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5,
+                                 decode=lambda ids: [str(int(i)) for i in ids],
+                                 answers=lambda m, rows, live: answers.append((rows, live)))
+        model.HEAD_ROWS = 200
+        model.ANSWERS_ROWS = 1
+        model.chunk_rows = 200
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=events.append)
+        codec = [event for event in events if event.get("columns")]
+        self.assertTrue(codec)
+        self.assertGreater(codec[0]["columns"], 0)
+        self.assertGreater(codec[0]["dim"], 0)
+        learns = [event for event in events if event.get("phase") == "learn"]
+        self.assertTrue(learns)
+        self.assertTrue(all(event.get("concepts", 0) > 0 and event.get("levels") for event in learns))
+        heads = [event for event in events if event.get("phase") == "head"]
+        self.assertTrue(heads)
+        self.assertEqual(heads[0]["total"], int(model.model.rows))
+        self.assertTrue(heads[0].get("graph", {}).get("nodes"))
+        self.assertTrue(answers)
+        self.assertTrue(all(live is not None for _, live in answers))

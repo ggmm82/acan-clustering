@@ -270,7 +270,9 @@ L'addestramento generativo unificato procede su CPU con un unico fit a blocchi s
    statistiche e livelli, righe su cui il grafo ha imparato `rows_learned`) è salvato in
    `fit_state.pkl` a ogni passata e ogni `checkpoint_rows` righe, e un fit ripreso o messo in pausa al
    confine di blocco riparte da lì. La NLL si misura sull'insieme di verifica fisso: ogni
-   `HEAD_ROWS` righe durante la fase `head` (la curva che scende) e alla fine del fit; il checkpoint
+   `HEAD_ROWS` righe durante la fase `head` (la curva che scende) e alla fine del fit; a ogni punto
+   la lettura provvisoria è installata, così il grafo, le domande di controllo e la NLL si aggiornano
+   mentre impara; il checkpoint
    scrive atomicamente tutti gli accumulatori in formato tensoriale binario puro privo di codice
    eseguibile, con impronte SHA-256, grafo decodificato e risposte di controllo.
 

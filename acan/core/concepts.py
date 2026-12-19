@@ -902,7 +902,8 @@ class ConceptModel:
             if review_rows and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
                 self._review(held, self.train_weights)
-            self._tell('learn', rows=rows, total=max(total or 0, rows))
+            self._tell('learn', rows=rows, total=max(total or 0, rows), concepts=int(len(self.statistics['C'])),
+                       levels=[int(len(lv['mass'])) for lv in self.levels])
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows
                 checkpoint('learn', self._state())
@@ -947,6 +948,7 @@ class ConceptModel:
         k = len(self.statistics['C'])
         if k < 3:
             return False
+        masses = np.asarray(self.statistics['C'], np.float64).copy()
         first, second = np.triu_indices(k, 1)
         cost = self._pair_costs(self.statistics, first, second)
         i, j = int(first[int(np.argmin(cost))]), int(second[int(np.argmin(cost))])
@@ -970,9 +972,10 @@ class ConceptModel:
             union = value.copy()
             union[i] = union[i]+union[j]
             last['table'][key] = np.delete(union, j, axis=0)
-        if last.get('parents') is not None:
+        if last.get('parents') is not None:                    # the parents of a union: the mass-weighted mix
             parents = np.asarray(last['parents'], np.float64).copy()
-            parents[:, i] = parents[:, i]+parents[:, j]
+            total = max(float(masses[i])+float(masses[j]), 1e-12)
+            parents[:, i] = (masses[i]*parents[:, i]+masses[j]*parents[:, j])/total
             last['parents'] = np.delete(parents, j, axis=1)
         mass = merged['C']
         last['mass'] = mass/max(float(mass.sum()), 1e-12)
@@ -1272,7 +1275,9 @@ class ConceptModel:
                     p = np.einsum('ij,ji->i', shares_held[-1], q)
                     losses.append(-np.log(np.maximum(p, 1e-300)))
                 nll = float(np.concatenate(losses).mean())
-                progress(dict(phase='head', rows=done, total=total, live_nll=nll, concepts=int(counts[-1].shape[0])))
+                reading['probability'] = probability
+                progress(dict(phase='head', rows=done, total=total, live_nll=nll, concepts=int(counts[-1].shape[0]),
+                              reading=reading))
         if counts[-1].sum() == 0:
             raise ValueError("Servono righe di training per il target.")
         frequency = counts[0].sum(0) + 1

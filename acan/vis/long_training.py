@@ -104,8 +104,12 @@ def queue_table(items):
             elif phase in ('scale', 'levels', 'learn', 'head'):
                 names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
                          'head': 'conteggio della testa'}
-                label = (f"{names[phase]}: {done:,} di {piece:,} righe" if piece
-                         else names[phase])
+                if piece:
+                    label = f"{names[phase]}: {done:,} di {piece:,} righe"
+                elif done:
+                    label = f"{names[phase]}: {done:,} righe"
+                else:
+                    label = names[phase]
             else:
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
@@ -131,9 +135,10 @@ def answers_view(entries, job=None):
     if not entries:
         return html.P('Ancora nessuna risposta: compaiono al primo salvataggio (ogni 10 passi, ogni 5 minuti e alla fine).', className='small text-muted')
     first, last = entries[0], entries[-1]
-    header = (f"Ultimo salvataggio: passo {last['step']:,}"
+    when = lambda entry: f"righe {entry['rows']:,}" if entry.get('rows') else f"passo {entry.get('step', 0):,}"
+    header = (f"Ultimo salvataggio: {when(last)}"
               + ('' if last.get('validation_nll') is None else f" · errore sul riferimento {last['validation_nll']:.3f}")
-              + (f" · confronto con il passo {first['step']:,}" if len(entries) > 1 else ''))
+              + (f" · confronto con {when(first)}" if len(entries) > 1 else ''))
     rows = []
     for index, item in enumerate(last['answers']):
         before = first['answers'][index]['answer'] if len(entries) > 1 and index < len(first['answers']) else None
@@ -143,7 +148,7 @@ def answers_view(entries, job=None):
         rows.append(html.Tr([html.Td(item['question']),
                              html.Td(media_view(before or '—', small=True)),
                              html.Td([media_view(item['answer'] or '(nessuna risposta)', small=True), how])]))
-    history = [html.Li(f"passo {entry['step']:,}" + ('' if entry.get('validation_nll') is None else f": {entry['validation_nll']:.3f}"))
+    history = [html.Li(when(entry) + ('' if entry.get('validation_nll') is None else f": {entry['validation_nll']:.3f}"))
                for entry in entries[-10:]]
     return html.Div([html.P(header, className='small'),
                      dbc.Table([html.Thead(html.Tr([html.Th('Domanda'), html.Th('Prima'), html.Th('Adesso')])), html.Tbody(rows)],
@@ -539,8 +544,12 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
             adv_note = f"documento ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
     elif structure and structure.get('phase') in ('scale', 'levels', 'learn', 'head'):
         adv_val = structure.get('label') or structure.get('phase')
-        adv_note = (f"{int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,} righe"
-                    if structure.get('piece') else 'in corso')
+        if structure.get('piece'):
+            adv_note = f"{int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,} righe"
+        elif structure.get('done'):
+            adv_note = f"{int(structure.get('done') or 0):,} righe"
+        else:
+            adv_note = 'in corso'
     else:
         adv_val = f'{share:.1f}%' if 0 < share < 10 else f'{share:.0f}%'
         live_toks = int(network_live.get('learned') if network_live and network_live.get('learned') is not None else progress.get('tokens_trained', 0))
@@ -571,7 +580,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         else (f'{sum(c_levels):,}' if c_levels else '—')
     )
     used_note = 'concetti attivi per livello nel grafo DAG multi-genitore'
-    concepts_val = f'{sum(c_levels):,}' if c_levels else '—'
+    live_concepts = (network_live.get('concepts') if network_live else None)
+    concepts_val = (f'{sum(c_levels):,}' if c_levels else
+                    (f"{int(live_concepts):,}" if live_concepts else '—'))
     concepts_note = 'unione delle coppie ridondanti e nuovo apprendimento del grafo a ogni raddoppio delle righe'
     col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 

@@ -77,12 +77,14 @@ class TabularNextTokenModel:
     EMA_HORIZONS = (8, 64, 512)
     REVIEW_ROWS = 200_000                 # rows between two proposals of union of the graph
     HEAD_ROWS = 200_000                   # rows between two live readings of the target's head
+    ANSWERS_ROWS = 5_000_000               # rows between two live answers to the probe questions
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, episodic=True, **concept_options):
+                 covariance=False, chunk_rows=8192, growth_every=200_000, episodic=True,
+                 decode=None, answers=None, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -95,6 +97,8 @@ class TabularNextTokenModel:
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
         self.episodic = bool(episodic)                 # the document's own memory: a slice of every row
+        self.decode = decode                           # token ids -> text, for the graph while it learns
+        self.answers = answers                         # called with (model, rows, live_nll) to record answers live
         self.segments = max(1, int(segments))           # phase of the position inside a segment
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
@@ -296,23 +300,50 @@ class TabularNextTokenModel:
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
             source = lambda: iter(documents)
-        self._ensure_causal_encoder(space_sequences if space_sequences is not None else source)
+        enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source)
+        if progress is not None:                       # the shape of the codec, known before the first row
+            progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
+                          horizons=[f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero'],
+                          segments=int(enc.segments), episodic=bool(enc.episodic)))
         model = learned if learned is not None else ConceptModel(max_concepts=self.max_concepts, seed=self.seed,
                                                                  covariance=self.covariance, **self.concept_options)
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
         held = next(self._frames(validation, with_targets=True))
+        answered = {'rows': -10**12}
+
+        def head_progress(event):
+            # while the head counts: the reading so far, the graph, the answers, then the event
+            reading = event.get('reading')
+            if reading is not None:
+                model.observed_targets['y'] = reading
+            if self.decode is not None:
+                try:
+                    event['graph'] = self.graph(top=64, decode=self.decode)
+                except Exception:                      # the graph is a view: never stop a fit for it
+                    pass
+            if self.answers is not None and event.get('rows', 0) - answered['rows'] >= self.ANSWERS_ROWS:
+                answered['rows'] = event.get('rows', 0)
+                try:
+                    self.answers(self, int(event.get('rows', 0)), event.get('live_nll'))
+                except Exception:
+                    pass
+            if progress is not None:
+                progress(event)
+
         try:
             model.fit_chunks(lambda skip=0: self._frames(source(), skip=skip), labels=(), progress=progress,
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
                              calibration=held[0], review_rows=self.REVIEW_ROWS)
             categories = [f't{v}' for v in range(self.vocabulary)]
+            self.model = model
             if 'y' not in getattr(model, 'observed_targets', {}):
                 model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
                                           [held], hierarchical=True,
                                           embeddings=self.causal_encoder.target_embeddings,
-                                          progress=progress, every_rows=self.HEAD_ROWS)
+                                          progress=head_progress, every_rows=self.HEAD_ROWS,
+                                          total=int(getattr(model, 'rows', 0) or 0))
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
@@ -895,11 +926,13 @@ def load_fit_state(path):
 
 def train_tabular_next_token(sequences, vocabulary, embed_dim=32, semantic=True, max_rows=None,
                              progress=None, calibration_sequences=None, space_sequences=None,
-                             resume=None, checkpoint=None, checkpoint_rows=0, **options):
+                             resume=None, checkpoint=None, checkpoint_rows=0, decode=None, answers=None,
+                             **options):
     """Train the unified tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
-        vocabulary, embed_dim=embed_dim, semantic=semantic, eos=int(options.pop('eos', 0)), **options,
+        vocabulary, embed_dim=embed_dim, semantic=semantic, eos=int(options.pop('eos', 0)),
+        decode=decode, answers=answers, **options,
     )
     return model.fit(sequences, max_rows=max_rows, progress=progress,
                      calibration_sequences=calibration_sequences, space_sequences=space_sequences,
