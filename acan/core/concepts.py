@@ -117,7 +117,6 @@ class ConceptModel:
     merge_cosine = 0.988                                        # two centres this aligned are proposed for union
     growth_candidates = 2                                       # unions tried per block
     growth_splits = 8                                           # divisions accepted per block
-    growth_cuts = 4                                             # cuts on a key name tried per concept
     growth_trials = 24                                          # divisions judged per block
     calibration_rows = 6144                                     # held-out rows that judge a proposed structure
     calibration_pool = 16384                                    # held-out rows a cut on one name is judged on
@@ -139,7 +138,6 @@ class ConceptModel:
         self.kappa, self.seed, self.judged_rows = kappa, seed, judged_rows
         self.merge_fraction, self.em_steps = merge_fraction, em_steps
         self.restarts, self.restart_rows = restarts, restart_rows
-        self.key_groups = []                                     # columns whose values together name a symbol
 
     # ---- nodes: additive statistics --------------------------------------------
     def _blocks(self):
@@ -984,66 +982,6 @@ class ConceptModel:
             parents = np.delete(parents, drop, axis=1)
         return parents
 
-    def _group_ids(self, onehot):
-        """The name each row carries in every group of key columns: which symbol came last, which pair.
-
-        The key columns of a group are the digits of the symbol, high radix: their bucket values
-        together name it exactly, with no loss (three columns of 32 values hold 32768 symbols).
-        The composite index is the mixed radix number of those values, so two rows share it when
-        and only when they name the same symbol. ``-1`` where a column is missing.
-        """
-        ids = []
-        for group in getattr(self, 'key_groups', None) or ():
-            value, present = None, np.ones(onehot.shape[0], bool)
-            for name in group:
-                if name not in self.encoder.categorical:
-                    continue
-                block = self.encoder.block(name)
-                if block.stop > onehot.shape[1]:
-                    continue
-                observed = onehot[:, block]
-                code = observed.argmax(1) if observed.shape[1] else np.zeros(len(observed), int)
-                value = code if value is None else value*max(observed.shape[1], 1)+code
-                present = present & (observed.sum(1) > 0)
-            if value is not None:
-                ids.append(np.where(present, value, -1))
-        return ids
-
-    def _value_cuts(self, here, onehot, groups):
-        """Rows of a concept divided along the names its key columns carry: one symbol, one pair.
-
-        The keys name the previous symbols exactly (``_group_ids``). A cut separates the rows of one
-        frequent name from the others: a region of the table becomes a concept for that lexical
-        context, which then keeps its own counts of the next symbol. Only cuts that leave at least
-        eight rows on each side are proposed, the most frequent names of every group first, at most
-        ``growth_cuts`` per concept. Each proposal carries the group and the name, so the cut can be
-        judged on the held-out rows of that very name.
-        """
-        cuts = []
-        if not len(here):
-            return cuts
-        ranked = []
-        for index, value_all in enumerate(groups):
-            names = value_all[here]
-            names = names[names >= 0]
-            tokens, frequency = np.unique(names, return_counts=True)
-            ranked.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
-        turn = 0
-        while any(turn < len(item) for item in ranked):
-            for item in ranked:                                  # one name per group, most frequent first
-                if turn >= len(item):
-                    continue
-                value, index = item[turn]
-                inside = groups[index][here] == value
-                left, right = here[inside], here[~inside]
-                if len(left) < 8 or len(right) < 8:
-                    continue
-                cuts.append((left, right, index, value))
-                if len(cuts) >= self.growth_cuts:
-                    return cuts
-            turn += 1
-        return cuts
-
     def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None, block_targets=None):
         """Propose births, splits and unions to the working level, judged on calibration rows.
 
@@ -1055,10 +993,7 @@ class ConceptModel:
         label of an observed target and its values for the calibration rows — the proposals are
         judged on the log-likelihood of what the model is for, those target values, splits rank
         the concepts that read their own targets worst, and every candidate carries its own head
-        and parents so the comparison is exact. A concept is first cut along the names its key
-        columns carry (``_value_cuts``), judged on the held-out rows of that very name: this is how a
-        region becomes a lexical context; only when none of those cuts earns its standard error
-        does it fall back to the geometric median.
+        and parents so the comparison is exact.
         """
         cal = self._seen(self.encoder.transform(calibration))[0]
         rows = np.arange(len(cal[0]))
@@ -1072,7 +1007,6 @@ class ConceptModel:
             values = np.asarray(judged[1], np.int64)
             if candidate is not None and 'counts' in candidate and len(values) == len(cal[0]):
                 head, values_all, targets = candidate, values, values[rows]
-        cal_groups = self._group_ids(cal[2]) if head is not None else []
         block_values = None
         if head is not None and block_targets is not None:
             block_values = np.asarray(block_targets, np.int64).reshape(-1)
@@ -1115,64 +1049,8 @@ class ConceptModel:
                 self._parents_grow('append', None, column=column)
                 self._head_append(1)
 
-        groups = self._group_ids(onehot)
 
-        # 1b. Birth by name: when the rows of one symbol name are spread over several concepts, no
-        # single concept holds enough of them for a cut, yet the name asks for a concept of its own.
-        # The rows the block gives that name are the concept, with the laws of a birth; it is accepted
-        # only if the held-out rows that carry that name read better from it by more than their paired
-        # standard error, and only when there are enough of them to say so.
         tried, accepted = 0, 0
-        named = []
-        for index, value_all in enumerate(groups):
-            names = value_all[value_all >= 0]
-            tokens, frequency = np.unique(names, return_counts=True)
-            named.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
-        turn = 0
-        grown = False
-        while (any(turn < len(item) for item in named) and accepted < self.growth_splits
-               and tried < self.growth_trials and len(statistics['C']) < self.max_concepts):
-            for item in named:                                    # one name per group, most frequent first
-                if (turn >= len(item) or accepted >= self.growth_splits or tried >= self.growth_trials
-                        or len(statistics['C']) >= self.max_concepts):
-                    continue
-                value, index = item[turn]
-                rows_of = np.flatnonzero(groups[index] == value)
-                if len(rows_of) < self.birth_rows:
-                    continue
-                focus = None
-                if head is not None:
-                    focus = np.flatnonzero(cal_groups[index] == value) if index < len(cal_groups) else np.zeros(0, int)
-                    if len(focus) < 8:                            # too few held-out rows of that name: no evidence
-                        continue
-                tried += 1
-                born = self._statistics(np.ones((len(rows_of), 1)), self._rows(data, rows_of))
-                factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
-                born = {key: value_*factor for key, value_ in born.items()}
-                cand = {key: np.concatenate([value_, born[key]]) for key, value_ in statistics.items()}
-                above = self._above_membership(data, weights)
-                column = None if above is None else above[rows_of].mean(0)
-                if head is None:
-                    gain = self._score(cand, cal, weights, rows) - base
-                else:
-                    cand_head = self._head_candidate(head, 'append', extra=block_counts(rows_of))
-                    cand_parents = self._candidate_parents('append', column=column)
-                    before = self._head_score(statistics, cal, weights, head, values_all[focus], focus)
-                    score = self._head_score(cand, cal, weights, cand_head, values_all[focus], focus,
-                                             parents=cand_parents)
-                    gain = score - before
-                if not self._paired_accepts(gain):
-                    continue
-                statistics = cand
-                self._parents_grow('append', None, column=column)
-                self._head_append(1)
-                accepted += 1
-                grown = True
-                if head is None:
-                    base = self._score(statistics, cal, weights, rows)
-            turn += 1
-        if grown and head is not None:
-            target_base = self._head_score(statistics, cal, weights, head, targets, rows)
 
         def split_attempt(ci, left, right, focus=None):
             nonlocal statistics, base, target_base
@@ -1236,22 +1114,6 @@ class ConceptModel:
             if counts[ci] < self.split_rows or len(statistics['C']) >= self.max_concepts:
                 continue
             here = np.flatnonzero(hard == ci)
-            cut = False
-            for left, right, group, value in self._value_cuts(here, onehot, groups):
-                if len(statistics['C']) >= self.max_concepts or tried >= self.growth_trials:
-                    break
-                tried += 1
-                focus = None
-                if head is not None:
-                    focus = np.flatnonzero(cal_groups[group] == value) if group < len(cal_groups) else np.zeros(0, int)
-                    if len(focus) < 8:                           # no held-out rows of that name: no evidence
-                        continue
-                if split_attempt(ci, left, right, focus=focus):
-                    accepted += 1
-                    cut = True
-                    break
-            if cut:
-                continue
             weight_mask = mask[here]
             centre = np.maximum(weight_mask.sum(0), 1e-12)
             mean = (x[here]*weight_mask).sum(0)/centre

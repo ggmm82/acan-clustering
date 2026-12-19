@@ -249,149 +249,52 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(restored['kappa'], head['kappa'])
         np.testing.assert_allclose(loaded.logp(calibration[2]), expected, rtol=1e-5, atol=1e-5)
 
-class SymbolKeysTest(unittest.TestCase):
-    """The identity of the last symbol enters the table as bucket columns of the graph."""
+class CodecTest(unittest.TestCase):
+    """The generative layer is only the codec: text into the causal table, the next token back."""
 
     vocab, docs = make_corpus()
 
     @classmethod
     def setUpClass(cls):
-        cls.model = UnifiedTabularLM(
-            cls.vocab, embed_dim=12, max_concepts=24, seed=5, symbol_keys=3,
-        ).fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
+        cls.model = UnifiedTabularLM(cls.vocab, embed_dim=12, max_concepts=24, seed=5)
+        cls.model.fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
         cls.ids = cls.docs[22]
 
-    def test_the_last_symbols_are_columns_of_the_causal_table(self):
+    def test_the_table_is_the_context_columns_and_the_next_symbol(self):
         model = self.model
-        keys = ['key0', 'key1', 'key2', 'back0', 'back1', 'back2']
-        self.assertEqual(model.model.encoder.categorical, keys)
         frame = model._table(self.ids)
-        self.assertEqual(list(frame.columns), list(model._names) + keys)
-        np.testing.assert_array_equal(frame['key0'].to_numpy().astype(int), self.ids[:-1] & 31)
-        np.testing.assert_array_equal(frame['key1'].to_numpy().astype(int), (self.ids[:-1] >> 5) & 31)
-        # the symbol before it: the first row has none, the others carry the digits of ids[t-1]
-        self.assertNotEqual(frame['back0'].iloc[0], frame['back0'].iloc[0])          # missing: NaN
-        np.testing.assert_array_equal(frame['back0'].to_numpy()[1:].astype(int), self.ids[:-2] & 31)
-        np.testing.assert_array_equal(frame['back2'].to_numpy()[1:].astype(int), (self.ids[:-2] >> 10) & 31)
-        self.assertEqual(model.model.statistics['N'].shape[1], model.model.encoder.width)
-
-    def test_the_keys_of_a_group_name_the_symbol_exactly(self):
-        model = self.model.model
-        frame = self.model._table(self.ids)
-        groups = model._group_ids(model.encoder.transform(frame)[2])
-        self.assertEqual(model.key_groups, [['key0', 'key1', 'key2'],
-                                            ['key0', 'key1', 'key2', 'back0', 'back1', 'back2']])
-        last = self.ids[:-1]
-        for i in range(len(last)):
-            for j in (0, 3, len(last) - 1):
-                self.assertEqual(groups[0][i] == groups[0][j], last[i] == last[j])
-        pairs = [(int(self.ids[t - 1]), int(self.ids[t])) if t else None for t in range(len(last))]
-        for i in range(1, len(last)):
-            for j in (1, 5, len(last) - 1):
-                self.assertEqual(groups[1][i] == groups[1][j], pairs[i] == pairs[j])
+        self.assertEqual(len(frame.columns), len(model._names))
+        prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
+                    'log_prefix_length', 'position_', 'profile_')
+        self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
+        self.assertEqual(model.model.encoder.categorical, [])
+        head = model.model.observed_targets['y']
+        self.assertEqual(list(head['categories']), [f't{v}' for v in range(self.vocab)])
+        self.assertFalse(hasattr(model.model, 'key_groups'))
 
     def test_the_reading_and_the_cursor_use_the_same_table(self):
         distribution = self.model.distribution(self.ids[:16])
-        np.testing.assert_allclose(self.model.cursor(self.ids[:16]).distribution(), distribution, rtol=1e-6, atol=1e-9)
+        np.testing.assert_allclose(self.model.cursor(self.ids[:16]).distribution(), distribution,
+                                   rtol=1e-6, atol=1e-9)
         self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
 
-    def test_a_model_with_the_keys_saves_and_loads_the_same_reading(self):
+    def test_the_model_saves_and_loads_the_same_reading(self):
         expected = self.model.logp(self.ids)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'model.pkl'
             self.model.save(path)
             loaded = UnifiedTabularLM.load(path)
-        self.assertEqual(loaded.symbol_keys, 3)
-        self.assertEqual(loaded.model.encoder.categorical, ['key0', 'key1', 'key2', 'back0', 'back1', 'back2'])
+        self.assertEqual(loaded._names, self.model._names)
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
-
-def make_symbol_corpus(seed=11, docs=60, length=48):
-    """A corpus where a symbol decides what follows: after 30 comes 31, after 31 comes 32."""
-    rng = np.random.default_rng(seed)
-    vocabulary = 48
-
-    def document():
-        ids = rng.choice(np.arange(4, 28), size=length).astype(np.int64)
-        for start in range(2, length - 3, 5):
-            ids[start:start + 3] = [30, 31, 32]
-        ids[0] = 1
-        ids[-1] = 0
-        return ids
-
-    return vocabulary, [document() for _ in range(docs)]
-
-
-class SymbolCutsTest(unittest.TestCase):
-    """The growth cuts a concept along a symbol name, judged on the held-out rows of that name."""
-
-    vocab, docs = make_symbol_corpus()
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = UnifiedTabularLM(cls.vocab, embed_dim=12, max_concepts=160, seed=5, symbol_keys=3)
-        cls.model.fit(cls.docs[:30], calibration_sequences=cls.docs[50:60])
-        cls.model.model.split_rows = 8                     # the blocks of the test are small
-        cls.model.model.growth_trials = 48
-        cls.ids = cls.docs[55]
-
-    def test_a_frequent_symbol_of_a_block_gets_a_concept_of_its_own(self):
-        before = self.model.concepts()[-1]
-        self.model.partial_fit(self.docs[30:55], calibration_sequences=self.docs[50:60])
-        self.assertGreater(self.model.concepts()[-1], before)
-        head = self.model.model.observed_targets['y']
-        self.assertEqual(head['counts'].shape[0], self.model.concepts()[-1])
-        self.assertAlmostEqual(float(head['probability'].sum(1).min()), 1.0, places=9)
-        self.assertLessEqual(self.model.concepts()[-1], 160)
-
-    def test_a_name_spread_over_the_block_is_born_as_a_concept(self):
-        # the symbols 30, 31, 32 are frequent in the block and each decides what follows: the growth
-        # gives them a concept of their own, judged on the held-out rows that carry the name
-        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=160, seed=5, symbol_keys=3)
-        model.fit(self.docs[:30], calibration_sequences=self.docs[50:60])
-        before = model.concepts()[-1]
-        model.partial_fit(self.docs[30:55], calibration_sequences=self.docs[50:60])
-        self.assertGreaterEqual(model.concepts()[-1], before + 3)
-        head = model.model.observed_targets['y']
-        self.assertEqual(head['counts'].shape[0], model.concepts()[-1])
-
-    def test_a_model_with_the_keys_saves_and_loads_its_groups(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'model.pkl'
-            self.model.save(path)
-            loaded = UnifiedTabularLM.load(path)
-        self.assertEqual(loaded.model.key_groups, self.model.model.key_groups)
-        self.assertEqual(loaded.model.encoder.categorical, self.model.model.encoder.categorical)
-        np.testing.assert_allclose(loaded.logp(self.ids), self.model.logp(self.ids), rtol=1e-5, atol=1e-5)
-
-
-class EpisodicEncodingTest(unittest.TestCase):
-    """The document's own cue memory is a column group of the causal table, read like the others."""
-
-    vocab, docs = make_corpus()
-
-    def test_the_episodic_cols_are_added_read_and_saved(self):
-        plain = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
-        plain.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
-        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=True)
-        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
-        width = model.causal_encoder.target_dim
-        self.assertEqual(len(model._names), len(plain._names) + width + 1)
-        self.assertEqual([n for n in model._names if n.startswith('episodic_')],
-                         [f'episodic_sem_{j}' for j in range(width)] + ['episodic_support'])
-        ids = self.docs[22]
-        distribution = model.distribution(ids[:20])
-        self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
-        np.testing.assert_allclose(model.cursor(ids[:20]).distribution(), distribution, rtol=1e-6, atol=1e-9)
-        self.assertTrue(np.isfinite(model.logp(ids)).all())
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'model.pkl'
-            model.save(path)
-            loaded = UnifiedTabularLM.load(path)
-        self.assertEqual(loaded._names, model._names)
-        self.assertTrue(loaded.causal_encoder.episodic)
-        np.testing.assert_allclose(loaded.logp(ids), model.logp(ids), rtol=1e-5, atol=1e-5)
+    def test_the_decode_draws_from_the_distribution_without_guards(self):
+        produced = self.model.generate(list(self.ids[:4]), 4, temperature=0.0, seed=0)
+        self.assertEqual(len(produced), 4)
+        cursor = self.model.cursor(list(self.ids[:4]))
+        token = int(np.argmax(cursor.distribution()))
+        self.assertEqual(produced[0], token)
+        self.assertTrue(all(0 <= int(t) < self.vocab for t in produced))
 
 
 class SemanticHeadTest(unittest.TestCase):

@@ -168,10 +168,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
             seed=int(config.get('seed', 42)),
             decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-            growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
-            symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
             covariance=bool(config.get('tabular_covariance', False)),
-            episodic=bool(config.get('tabular_episodic', True)),
             progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
         )
     except _Paused:
@@ -390,10 +387,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                     max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
                     seed=seed,
                     decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
-                    growth_every=int(config.get('tabular_growth_every', 200_000) or 0),
-                    symbol_keys=int(config.get('tabular_symbol_keys', 3) or 0),
                     covariance=bool(config.get('tabular_covariance', False)),
-                    episodic=bool(config.get('tabular_episodic', True)),
                     max_rows=max_rows_opt,
                     progress=report,
                     calibration_sequences=calibration,
