@@ -123,7 +123,8 @@ class _Paused(Exception):
 
 
 def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
-                      eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds):
+                      eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
+                      pause_requested):
     """One fit over the whole corpus: the tabular passes, reported as phases, resumable per pass.
 
     The text table is learned as the tabular model learns a table (the scale and the rows drawn, the
@@ -131,6 +132,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
     progress, and the state saved after a pass (encoder, rows drawn, blocks of the scan) lets the
     next run go on from there. At the end the validation is measured once and the checkpoint kept.
     """
+    from .concept_trainer import piece_from_bundles, record_answers
+
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
     documents = _documents(piece_from_bundles(train, bundles, bundle_offsets, 0, total), eos, max_context, None)
@@ -322,7 +325,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if config.get('architecture') == 'tabular-next' and model is None:
         return _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets,
                                  total, eos, max_context, vocab_size, calibration, evaluation, state, steps,
-                                 tokenizer, kinds)
+                                 tokenizer, kinds, pause_requested)
 
     for step in range(start + 1, steps + 1):
         if pause_requested():
