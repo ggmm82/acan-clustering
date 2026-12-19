@@ -136,7 +136,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
-    documents = _documents(piece_from_bundles(train, bundles, bundle_offsets, 0, total), eos, max_context, None)
+    limit = int(config.get('tabular_max_rows') or 0) or None
+    documents = _documents(piece_from_bundles(train, bundles, bundle_offsets, 0, total), eos, max_context, limit)
     started = time.perf_counter()
     names = {'scale': 'scala e campione', 'scan': 'scansione dei blocchi',
              'levels': 'strati del grafo', 'finish': 'statistiche su tutte le righe'}
@@ -189,7 +190,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['has_graph'] = True
     trace = list(state.get('network_trace') or [])
     trace.append([float(steps), round(nll, 4)])
-    rows = int(getattr(model.model, 'rows', 0) or 0)
+    rows = int(sum(len(doc) - 1 for doc in documents))
     best_prev = state.get('best_validation_nll')
     state.update(step=steps, tokens_trained=rows, validation_nll=nll, validation_perplexity=ppl,
                  best_validation_nll=nll if best_prev is None else min(nll, float(best_prev)),
