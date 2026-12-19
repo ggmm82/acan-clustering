@@ -128,10 +128,13 @@ class ConceptModel:
         self.shared_start = shared_start
         self.growth_every = max(0, int(growth_every))           # rows between two structure proposals (0: every block)
         self.bins, self.refine_rows = bins, refine_rows          # concepts of a block of the scan; rows the levels are refined on
+        self.rows = 0                                           # rows read by the fit so far
+        self.rows_learned = 0                                   # rows the graph has learned on
         self.chunk_rows = chunk_rows                             # rows read at a time from a large table
         self.workers = workers                                   # processes that read the chunks of a large table
         self.report = None                                       # called with what is happening while learning, if set
         self.distinct = distinct                                 # the reading weighs the level above by the values a concept has
+        self.distinct0, self.kappa0 = bool(distinct), float(kappa)  # the settings the search starts from
         self.covariance, self.covariance_attributes = covariance, covariance_attributes
         self.cross, self.cov = None, np.zeros(0, int)            # cross products of the working level, if adopted
         self.max_concepts, self.rows_per_concept = max_concepts, rows_per_concept
@@ -774,16 +777,18 @@ class ConceptModel:
                    checkpoint_rows=0, calibration=None, review_rows=0):
         """Learn from a table too large to hold, reading the rows as they come.
 
-        Two passes. The first counts the scale of the attributes; the second reads the rows once,
-        a chunk at a time: the first ``refine_rows`` rows give the graph (``_learn``), each chunk
-        after them adds its exact statistics to the working level (sums over every row read so
-        far) and every ``review_rows`` rows the structure is proposed again from the sums alone —
-        the most redundant pair of concepts is united — and kept only if the held-out rows of
-        ``calibration`` read no worse than before by more than one paired standard error. Nothing
-        is drawn at random: the graph is the one the rows gave, and it sharpens as they arrive.
-        ``checkpoint(phase, state)`` saves what is needed to go on after the scale (``scale``) and
-        after the graph with its sums (``learn``, and in the read every ``checkpoint_rows`` rows);
-        ``resume`` is the last such state: the passes it names are not run again.
+        Two passes. The first counts the scale of the attributes. The second reads the rows once,
+        a chunk at a time, and the graph grows with them: while the rows read stay within
+        ``refine_rows`` the graph is learned again on all of them at every doubling of the rows —
+        so the model of a prefix is what ``fit`` gives on those same rows — and once the rows pass
+        that bound the graph is no longer rebuilt: every chunk adds its exact statistics to the
+        working level (sums over every row read) and every ``review_rows`` rows the most redundant
+        pair of concepts may be united when the held-out rows of ``calibration`` read no worse
+        than before by more than a tenth of their paired standard error. Nothing is drawn at
+        random. ``checkpoint(phase, state)`` saves what is needed to go on after the scale
+        (``scale``) and the graph with its sums (``learn``, and in the read every
+        ``checkpoint_rows`` rows); ``resume`` is the last such state: the passes it names are not
+        run again.
         """
         def chunks(skip=0):
             try:
@@ -856,40 +861,56 @@ class ConceptModel:
             if getattr(self, 'encoder', None) is None:
                 self.encoder = resume.get('encoder')
         else:
-            # The graph from the first rows read: the rows as they come, no draw by chance.
-            bootstrap, rows = [], 0
-            want = max(int(self.refine_rows), 2)
-            for frame in chunks(0):
-                bootstrap.append(frame)
-                rows += len(frame)
-                if rows >= want:
-                    break
-            if len(bootstrap) == 1:
-                first = bootstrap[0]
-            elif hasattr(bootstrap[0], 'iloc'):
-                first = pd.concat(bootstrap, ignore_index=True)
-            else:
-                first = np.concatenate(bootstrap, axis=0)
-            self.rows = rows
-            self.encoder = self.encoder or Encoder().fit(first)
-            self._learn(self.encoder.transform(first), progress)
-            if checkpoint is not None:
-                checkpoint('learn', self._state())
+            rows = 0
+            self.rows = 0
         held = None if calibration is None else self.encoder.transform(calibration)
-        weights = self.train_weights
-        reviewed = int(rows)
-        saved = int(rows)
+        cap = max(int(self.refine_rows), 2)
+        learned = int(getattr(self, 'rows_learned', 0) or 0)
+
+        def prefix(count):
+            # the first ``count`` rows of the table, read from the top: the rows the graph learns on
+            parts, seen = [], 0
+            for frame in chunks(0):
+                if seen >= count or not len(frame):
+                    break
+                room = count - seen
+                part = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
+                parts.append(part)
+                seen += len(part)
+            if not parts:
+                return None
+            if len(parts) == 1:
+                return parts[0]
+            return pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0)
+
+        reviewed, saved = int(rows), int(rows)
         for frame in chunks(rows):                                 # every row after the first ones
-            self._add_rows(self.encoder.transform(frame), weights)
             rows += len(frame)
             self.rows = rows
+            if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
+                upto = min(rows, cap)
+                base_rows = prefix(upto)
+                if base_rows is not None:
+                    self._learn(self.encoder.transform(base_rows), progress)   # the fit of these rows
+                    learned = self.rows_learned = len(base_rows)
+                extra = int(rows-upto)                             # rows of this chunk past the cap
+                if extra > 0:
+                    tail = frame.iloc[len(frame)-extra:] if hasattr(frame, 'iloc') else frame[len(frame)-extra:]
+                    self._add_rows(self.encoder.transform(tail), self.train_weights)
+            else:
+                self._add_rows(self.encoder.transform(frame), self.train_weights)
             if review_rows and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
-                self._review(held, weights)
+                self._review(held, self.train_weights)
             self._tell('learn', rows=rows, total=max(total or 0, rows))
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows
                 checkpoint('learn', self._state())
+        if learned < cap and rows > learned:                       # all rows read: the graph learns on them
+            base_rows = prefix(int(rows))
+            if base_rows is not None:
+                self._learn(self.encoder.transform(base_rows), progress)
+                learned = self.rows_learned = len(base_rows)
         self.rows = rows
         if checkpoint is not None:
             checkpoint('learn', self._state())
@@ -987,6 +1008,7 @@ class ConceptModel:
 
     def _learn(self, base, progress=None, specific=None):
         n = len(base[0])
+        self.kappa, self.distinct = self.kappa0, self.distinct0  # the search runs on the model's own settings
         self._roots(base)
         features = len(self.encoder.numeric)+len(self.encoder.categorical)-len(self.labels)
         weights = self.train_weights = self._weights(float(max(features, 1)))   # targets weigh as much as all features
@@ -1181,7 +1203,8 @@ class ConceptModel:
             return None
         return self._route(stats, data, weights)[0]
 
-    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None):
+    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,
+                            progress=None, every_rows=0, total=None):
         """Fit a new categorical column after fitting the geometry on its observed predictors.
 
         Batches give predictor rows and integer indices into categories. The same memberships read
@@ -1217,6 +1240,8 @@ class ConceptModel:
             shares = self._level_memberships(rows) if widths else [self.assignments(rows)]
             return shares, targets
 
+        held = [encode(rows, targets) for rows, targets in validation] if progress is not None else []
+        done, reported = 0, 0
         for rows, targets in chunks:
             if not len(rows):
                 continue
@@ -1228,6 +1253,26 @@ class ConceptModel:
             if vectors is not None:
                 for part, t in zip(vectors, shares):
                     part += t.T @ basis[targets]
+            done += len(targets)
+            if progress is not None and held and every_rows and done-reported >= int(every_rows):
+                reported = done
+                reading = dict(categories=categories, kappa=1., prior=(counts[0].sum(0)+1)/max(float(counts[0].sum()+len(categories)), 1.),
+                               counts=counts[-1], mass=counts[-1].sum(1, keepdims=True),
+                               distinct=(counts[-1] > 1e-9).sum(1, keepdims=True))
+                if vectors is not None:
+                    reading.update(target_sum=vectors[-1], embeddings=basis, semantic_weight=1.)
+                if widths and len(widths) > 1:
+                    reading['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
+                                               distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
+                    reading['graph'] = True
+                probability = self._head_read(reading)
+                losses = []
+                for shares_held, targets_held in held:
+                    q = self._head_read(reading, targets_held)
+                    p = np.einsum('ij,ji->i', shares_held[-1], q)
+                    losses.append(-np.log(np.maximum(p, 1e-300)))
+                nll = float(np.concatenate(losses).mean())
+                progress(dict(phase='head', rows=done, total=total, live_nll=nll, concepts=int(counts[-1].shape[0])))
         if counts[-1].sum() == 0:
             raise ValueError("Servono righe di training per il target.")
         frequency = counts[0].sum(0) + 1

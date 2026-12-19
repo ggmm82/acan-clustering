@@ -155,15 +155,17 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                 counted['rows'] += len(doc) - 1
                 yield doc
     started = time.perf_counter()
-    names = {'scale': 'scala', 'learn': 'lettura e statistiche'}
+    names = {'scale': 'scala', 'learn': 'lettura e statistiche', 'head': 'conteggio della testa'}
 
     def report(event):
         phase = event.get('phase')
+        if phase is None:                          # a step of the search, not a phase of the fit
+            return
         rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
         elapsed = max(time.perf_counter() - started, 1e-3)
         state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
                                   speed=(rows / elapsed) if rows else state.get('tokens_per_second'),
-                                  live_nll=state.get('validation_nll'), seconds=elapsed,
+                                  live_nll=event.get('live_nll', state.get('validation_nll')), seconds=elapsed,
                                   concepts=event.get('concepts'), label=names.get(phase, phase))
         state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
         store.update(identifier, progress=state)

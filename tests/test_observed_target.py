@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from acan.concept_algebra import categorical_reading
-from acan.core.concepts import ConceptModel
+from acan.core.concepts import ConceptModel, Encoder
 
 
 class ObservedTargetTests(unittest.TestCase):
@@ -76,7 +76,8 @@ class ChunkedFitTest(unittest.TestCase):
 
     def test_the_chunked_fit_is_the_fit_on_the_same_rows(self):
         whole = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(self.frame)
-        chunked = ConceptModel(max_concepts=16, seed=0, covariance=False).fit_chunks(self.read(40))
+        chunked = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=len(self.frame))
+        chunked.fit_chunks(self.read(90))                      # 90, 180, 360 righe: l'ultimo raddoppio e' tutto
         self.assertEqual(chunked.rows, whole.rows)
         self.assertEqual(chunked.concepts, whole.concepts)
         np.testing.assert_allclose(chunked.statistics["C"], whole.statistics["C"])
@@ -99,6 +100,31 @@ class ChunkedFitTest(unittest.TestCase):
         self.assertEqual(again.rows, model.rows)
         self.assertEqual(again.concepts, model.concepts)
         np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])
+
+    def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
+        frame = self.frame.iloc[:160].reset_index(drop=True)
+        def read(limit):
+            return lambda skip=0: iter([frame.iloc[s:min(s+40, limit)]
+                                        for s in range(max(int(skip or 0), 0), limit, 40)])
+        states = {}
+        encoder = Encoder().fit(frame)                          # the scale of the whole table, as the fit does
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        model.fit_chunks(read(80), encoder=encoder,
+                         checkpoint=lambda phase, state: states.__setitem__(phase, state))
+        self.assertEqual(model.rows_learned, 80)
+        half = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(frame.iloc[:80], (), encoder=encoder)
+        self.assertEqual(model.concepts, half.concepts)
+        np.testing.assert_allclose(model.statistics["C"], half.statistics["C"])
+        model.fit_chunks(read(160), resume=states["learn"])
+        self.assertEqual(model.rows, 160)
+        self.assertEqual(model.rows_learned, 160)
+        same = ConceptModel(max_concepts=16, seed=0, covariance=False)
+        same.encoder = encoder
+        same.labels = []
+        same._learn(encoder.transform(frame), None)
+        self.assertEqual(model.concepts, same.concepts)
+        np.testing.assert_allclose(model.statistics["U"], same.statistics["U"])
+        np.testing.assert_allclose(model.levels[-1]["mass"], same.levels[-1]["mass"])
 
     def test_features_recognized_together_are_added_over_every_row(self):
         model = ConceptModel(max_concepts=16, seed=0, covariance=True, refine_rows=160)

@@ -76,6 +76,7 @@ class TabularNextTokenModel:
 
     EMA_HORIZONS = (8, 64, 512)
     REVIEW_ROWS = 200_000                 # rows between two proposals of union of the graph
+    HEAD_ROWS = 200_000                   # rows between two live readings of the target's head
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
                  segments=32, window=1_048_576, eos=0, factorized=False,
@@ -310,7 +311,8 @@ class TabularNextTokenModel:
             if 'y' not in getattr(model, 'observed_targets', {}):
                 model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
                                           [held], hierarchical=True,
-                                          embeddings=self.causal_encoder.target_embeddings)
+                                          embeddings=self.causal_encoder.target_embeddings,
+                                          progress=progress, every_rows=self.HEAD_ROWS)
             model.select_target_kappa('y', [held])
         finally:
             model.report = None
