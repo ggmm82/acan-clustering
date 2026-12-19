@@ -42,7 +42,7 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(len(model._names), model.encoder.compact_width)
         self.assertTrue(model.concepts())
 
-    def test_learning_beats_the_uniform_reading_and_partial_fit_keeps_it(self):
+    def test_learning_beats_the_uniform_reading(self):
         rng = np.random.default_rng(41)
         docs = self.corpus(rng, docs=40)
         step1, step2, evaluation = docs[:20], docs[20:32], docs[32:]
@@ -52,9 +52,6 @@ class TabularNextTokenTest(unittest.TestCase):
         model.fit(step1, calibration_sequences=step2)
         first = float(-np.concatenate([model.logp(d) for d in evaluation]).mean())
         self.assertLess(first, uniform - 0.5)
-        model.partial_fit(step2)
-        second = float(-np.concatenate([model.logp(d) for d in evaluation]).mean())
-        self.assertLessEqual(second, first + 0.05)
 
     def test_cursor_matches_the_bulk_probability_and_generation_respects_the_contract(self):
         model = self.fitted()

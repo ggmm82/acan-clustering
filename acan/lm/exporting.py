@@ -31,7 +31,7 @@ CONCEPT_README = """Modello linguistico a concetti ACAN.
 
 concepts.safetensors   le statistiche sufficienti del modello unificato a concetti (voci unified_lm.*):
                        encoder contestuale multi-scala con lag e scale temporali scoperte dai dati, concetti
-                       gerarchici appresi con EM naturale supervisionato e memoria episodica esatta del documento.
+                       gerarchici appresi con EM naturale supervisionato.
                        Tutto gira in NumPy puro, senza PyTorch.
                        (safetensors: un formato standard e sicuro per tabelle di numeri)
 tokenizer/             il tokenizer che trasforma il testo in token e viceversa
@@ -332,7 +332,7 @@ def tabular_card(job, state, config, texts, licence, test):
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
              '# ACAN unified tabular next-token model (ConceptModel)', '',
              'A unified tabular language model: every text position is encoded solely as a causal tabular row',
-             '(local lags, salience-weighted temporal traces, unbounded document prefix, and per-document episodic cues)',
+             '(local lags, salience-weighted temporal traces, unbounded document prefix, follower profile in E_y)',
              'whose last L columns hold the canonical L^2(pi) semantic vector of the next token, learned directly by',
              'ACAN ConceptModel as a multi-level directed acyclic graph of general and residual concepts.', '',
              '## Files', '', '- `model.pkl`: the fitted ConceptModel tabular checkpoint (safetensors).',
