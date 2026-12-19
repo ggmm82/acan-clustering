@@ -92,3 +92,36 @@ def retain_with_milestones(root, keep=3, milestone=0):
             if step and step % milestone == 0:
                 os.replace(directory, directory.with_name('milestone-'+directory.name[len('step-'):]))
     checkpoints.retain(root, keep)
+
+
+def prune(root, keep=1, milestones=False, current=None):
+    """Give back the space of the copies a project no longer needs: the best and the newest stay.
+
+    The best copy (``best-*``) is never touched and the newest ``keep`` copies ``step-*`` stay, as
+    the checkpoint in use (``current``). Unless ``milestones`` asks to keep them, the
+    ``milestone-*`` copies go too, and they are the many. A project at work is not pruned here:
+    the caller checks that it is paused or finished. Returns what was removed and its bytes.
+    """
+    root = Path(root)
+    keep = max(int(keep), 1)
+
+    def size(path):
+        return sum(item.stat().st_size for item in path.rglob('*') if item.is_file())
+
+    removed, freed = [], 0
+    newer = sorted((path for path in root.glob('step-*') if path.is_dir()), reverse=True)
+    for directory in newer[keep:]:
+        if directory.name == current:
+            continue
+        freed += size(directory)
+        shutil.rmtree(directory, ignore_errors=True)
+        removed.append(directory.name)
+    if not milestones:
+        for directory in root.glob('milestone-*'):
+            if directory.is_dir() and directory.name != current:
+                freed += size(directory)
+                shutil.rmtree(directory, ignore_errors=True)
+                removed.append(directory.name)
+    if removed:
+        sync_directory(root)
+    return dict(removed=removed, bytes=freed)
