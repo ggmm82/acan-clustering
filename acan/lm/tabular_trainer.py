@@ -155,7 +155,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                 counted['rows'] += len(doc) - 1
                 yield doc
     started = time.perf_counter()
-    names = {'scale': 'scala', 'learn': 'lettura e statistiche', 'head': 'conteggio della testa'}
+    names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
+             'head': 'conteggio della testa'}
 
     def report(event):
         phase = event.get('phase')
@@ -168,6 +169,12 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                                   live_nll=event.get('live_nll', state.get('validation_nll')), seconds=elapsed,
                                   concepts=event.get('concepts'), label=names.get(phase, phase))
         state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
+        live = event.get('live_nll')
+        if live is not None:                       # a point of the curve while the head counts its targets
+            trace = list(state.get('network_trace') or [])
+            at = float(steps) * min(1.0, float(rows) / max(float(total), 1.0)) if total else float(steps)
+            trace.append([round(at, 4), round(float(live), 4)])
+            state['network_trace'] = trace[-512:]
         store.update(identifier, progress=state)
         if pause_requested():
             raise _Paused()

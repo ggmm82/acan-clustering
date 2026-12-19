@@ -332,7 +332,8 @@ def tabular_card(job, state, config, texts, licence, test):
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
              '# ACAN unified tabular next-token model (ConceptModel)', '',
              'A unified tabular language model: every text position is encoded solely as a causal tabular row',
-             '(local lags, salience-weighted temporal traces, unbounded document prefix, follower profile in E_y)',
+             '(local lags, salience-weighted temporal traces, unbounded document prefix, follower profile in E_y,'
+             ' and the memory of the document as a slice of every row)',
              'whose last L columns hold the canonical L^2(pi) semantic vector of the next token, learned directly by',
              'ACAN ConceptModel as a multi-level directed acyclic graph of general and residual concepts.', '',
              '## Files', '', '- `model.pkl`: the fitted ConceptModel tabular checkpoint (safetensors).',

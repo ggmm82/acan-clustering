@@ -246,3 +246,23 @@ class ResumableFitTest(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+class LiveHeadTest(unittest.TestCase):
+    """The head of the target counts the rows and measures the validation error as it goes."""
+
+    vocab, docs = make_corpus()
+
+    def test_the_head_reports_a_live_error_as_the_rows_are_counted(self):
+        events = []
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+        model.HEAD_ROWS = 200
+        model.chunk_rows = 200                         # frames of 200 rows: the count reports as it goes
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=events.append)
+        heads = [event for event in events if event.get("phase") == "head"]
+        self.assertGreater(len(heads), 1)
+        self.assertTrue(all(np.isfinite(event["live_nll"]) for event in heads))
+        rows = [event["rows"] for event in heads]
+        self.assertEqual(rows, sorted(rows))
+        self.assertGreater(rows[-1], 200)
+        self.assertLessEqual(rows[-1], int(model.model.rows))        # rows counted so far, never more
+        self.assertTrue(all(event["concepts"] > 0 for event in heads))

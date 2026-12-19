@@ -440,3 +440,22 @@ b,?,no
             a.request_stop()
             b.request_stop()
             second['done'].wait(2)
+
+
+class QueueRowTest(unittest.TestCase):
+    """The row of the queue names the phase of the block fit while the job runs."""
+
+    def job(self, phase, piece=5000):
+        return dict(status="running", checkpoint=None,
+                    progress=dict(tabular_next=True, step=0, tokens_trained=1000,
+                                  structure=dict(phase=phase, done=1000, piece=piece)),
+                    config=dict(total_steps=10, series=dict(order=0, label="prosa.txt", variant="queue")))
+
+    def test_the_queue_row_names_every_phase_of_the_block_fit(self):
+        from acan.vis.long_training import queue_table
+        for phase, piece, expected in (("scale", 5000, "scala"), ("levels", 0, "strati del grafo"),
+                                       ("learn", 5000, "lettura e statistiche"), ("head", 0, "conteggio della testa")):
+            table = queue_table([self.job(phase, piece)])
+            row = table.children[1].children[0]
+            label = row.children[3].children[1].children
+            self.assertIn(expected, label)

@@ -13,23 +13,17 @@ Versione **12.4.0** — **modello unico**.
 > informatica sulle tabelle sparse descrivono quel motore e restano nel documento solo come storia della
 > versione precedente. I numeri della sezione 6.3 sono quelli del motore 12.2: attendono il riaddestramento.
 >
-> **Novità 12.4.0 — crescita online e statistiche additive.** `ConceptModel.partial_fit(frame, labels, step,
-> calibration)` non si limita più al passo EM a $K$ fisso: quando riceve righe di calibrazione che non hanno
-> preso parte ad alcuna stima, propone alla struttura di crescere (nascita di un concetto per le righe lette
-> peggio, divisione conservativa di un concetto eterogeneo, unione di due centri collineari) e tiene ogni
-> proposta solo se il log-rapporto accoppiato su calibrazione supera il proprio errore standard accoppiato
-> ($\bar{\Delta} > \mathrm{SE}_{\mathrm{pair}}$, §5.2). La testa lessicale segue i concetti: la divisione
-> riparte i conteggi accumulati con la stessa frazione delle righe, l'unione li somma, il concetto nuovo parte
-> dal prior. Con `step=None` — il valore con cui il modello di testo chiama `partial_fit` — le statistiche si
-> **sommano esattamente** ($\Sigma \leftarrow \Sigma + \widehat{\Sigma}$, il passo armonico di §5.1): prima
-> della 12.4.0 il flusso usava un tasso fisso $0{,}5$ che dimezzava a ogni sotto-blocco la storia dei concetti
-> (nel checkpoint 12.3, dopo 20,3 M di token, $\sum_k C_k = 68\,476$ contro $20\,347\,571$ conteggi della testa:
-> la geometria ricordava solo l'ultimo sotto-blocco). Il modello di testo (`TabularNextTokenModel.partial_fit`)
-> passa le sequenze di calibrazione e giudica alla stessa maniera; con `concept_network_growth: false` nella
-> configurazione la crescita resta spenta. La testa del modello di testo si legge **lungo il grafo** (§5.3):
-> ogni livello tiene i propri conteggi e il prior di un concetto è la mescolanza delle letture dei suoi
-> genitori, non la frequenza della tabella; `parents` è mantenuto nella crescita e un concetto nuovo eredita
-> dai genitori.
+> **Novità 12.4.x — un solo fit a blocchi, che cresce leggendo.** Il modello di testo e le tabelle
+> grandi si addestrano con un unico `ConceptModel.fit_chunks`: la passata di scala, poi una lettura
+> sola in cui il grafo si ri-impara su tutte le righe lette a ogni raddoppio finché stanno dentro
+> `refine_rows` (oltre quella soglia le statistiche si sommano esattamente e ogni `REVIEW_ROWS` righe
+> si può unire la coppia di concetti più ridondante, giudicata sulle righe trattenute), poi la
+> testa che conta il simbolo successivo per concetto misurando la NLL di validazione ogni
+> `HEAD_ROWS` righe. `ConceptModel.partial_fit`, la crescita a blocco con nascite e divisioni, i
+> candidati di testa e le colonne di chiave dei simboli sono stati rimossi: la §5.2 lo dice. Il
+> testo entra in tabella con le colonne del codec (lag locali, medie esponenziali, prefisso,
+> posizione, profilo in $E_y$ del simbolo corrente) e con la porzione di memoria del documento
+> (`episodic_*`), e la testa si legge lungo il grafo (§5.3).
 
 > **Sommario.** ACAN 12 è un'architettura algebrica e probabilistica che risolve l'apprendimento su tabelle relazionali eterogenee e la modellazione generativa di sequenze simboliche di lunghezza arbitraria attraverso **un unico motore di scoperta concettuale**. Nel dominio linguistico e sequenziale il testo non richiede un modello separato né una mistura esterna di predittori: ogni sequenza di lunghezza qualsiasi viene semplicemente codificata in una **tabella causale** con una riga per posizione, in cui le colonne predittive rappresentano il passato su più scale simultanee (ordine locale immediato, tracce esponenziali pesate per salienza informativa, intero prefisso illimitato del documento, chiavi discrete dei predecessori e indizi episodici salienti del documento) e le **ultime $\ell$ colonne** contengono il vettore semantico del prossimo simbolo nello spazio $L^2(\pi)$. Su questa singola tabella lo stesso algoritmo di scoperta concettuale costruisce un **grafo aciclico diretto multi-strato e multi-genitore** di concetti generali e concetti residui, scoprendo incrementalmente lungo il flusso sia nuovi concetti (mediante divisioni conservative delle statistiche sufficienti additive e fusioni per ridondanza) sia nuovi livelli residui profondi secondo il criterio dell'errore standard accoppiato fuori campione. Ogni livello affina la distribuzione del prossimo simbolo lungo una catena markoviana esatta che conserva analiticamente la massa di probabilità su tutto il vocabolario. Il presente documento espone nella prima parte la fondazione matematica e nella seconda l'architettura informatica, l'analisi di complessità e la caratterizzazione sperimentale della versione corrente.
 
@@ -271,7 +265,14 @@ L'addestramento generativo unificato procede su CPU con un unico fit a blocchi s
 2. **Costruzione della tabella causale per sotto-blocco.** Per ogni documento del sotto-blocco le colonne di ordine locale vengono estratte per scorrimento vettoriale, le medie esponenziali pesate per salienza vengono calcolate senza cicli tramite filtri ricorsivi lineari del primo ordine, la media dell'intero prefisso tramite somme cumulative vettoriali e gli indizi episodici tramite scansione lineare del documento; a destra di ogni riga vengono affiancate le $\ell$ colonne semantiche del simbolo successivo.
 3. **Il grafo cresce leggendo le righe come arrivano.** La tabella (una riga per posizione) si legge come una tabella grande del `ConceptModel`, senza campione sorteggiato. La prima passata conta la scala di ogni attributo (media e scarto su tutte le righe). La seconda legge le righe una volta sola, un blocco per volta: **finché le righe lette stanno dentro `refine_rows` il grafo si ri-impara su tutte le righe lette a ogni raddoppio** (100, 200, 400, ...), così il modello di un prefisso è quello che `fit` dà su quelle stesse righe; oltre quella soglia il grafo non si rifà più e ogni blocco aggiunge le proprie statistiche **esatte** allo strato di lavoro (le somme sono su tutte le righe lette, non su un campione), mentre ogni `REVIEW_ROWS` righe l'unione della coppia di concetti più ridondante (`_pair_costs`) si tiene solo se le righe trattenute di calibrazione non perdono più di un decimo del loro errore standard accoppiato. Poi la testa conta il simbolo successivo per concetto (`fit_observed_target`) e **ogni `HEAD_ROWS` righe ne misura la NLL sulle righe di validazione** (la curva che scende nel riquadro); $\kappa$ e il peso semantico si scelgono sulla validazione.
 
-4. **Avanzamento per fasi, ripresa e persistenza sicura.** Senza passi l'unità di avanzamento è la fase del fit (`scale`, `scan`, `levels`, `finish`) con le righe lette sul totale; lo stato di una passata (encoder, righe sorteggiate, blocchi della scansione, somme parziali) è salvato in `fit_state.pkl` e un fit ripreso o messo in pausa al confine di blocco riparte dalla passata raggiunta; la NLL si misura sull'insieme di verifica fisso alla fine del fit e il checkpoint scrive atomicamente tutti gli accumulatori in formato tensoriale binario puro privo di codice eseguibile, con impronte SHA-256, grafo decodificato e risposte di controllo.
+4. **Avanzamento per fasi, ripresa e persistenza sicura.** Senza passi l'unità di avanzamento è la
+   fase del fit (`scale`, `levels`, `learn`, `head`) con le righe lette; lo stato del modello (encoder,
+   statistiche e livelli, righe su cui il grafo ha imparato `rows_learned`) è salvato in
+   `fit_state.pkl` a ogni passata e ogni `checkpoint_rows` righe, e un fit ripreso o messo in pausa al
+   confine di blocco riparte da lì. La NLL si misura sull'insieme di verifica fisso: ogni
+   `HEAD_ROWS` righe durante la fase `head` (la curva che scende) e alla fine del fit; il checkpoint
+   scrive atomicamente tutti gli accumulatori in formato tensoriale binario puro privo di codice
+   eseguibile, con impronte SHA-256, grafo decodificato e risposte di controllo.
 
 ---
 
