@@ -774,7 +774,7 @@ class ConceptModel:
         return self
 
     def fit_chunks(self, read, labels=(), encoder=None, progress=None, resume=None, checkpoint=None,
-                   checkpoint_rows=0, calibration=None, review_rows=0):
+                   checkpoint_rows=0, calibration=None, review_rows=0, outcome=None, calibration_outcome=None):
         """Learn from a table too large to hold, reading the rows as they come.
 
         Two passes. The first counts the scale of the attributes. The second reads the rows once,
@@ -788,8 +788,15 @@ class ConceptModel:
         random. ``checkpoint(phase, state)`` saves what is needed to go on after the scale
         (``scale``) and the graph with its sums (``learn``, and in the read every
         ``checkpoint_rows`` rows); ``resume`` is the last such state: the passes it names are not
-        run again.
+        run again. ``outcome`` is how many values the outcome of a row takes when the reader gives it
+        with the row (``(frame, values)`` pairs), with the values of the calibration rows in
+        ``calibration_outcome``: the model then counts the outcome inside every concept as it reads,
+        and the review may promote the working level to a finer one of the same path when the
+        calibration rows read the outcome better by more than their paired standard error.
         """
+        def unpack(part):                                        # a row and its outcome, when the reader gives it
+            return part if isinstance(part, tuple) and len(part) == 2 else (part, None)
+
         def chunks(skip=0):
             try:
                 frames = read(skip)
@@ -798,14 +805,19 @@ class ConceptModel:
 
                 def after():
                     nonlocal left
-                    for frame in frames:
+                    for part in frames:
+                        frame, values = unpack(part)
                         if left >= len(frame):
                             left -= len(frame)
                             continue
                         if left:
-                            frame = frame.iloc[left:] if hasattr(frame, 'iloc') else frame[left:]
+                            if hasattr(frame, 'iloc'):
+                                frame = frame.iloc[left:]
+                            else:
+                                frame = frame[left:]
+                            values = None if values is None else np.asarray(values, np.int64)[left:]
                             left = 0
-                        yield frame
+                        yield frame if values is None else (frame, values)
 
                 return after()
             return frames
@@ -825,7 +837,8 @@ class ConceptModel:
             count = bar = square = None
             seen = {}
             self.rows = 0
-            for frame in chunks(0):                                # the scale of the attributes
+            for part in chunks(0):                                # the scale of the attributes
+                frame, _ = unpack(part)
                 self.rows += len(frame)
                 if base is not None:
                     if count is None:
@@ -864,53 +877,63 @@ class ConceptModel:
             rows = 0
             self.rows = 0
         held = None if calibration is None else self.encoder.transform(calibration)
+        held_outcome = None if calibration_outcome is None else np.asarray(calibration_outcome, np.int64)
         cap = max(int(self.refine_rows), 2)
         learned = int(getattr(self, 'rows_learned', 0) or 0)
 
         def prefix(count):
             # the first ``count`` rows of the table, read from the top: the rows the graph learns on
-            parts, seen = [], 0
-            for frame in chunks(0):
+            parts, outcomes, seen = [], [], 0
+            for part in chunks(0):
+                frame, values = unpack(part)
                 if seen >= count or not len(frame):
                     break
                 room = count - seen
-                part = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
-                parts.append(part)
-                seen += len(part)
+                piece = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
+                parts.append(piece)
+                if values is not None:
+                    outcomes.append(np.asarray(values, np.int64)[:room])
+                seen += len(piece)
             if not parts:
-                return None
-            if len(parts) == 1:
-                return parts[0]
-            return pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0)
+                return None, None
+            table = parts[0] if len(parts) == 1 else (
+                pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0))
+            return table, (np.concatenate(outcomes) if outcomes and len(outcomes) == len(parts) else None)
+
+        def learn_rows(base_rows, base_outcome):
+            target = (base_outcome, int(outcome)) if outcome and base_outcome is not None else None
+            self._learn(self.encoder.transform(base_rows), progress, target=target)
 
         reviewed, saved = int(rows), int(rows)
-        for frame in chunks(rows):                                 # every row after the first ones
+        for part in chunks(rows):                                 # every row after the first ones
+            frame, values = unpack(part)
             rows += len(frame)
             self.rows = rows
             if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
                 upto = min(rows, cap)
-                base_rows = prefix(upto)
+                base_rows, base_outcome = prefix(upto)
                 if base_rows is not None:
-                    self._learn(self.encoder.transform(base_rows), progress)   # the fit of these rows
+                    learn_rows(base_rows, base_outcome)
                     learned = self.rows_learned = len(base_rows)
                 extra = int(rows-upto)                             # rows of this chunk past the cap
                 if extra > 0:
                     tail = frame.iloc[len(frame)-extra:] if hasattr(frame, 'iloc') else frame[len(frame)-extra:]
-                    self._add_rows(self.encoder.transform(tail), self.train_weights)
+                    tail_values = None if values is None else np.asarray(values, np.int64)[len(frame)-extra:]
+                    self._add_rows(self.encoder.transform(tail), self.train_weights, tail_values)
             else:
-                self._add_rows(self.encoder.transform(frame), self.train_weights)
+                self._add_rows(self.encoder.transform(frame), self.train_weights, values)
             if review_rows and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
-                self._review(held, self.train_weights)
+                self._review(held, self.train_weights, held_outcome)
             self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])),
                        levels=[int(len(lv['mass'])) for lv in self.levels])
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows
                 checkpoint('learn', self._state())
         if learned < cap and rows > learned:                       # all rows read: the graph learns on them
-            base_rows = prefix(int(rows))
+            base_rows, base_outcome = prefix(int(rows))
             if base_rows is not None:
-                self._learn(self.encoder.transform(base_rows), progress)
+                learn_rows(base_rows, base_outcome)
                 learned = self.rows_learned = len(base_rows)
         self.rows = rows
         if checkpoint is not None:
@@ -923,7 +946,7 @@ class ConceptModel:
                  if key not in ('report', '_total', 'encoder', 'label', 'progress')}
         return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
 
-    def _add_rows(self, data, weights):
+    def _add_rows(self, data, weights, values=None):
         """Add the exact sums of the rows read to the working level: every row enters once."""
         t = self._route(self.statistics, data, weights)[0]
         part = self._statistics(t, data)
@@ -937,14 +960,57 @@ class ConceptModel:
         mass = self.statistics['C']
         last['mass'] = mass/max(float(mass.sum()), 1e-12)
         last['concepts'] = int(len(mass))
+        if values is not None and getattr(self, 'outcome', None) is not None:
+            self._add_outcome(data, values)
+
+    def _memberships_data(self, data):
+        """Responsibility of every level of the graph for rows already encoded, general first."""
+        weights = self._weights(0.)
+        levels = self._graph_levels()
+        if not levels:
+            return [self._route(self.statistics, self._seen(data)[0], weights)[0]]
+        local = None if getattr(self, 'above', None) is None else self._context(self.above, data, weights)
+        return [self._route(stats, data if li == 0 or local is None else local, weights)[0]
+                for li, stats in enumerate(levels)]
+
+    def _add_outcome(self, data, values):
+        """Count the outcome inside every level of the graph and every finer candidate, as rows are read."""
+        out = self.outcome
+        values = np.asarray(values, np.int64)
+        known = (values >= 0) & (values < out['categories'])
+        if not known.any():
+            return
+        weights = self._weights(0.)
+        for li, t in enumerate(self._memberships_data(data)):
+            np.add.at(out['counts'][li], (t.argmax(1)[known], values[known]), 1.)
+        if self.candidates:
+            view = self._seen(data)[0]
+            owner = self._route(self.candidates[-1]['statistics'], view, weights)[0].argmax(1)
+            for i in range(len(self.candidates) - 1, -1, -1):
+                item = self.candidates[i]
+                if i < len(self.candidates) - 1:
+                    owner = self.candidates[i + 1]['parent'][owner]
+                np.add.at(item['counts'], (owner[known], values[known]), 1.)
+                item['total'] += int(known.sum())
+                onehot = np.zeros((len(owner), item['k']))
+                onehot[np.arange(len(owner)), owner] = 1.
+                part = self._statistics(onehot, view)
+                item['table'] = {key: value+part[key] for key, value in item['table'].items()}
 
     def _log_reading(self, s, data, weights):
         """Log-likelihood of every row under ``s``: the same reading the route uses."""
         prior = np.log(np.maximum(s['C'], 1e-300)/s['C'].sum())
         return _logsumexp(self._log_density(s, data, weights)+prior, axis=1)
 
-    def _review(self, data, weights):
-        """Unite the most redundant pair of concepts when the held-out rows do not read worse."""
+    def _review(self, data, weights, values=None):
+        """Unite the most redundant pair of concepts when the held-out rows do not read worse.
+
+        With an outcome to read, the review may instead promote the working level to the next finer
+        candidate of its path when the held-out rows read the outcome better by more than their paired
+        standard error: the resolution the outcome asks for is decided with the counts collected so far.
+        """
+        if self._outcome_review(data, values):
+            return True
         k = len(self.statistics['C'])
         if k < 3:
             return False
@@ -983,6 +1049,90 @@ class ConceptModel:
         return True
 
 
+    TARGET_CANDIDATES = 3                                       # finer levels of the path kept for the review
+
+    def _plan_candidates(self, steps, working, base, weights):
+        """Finer levels of the same path, each nested inside the one before, kept to be promoted later."""
+        finer = [step for step in steps if step['restart'] == working['restart']
+                 and step['k'] > working['k'] and np.isfinite(step['score'])]
+        finer.sort(key=lambda step: step['k'])
+        chain, previous = [], self._route(self.statistics, base, weights)[0]
+        for step in finer[:self.TARGET_CANDIDATES]:
+            membership = self._route(step['statistics'], base, weights)[0]
+            parent = (membership.T @ previous).argmax(1)
+            nest = np.zeros((previous.shape[1], membership.shape[1]))
+            nest[parent, np.arange(membership.shape[1])] = 1.
+            chain.append(dict(k=int(membership.shape[1]), statistics=step['statistics'], parents=nest,
+                              parent=parent.astype(np.int64), table=self._statistics(membership, base),
+                              counts=np.zeros((membership.shape[1], self.outcome['categories']), np.float32),
+                              total=0))
+            previous = membership
+        return chain
+
+    def _outcome_review(self, data, values):
+        """Promote the working level to the next finer candidate when it reads the outcome significantly better."""
+        out = getattr(self, 'outcome', None)
+        if out is None or not self.candidates or values is None:
+            return False
+        values = np.asarray(values, np.int64)
+        known = (values >= 0) & (values < out['categories'])
+        if int(known.sum()) < 8:
+            return False
+        y = values[known]
+        prior = np.asarray(out['counts'][0], np.float64).sum(0) + 0.5
+        prior = prior/prior.sum()
+        memberships = [m[known] for m in self._memberships_data(data)]
+        parents = [level.get('parents') for level in self.levels]
+
+        def reading(counts, kappa):
+            p, prob = None, None
+            for l, (c, t) in enumerate(zip(counts, memberships)):
+                c = np.asarray(c, np.float64)
+                mass, distinct = c.sum(1), np.maximum((c > 0).sum(1), 1)
+                w = kappa*distinct
+                base = np.broadcast_to(prior, (c.shape[0], prior.size))
+                if l and parents[l - 1] is not None:
+                    base = np.asarray(parents[l - 1], np.float64).T @ p
+                p = (c + w[:, None]*base)/(mass + w)[:, None]
+                prob = np.einsum('ik,ki->i', t, p[:, y])
+            return p, prob
+
+        best = None
+        for kappa in (0.5, 2., 8.):
+            p, prob = reading(out['counts'], kappa)
+            held = float(-np.log(np.maximum(prob, 1e-300)).mean())
+            if best is None or held < best[0]:
+                best = (held, np.log(np.maximum(prob, 1e-300)), p)
+        cand = self.candidates[0]
+        weights = self._weights(0.)
+        t_cand = self._route(cand['statistics'], self._seen(data)[0], weights)[0][known]
+        c = np.asarray(cand['counts'], np.float64)
+        mass, distinct = c.sum(1), np.maximum((c > 0).sum(1), 1)
+        base = np.asarray(cand['parents'], np.float64).T @ best[2]
+        finer = None
+        for kappa in (0.5, 2., 8.):
+            w = kappa*distinct
+            p_c = (c + w[:, None]*base)/(mass + w)[:, None]
+            prob = np.einsum('ik,ki->i', t_cand, p_c[:, y])
+            held = float(-np.log(np.maximum(prob, 1e-300)).mean())
+            if finer is None or held < finer[0]:
+                finer = (held, np.log(np.maximum(prob, 1e-300)))
+        if not self._paired_accepts(finer[1] - best[1], tolerance=1.):
+            return False
+        self.statistics = cand['statistics']
+        last = self.levels[-1]
+        last['statistics'] = self.statistics
+        last['table'] = cand['table']
+        last['concepts'] = int(cand['k'])
+        mass = self.statistics['C']
+        last['mass'] = mass/max(float(mass.sum()), 1e-12)
+        if last.get('parents') is not None:
+            last['parents'] = np.asarray(last['parents'], np.float64) @ np.asarray(cand['parents'], np.float64)
+        out['counts'][-1] = cand['counts']
+        self.cross = None
+        self.candidates = self.candidates[1:]
+        return True
+
     def _finish(self, read, counted=False, start=0, sums=None, checkpoint=None, checkpoint_rows=0):
         """Every row of the table is added to the concepts of the working level, as it recognizes them."""
         total, cross, done = sums, None, int(start)
@@ -1017,8 +1167,9 @@ class ConceptModel:
         ratio = (float(stop)/float(start))**(1./(slots+1))
         return [start*ratio**(j+1) for j in range(slots)]
 
-    def _learn(self, base, progress=None, specific=None):
+    def _learn(self, base, progress=None, specific=None, target=None):
         n = len(base[0])
+        self.candidates, self.outcome = [], None            # finer levels and their counts, when the outcome is read
         self.kappa, self.distinct = self.kappa0, self.distinct0  # the search runs on the model's own settings
         self._roots(base)
         features = len(self.encoder.numeric)+len(self.encoder.categorical)-len(self.labels)
@@ -1125,6 +1276,11 @@ class ConceptModel:
         self.edges = [(int(i), int(j), float(w/n)) for i, j, w in zip(first_edge, second_edge, weight)]
         self._judge_reading(data, weights, judged)
         self.final_score = float(self._score(self.statistics, data, weights, judged).mean())
+        if target is not None and data is root:                 # the outcome is counted as the corpus is read
+            self.outcome = dict(categories=int(target[1]),
+                                counts=[np.zeros((int(len(level['mass'])), int(target[1])), np.float32)
+                                        for level in self.levels], total=[0]*len(self.levels))
+            self.candidates = self._plan_candidates(general, working, base, weights)
         return self
 
     def _judge_reading(self, data, weights, judged):
@@ -1178,14 +1334,7 @@ class ConceptModel:
 
     def _level_memberships(self, frame, root=None):
         """Responsibility of every level of the graph for the rows of ``frame``, general first."""
-        root = self.encoder.transform(frame) if root is None else root
-        weights = self._weights(0.)
-        levels = self._graph_levels()
-        if not levels:
-            return [self._route(self.statistics, self._seen(root)[0], weights)[0]]
-        local = None if getattr(self, 'above', None) is None else self._context(self.above, root, weights)
-        return [self._route(stats, root if li == 0 or local is None else local, weights)[0]
-                for li, stats in enumerate(levels)]
+        return self._memberships_data(self.encoder.transform(frame) if root is None else root)
 
     def _above_membership(self, data, weights):
         """Responsibilities of the level just above the working one, on the working level's data."""

@@ -352,9 +352,10 @@ class TabularNextTokenModel:
                 progress(event)
 
         try:
-            model.fit_chunks(lambda skip=0: self._frames(source(), skip=skip), labels=(), progress=progress,
+            model.fit_chunks(lambda skip=0: self._frames(source(), with_targets=True, skip=skip), labels=(), progress=progress,
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
-                             calibration=held[0], review_rows=self.REVIEW_ROWS)
+                             calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
+                             calibration_outcome=held[1])
             categories = [f't{v}' for v in range(self.vocabulary)]
             self.model = model
             if 'y' not in getattr(model, 'observed_targets', {}):
