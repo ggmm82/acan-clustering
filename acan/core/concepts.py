@@ -1066,6 +1066,18 @@ class ConceptModel:
         mass = merged['C']
         last['mass'] = mass/max(float(mass.sum()), 1e-12)
         last['concepts'] = int(len(mass))
+        if getattr(self, 'outcome', None) is not None:         # the outcome counts follow the union
+            counts = np.asarray(self.outcome['counts'][-1], np.float64)
+            counts[i] = counts[i] + counts[j]
+            self.outcome['counts'][-1] = np.delete(counts, j, axis=0).astype(np.float32)
+            if self.candidates:
+                first = self.candidates[0]
+                parent = np.asarray(first['parent'], np.int64).copy()
+                parent[parent == j] = i
+                first['parent'] = parent
+                nest = np.asarray(first['parents'], np.float64).copy()
+                nest[i] = nest[i] + nest[j]
+                first['parents'] = np.delete(nest, j, axis=0)
         return True
 
 
@@ -1111,8 +1123,8 @@ class ConceptModel:
                 mass, distinct = c.sum(1), np.maximum((c > 0).sum(1), 1)
                 w = kappa*distinct
                 base = np.broadcast_to(prior, (c.shape[0], prior.size))
-                if l and parents[l - 1] is not None:
-                    base = np.asarray(parents[l - 1], np.float64).T @ p
+                if l and parents[l] is not None:
+                    base = np.asarray(parents[l], np.float64).T @ p
                 p = (c + w[:, None]*base)/(mass + w)[:, None]
                 prob = np.einsum('ik,ki->i', t, p[:, y])
             return p, prob
