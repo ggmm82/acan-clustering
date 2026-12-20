@@ -68,7 +68,8 @@ class _CausalTableCursor:
         self.ids.append(int(token))
 
     def distribution(self):
-        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap))
+        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap),
+                                           self.ids[-1] if self.ids else None)
 
 
 class TabularNextTokenModel:
@@ -236,7 +237,22 @@ class TabularNextTokenModel:
         pos = pos[(pos >= 0) & (pos < len(ids))]
         if not len(pos):
             return pd.DataFrame(columns=self._names)
-        return pd.DataFrame(self.causal_encoder.compact_features_from_views(views, pos), columns=self._names)
+        numeric = self.causal_encoder.compact_features_from_views(views, pos)
+        frame = pd.DataFrame(numeric, columns=self._names[:numeric.shape[1]])
+        buckets = self.causal_encoder.identity_values(ids[pos])
+        for j, name in enumerate(self.causal_encoder.IDENTITY_NAMES):
+            frame[name] = buckets[:, j].astype(str)
+        return frame
+
+    def _row_frame(self, row, token=None):
+        """One row as the table gives it: the numeric columns and the identity of the standing token."""
+        row = np.asarray(row, np.float32).reshape(1, -1)
+        frame = pd.DataFrame(row, columns=self._names[:row.shape[1]])
+        if token is not None and self.causal_encoder is not None:
+            values = self.causal_encoder.identity_values([int(token)])[0]
+            for j, name in enumerate(self.causal_encoder.IDENTITY_NAMES):
+                frame[name] = str(values[j])
+        return frame
 
     @staticmethod
     def _pack(frames, targets, with_targets):
@@ -358,9 +374,8 @@ class TabularNextTokenModel:
         return self
 
     # ---- reading -------------------------------------------------------------------
-    def distribution_row(self, row):
-        frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
-        probability, _ = self.model.predict_proba(frame, 'y')
+    def distribution_row(self, row, token=None):
+        probability, _ = self.model.predict_proba(self._row_frame(row, token), 'y')
         return np.asarray(probability[0], np.float64)
 
     def distribution(self, ids):
@@ -631,7 +646,7 @@ class TabularNextTokenModel:
             src = pos - 1
             token = int(full[pos])
             row = enc.compact_features_from_views(views, np.array([src], np.int64))[0]
-            frame = pd.DataFrame(np.asarray(row, np.float32).reshape(1, -1), columns=self._names)
+            frame = self._row_frame(row, full[src])
             t = self.model.assignments(frame)[0]
             prob = np.asarray(self.model.predict_proba(frame, 'y')[0][0], np.float64)
             best_k = int(np.argmax(t))
@@ -767,10 +782,10 @@ class TabularNextTokenModel:
         cm = ConceptModel(max_concepts=obj.max_concepts, seed=obj.seed,
                           covariance=obj.covariance, **obj.concept_options)
         encoder = Encoder()
-        encoder.numeric = list(obj._names)
         keys = {name: list(values) for name, values in (meta.get('key_categories') or {}).items()}
         if any(name.startswith(('key', 'back')) for name in keys):
             raise ValueError('Checkpoint di una versione precedente (colonne di chiave): va riaddestrato.')
+        encoder.numeric = [name for name in obj._names if name not in keys]
         encoder.categorical = list(keys)
         encoder.categories = keys
         encoder.offsets, width = {}, 0

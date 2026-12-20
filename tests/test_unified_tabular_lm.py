@@ -129,9 +129,10 @@ class CodecTest(unittest.TestCase):
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
         prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
-                    'log_prefix_length', 'position_', 'profile_', 'episodic_')
+                    'log_prefix_length', 'position_', 'profile_', 'episodic_', 'id_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
-        self.assertEqual(model.model.encoder.categorical, [])
+        self.assertEqual(list(model.model.encoder.categorical),
+                         list(model.causal_encoder.IDENTITY_NAMES))      # the identity of the standing token
         head = model.model.observed_targets['y']
         self.assertEqual(list(head['categories']), [f't{v}' for v in range(self.vocab)])
         self.assertFalse(hasattr(model.model, 'key_groups'))
