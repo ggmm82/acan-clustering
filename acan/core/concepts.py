@@ -657,7 +657,52 @@ class ConceptModel:
         self.labels = list(labels)
         self.encoder = encoder or Encoder().fit(frame)
         self.rows = len(frame)
-        return self._learn(self.encoder.transform(frame), progress)
+        self.identity_targets = {}
+        self._learn(self.encoder.transform(frame), progress)
+        for label in self.labels:                               # a categorical label is read like an outcome
+            if label in self.encoder.categorical:
+                self._fit_identity_target(label, frame)
+        return self
+
+    def _fit_identity_target(self, label, frame):
+        """The categorical label read along the nested levels of the table's categorical columns.
+
+        The smoothing and the weight of the identity reading are chosen on rows held out of its counts:
+        a table is small and in-sample they would always pick the finest reading.
+        """
+        columns = self._identity_columns(label)
+        if not columns:
+            return
+        categories = list(self.encoder.categories[label])
+        index = {str(value): i for i, value in enumerate(categories)}
+        targets = frame[label].astype(str).map(lambda v: index.get(v, -1)).to_numpy(np.int64)
+        known = targets >= 0
+        if not known.any():
+            return
+        cells = self._identity_cells(frame, columns)
+        _, _, log_p = self._parameters(self.statistics)
+        concept = self._route(self.statistics, self._seen(self.encoder.transform(frame))[0], self._weights(0.))[0]
+        concept = (concept @ np.exp(log_p[:, self.encoder.block(label)]))[np.arange(len(frame)), np.clip(targets, 0, None)]
+        rng = np.random.default_rng(self.seed)
+        held = np.zeros(len(frame), bool)
+        held[rng.choice(len(frame), max(1, len(frame)//5), replace=False)] = True
+        prior = np.bincount(targets[known], minlength=len(categories)).astype(np.float64) + 0.5
+        prior = prior/prior.sum()
+
+        def parts_of(mask):
+            out = []
+            for cell in cells:
+                keys = cell[mask]*len(categories) + targets[mask]
+                uniq, seen = np.unique(keys, return_counts=True) if len(keys) else (np.zeros(0, np.int64), np.zeros(0))
+                out.append([(uniq, seen.astype(np.float64))] if len(uniq) else [])
+            return out
+
+        trial = known & held
+        chosen = self._identity_head(parts_of(known & ~held), columns, len(categories), prior,
+                                     [([c[trial] for c in cells], targets[trial])] if trial.any() else [], against=[concept[trial]])
+        chosen['levels'] = self._identity_head(parts_of(known), columns, len(categories), prior, [])['levels']
+        self.identity_targets[label] = chosen
+
 
     def _set_statistics(self, statistics):
         """Install the working-level statistics and keep the last level's description in step."""
@@ -781,8 +826,13 @@ class ConceptModel:
             parts = merged
         return parts[0] if parts else (np.zeros(0, np.int64), np.zeros(0, np.float64))
 
-    def _identity_head(self, parts, columns, categories, prior, targets):
-        """Build the sparse identity reading and choose its smoothing on the validation rows."""
+    def _identity_head(self, parts, columns, categories, prior, targets, against=None):
+        """Build the sparse identity reading and choose its smoothing on the validation rows.
+
+        With ``against`` (the probability the graph's concepts give to the same rows) the weight of
+        the identity reading in the mixture is chosen on those rows too: one is the whole reading when
+        the identity levels know the answer, zero leaves it to the concepts.
+        """
         levels = []
         widths = [len(self.encoder.categories[column]) for column in columns]
         for i, part in enumerate(parts):
@@ -794,17 +844,27 @@ class ConceptModel:
                                buckets=int(widths[i])))
         identity = dict(columns=list(columns), prior=np.asarray(prior, np.float64), categories=int(categories),
                         levels=levels, kappa=1.)
+        identity['weight'] = 1. if against is None else 0.
         if targets:
             best = None
             for kappa in KAPPA_GRID:
                 identity['kappa'] = kappa
-                total = 0.
+                total, scored = 0., []
                 for cells, y in targets:
                     q = self._identity_prob(identity, cells, y, kappa)
+                    scored.append(q)
                     total -= float(np.log(np.maximum(q, 1e-300)).sum())
                 if best is None or total < best[0]:
-                    best = (total, kappa)
+                    best = (total, kappa, scored)
             identity['kappa'] = best[1]
+            if against:
+                q = np.concatenate(best[2])
+                concept = np.concatenate([np.asarray(part, np.float64) for part in against])
+                if len(q) == len(concept):
+                    weights = [0., .25, .5, .75, 1.]
+                    losses = [float(-np.log(np.maximum(w * q + (1. - w) * concept, 1e-300)).mean())
+                              for w in weights]
+                    identity['weight'] = weights[int(np.argmin(losses))]
         return identity
 
     def _identity_prob(self, identity, cells, targets, kappa):
@@ -1742,14 +1802,16 @@ class ConceptModel:
             _, _, log_p = self._parameters(self.statistics)
             probability = t @ np.exp(log_p[:, self.encoder.block(label)])
             categories = self.encoder.categories[label]
+            identity = getattr(self, 'identity_targets', {}).get(label)
         else:
             identity = head.get('identity')
-            if identity is not None:
-                cells = self._identity_cells(observed, identity['columns'])
-                probability = self._identity_read(identity, cells, float(identity['kappa']))
-            else:
-                probability = t @ head['probability']
+            probability = t @ head['probability']
             categories = head['categories']
+        if identity is not None:                                # the same reading along the identity levels, for every table
+            cells = self._identity_cells(observed, identity['columns'])
+            read = self._identity_read(identity, cells, float(identity['kappa']))
+            weight = float(identity.get('weight', 1.))
+            probability = weight*read + (1. - weight)*probability
         reading = getattr(self, 'category_regions', {}).get(label)
         if reading is not None:
             probability = reading.apply(observed, probability)
