@@ -882,9 +882,11 @@ class ConceptModel:
         # the same review decide the resolution, whether the target arrives with the rows (the text) or
         # as a label of the table.
         label, categories = None, (int(outcome) if outcome else None)
-        if categories is None and len(self.labels) == 1 and self.labels[0] in getattr(self.encoder, 'categorical', ()):
+        known_categories = getattr(self.encoder, 'categories', None)
+        if (categories is None and len(self.labels) == 1 and known_categories is not None
+                and self.labels[0] in known_categories):
             label = self.labels[0]
-            categories = len(self.encoder.categories[label])
+            categories = len(known_categories[label])
 
         def outcome_of(frame):
             if categories is None or label is None or not hasattr(frame, 'columns') or label not in frame:
