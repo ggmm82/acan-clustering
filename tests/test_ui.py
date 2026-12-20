@@ -440,3 +440,52 @@ b,?,no
             a.request_stop()
             b.request_stop()
             second['done'].wait(2)
+
+
+class QueueRowTest(unittest.TestCase):
+    """The row of the queue names the phase of the block fit while the job runs."""
+
+    def job(self, phase, piece=5000):
+        return dict(status="running", checkpoint=None,
+                    progress=dict(tabular_next=True, step=0, tokens_trained=1000,
+                                  structure=dict(phase=phase, done=1000, piece=piece)),
+                    config=dict(total_steps=10, series=dict(order=0, label="prosa.txt", variant="queue")))
+
+    def test_the_queue_row_names_every_phase_of_the_block_fit(self):
+        from acan.vis.long_training import queue_table
+        for phase, piece, expected in (("scale", 5000, "scala"), ("levels", 0, "strati del grafo"),
+                                       ("learn", 5000, "lettura e statistiche"), ("head", 0, "conteggio della testa")):
+            table = queue_table([self.job(phase, piece)])
+            row = table.children[1].children[0]
+            label = row.children[3].children[1].children
+            self.assertIn(expected, label)
+
+    def test_the_page_knows_the_tabular_model_from_its_structure_too(self):
+        from acan.vis.long_training import concept_summary, queue_table
+        job = self.job("learn", 5000)
+        job["progress"].pop("tabular_next", None)          # a summary without the flag, as the worker sent it
+        job["progress"]["structure"]["label"] = "lettura e statistiche"
+        table = queue_table([job])
+        row = table.children[1].children[0]
+        label = row.children[3].children[1].children
+        self.assertIn("lettura e statistiche", label)
+        summary = concept_summary(job["progress"], job["config"], status="running")
+        texts = []
+        def walk(node):
+            if isinstance(node, str):
+                texts.append(node)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+            elif hasattr(node, "children"):
+                walk(node.children)
+        walk(summary)
+        self.assertIn("lettura e statistiche", " ".join(texts))
+
+    def test_the_queue_row_shows_the_rows_when_the_total_is_not_known(self):
+        from acan.vis.long_training import queue_table
+        table = queue_table([self.job("head", 0)])
+        row = table.children[1].children[0]
+        label = row.children[3].children[1].children
+        self.assertIn("conteggio della testa", label)
+        self.assertIn("1,000 righe", label)

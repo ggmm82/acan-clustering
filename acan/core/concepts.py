@@ -117,7 +117,6 @@ class ConceptModel:
     merge_cosine = 0.988                                        # two centres this aligned are proposed for union
     growth_candidates = 2                                       # unions tried per block
     growth_splits = 8                                           # divisions accepted per block
-    growth_cuts = 4                                             # cuts on a key name tried per concept
     growth_trials = 24                                          # divisions judged per block
     calibration_rows = 6144                                     # held-out rows that judge a proposed structure
     calibration_pool = 16384                                    # held-out rows a cut on one name is judged on
@@ -129,17 +128,19 @@ class ConceptModel:
         self.shared_start = shared_start
         self.growth_every = max(0, int(growth_every))           # rows between two structure proposals (0: every block)
         self.bins, self.refine_rows = bins, refine_rows          # concepts of a block of the scan; rows the levels are refined on
+        self.rows = 0                                           # rows read by the fit so far
+        self.rows_learned = 0                                   # rows the graph has learned on
         self.chunk_rows = chunk_rows                             # rows read at a time from a large table
         self.workers = workers                                   # processes that read the chunks of a large table
         self.report = None                                       # called with what is happening while learning, if set
         self.distinct = distinct                                 # the reading weighs the level above by the values a concept has
+        self.distinct0, self.kappa0 = bool(distinct), float(kappa)  # the settings the search starts from
         self.covariance, self.covariance_attributes = covariance, covariance_attributes
         self.cross, self.cov = None, np.zeros(0, int)            # cross products of the working level, if adopted
         self.max_concepts, self.rows_per_concept = max_concepts, rows_per_concept
         self.kappa, self.seed, self.judged_rows = kappa, seed, judged_rows
         self.merge_fraction, self.em_steps = merge_fraction, em_steps
         self.restarts, self.restart_rows = restarts, restart_rows
-        self.key_groups = []                                     # columns whose values together name a symbol
 
     # ---- nodes: additive statistics --------------------------------------------
     def _blocks(self):
@@ -645,54 +646,18 @@ class ConceptModel:
         if len(frame) > self.refine_rows:                        # a large table is read a chunk at a time
             step = self.chunk_rows
             self._total = len(frame)
-            return self.fit_chunks(lambda: (frame[start:start+step] for start in range(0, len(frame), step)),
-                                   labels, encoder, progress)
+
+            take = (lambda pos: frame.iloc[pos:pos+step]) if hasattr(frame, 'iloc') else (lambda pos: frame[pos:pos+step])
+
+            def read(skip=0):
+                start = max(int(skip or 0), 0)
+                return (take(pos) for pos in range(start, len(frame), step))
+
+            return self.fit_chunks(read, labels, encoder, progress)
         self.labels = list(labels)
         self.encoder = encoder or Encoder().fit(frame)
         self.rows = len(frame)
         return self._learn(self.encoder.transform(frame), progress)
-
-    def partial_fit(self, frame, labels=(), step=.5, calibration=None, judged=None, targets=None):
-        """One online natural-EM step on a new block, keeping the concepts learned so far.
-
-        ``step`` is the rate of the natural-EM update ``S' = (1-step) S + step batch``; ``None``
-        keeps the stream's exact additive form ``S' = S + batch`` (the harmonic rate of §5.1 of
-        MODEL.md): every row read keeps an equal weight and nothing is forgotten, so centres and
-        variances describe all the rows seen since ``fit``. A fixed rate makes the statistics an
-        exponential average of the last few blocks, which cannot sharpen with more text.
-
-        With ``calibration``, rows that took no part in any estimate, the structure may also grow:
-        a concept for the rows the working level reads worst (birth), a split of a concept whose
-        block rows disagree (heterogeneity) and the union of two collinear concepts. Each proposal
-        is kept only when the paired out-of-sample log-likelihood of the calibration rows gains
-        more than its paired standard error, the rule that selects the levels in ``fit``.
-        Statistics stay additive and conservative: a split divides the accumulated sums exactly
-        (the two children add back to the parent) and a union adds them, so nothing learned is lost.
-        ``judged`` — the label of an observed target and its values for the calibration rows —
-        makes the proposals judged on the log-likelihood of those values instead of the
-        unsupervised reading of the features; ``targets``, when given, are the values of the
-        same target column for the rows of the block, from which each new concept starts its
-        counts.
-        """
-        if getattr(self, 'statistics', None) is None or getattr(self, 'encoder', None) is None:
-            return self.fit(frame, labels)
-        data = self._seen(self.encoder.transform(frame))[0]
-        weights = self._weights(0.)
-        prior = np.log(np.maximum(self.statistics['C'], 1e-300)/self.statistics['C'].sum())
-        t, reading = _softmax(self._log_density(self.statistics, data, weights)+prior)
-        batch = self._statistics(t, data)
-        if step is None:                                         # exact additive sums: nothing is forgotten
-            statistics = {key: value + batch[key] for key, value in self.statistics.items()}
-        else:
-            statistics = natural_em_dict(self.statistics, batch, max(0., min(1., float(step))))
-        self.rows = int(getattr(self, 'rows', 0)) + len(frame)
-        grown = getattr(self, '_growth_rows', None)
-        if (calibration is not None and len(calibration)
-                and (not self.growth_every or grown is None or self.rows - grown >= self.growth_every)):
-            self._growth_rows = self.rows
-            statistics = self._grow(statistics, data, t, reading, calibration, weights, judged=judged, block_targets=targets)
-        self._set_statistics(statistics)
-        return self
 
     def _set_statistics(self, statistics):
         """Install the working-level statistics and keep the last level's description in step."""
@@ -715,50 +680,6 @@ class ConceptModel:
             return False
         se = float(gain.std(ddof=1) / np.sqrt(len(gain) - 1))
         return bool(gain.mean() > tolerance * se)
-
-    @staticmethod
-    def _split_statistics(s, ci, fraction, shift):
-        """Divide concept ci into the parent keeping ``fraction`` and a new child, sums conserved.
-
-        The numeric sums (U, Q) move by the centre shift of the new child; every other table
-        (attribute mass, counts, variances, priors) is divided by the same fraction, so the two
-        children add back to the parent exactly.
-        """
-        c_p = float(s['C'][ci])
-        c_a = c_p * fraction
-        c_b = c_p - c_a
-        u_p = s['U'][ci].copy()
-        q_p = s['Q'][ci].copy()
-        u_a = c_a * (u_p / max(c_p, 1e-12) + shift)
-        u_b = u_p - u_a
-        q_a = np.maximum(q_p * fraction, u_a * u_a / max(c_a, 1e-12))
-        q_b = np.maximum(q_p - q_a, u_b * u_b / max(c_b, 1e-12))
-        out, child = {}, {}
-        for key, value in s.items():
-            if key == 'C':
-                row_a, row_b = c_a, c_b
-            elif key == 'U':
-                row_a, row_b = u_a, u_b
-            elif key == 'Q':
-                row_a, row_b = q_a, q_b
-            else:
-                row_a = value[ci] * fraction
-                row_b = value[ci] - row_a
-            whole = np.array(value, dtype=np.float64, copy=True)
-            whole[ci] = row_a
-            out[key] = whole
-            child[key] = np.asarray([row_b], dtype=np.float64)
-        return {key: np.concatenate([out[key], child[key]]) for key in out}
-
-    @staticmethod
-    def _merge_statistics(s, keep, drop):
-        """Union of two concepts: the sums of ``drop`` are added to ``keep`` and the row removed."""
-        out = {}
-        for key, value in s.items():
-            whole = np.array(value, dtype=np.float64, copy=True)
-            whole[keep] = whole[keep] + whole[drop]
-            out[key] = np.delete(whole, drop, axis=0)
-        return out
 
     def _head_rows(self):
         return [head for head in getattr(self, 'observed_targets', {}).values() if 'counts' in head]
@@ -817,480 +738,6 @@ class ConceptModel:
                 prior = prior / np.maximum(prior.sum(-1, keepdims=True), 1e-300)
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
-    @staticmethod
-    @staticmethod
-    def _head_candidate(head, operation, first=None, second=None, fraction=None, extra=None):
-        """A copy of an observed head after a growth operation, without changing the model.
-
-        ``extra`` carries the counts of the target among the block's rows that each new or divided
-        concept claims (a histogram over the categories): a division adds the histogram of its own
-        rows to its share of the parent's counts, a birth starts from the histogram of the rows it
-        was born for. So a candidate is judged with the evidence it really brings, and two
-        children of a key cut read their own next symbols instead of the parent's.
-        """
-        child = dict(head)
-        counts = np.array(head['counts'], dtype=np.float64, copy=True)
-        semantic = None
-        if head.get('target_sum') is not None and head.get('embeddings') is not None:
-            semantic = np.array(head['target_sum'], dtype=np.float64, copy=True)
-        if operation == 'split':
-            born = counts[first] * (1. - fraction)
-            counts[first] = counts[first] * fraction
-            if extra is not None and extra[0] is not None:
-                counts[first] = counts[first] + extra[0]
-            if extra is not None and extra[1] is not None:
-                born = born + extra[1]
-            counts = np.vstack([counts, born[None]])
-            if semantic is not None:
-                profile = np.asarray(head['embeddings'], np.float64)
-                child_sem = semantic[first] * (1. - fraction)
-                semantic[first] = semantic[first] * fraction
-                if extra is not None and extra[0] is not None:
-                    semantic[first] = semantic[first] + np.asarray(extra[0], np.float64) @ profile
-                if extra is not None and extra[1] is not None:
-                    child_sem = child_sem + np.asarray(extra[1], np.float64) @ profile
-                semantic = np.vstack([semantic, child_sem[None]])
-        elif operation == 'append':
-            new = np.zeros((1, counts.shape[1]))
-            if extra is not None:
-                new = new + np.asarray(extra, np.float64)[None, :]
-            counts = np.vstack([counts, new])
-            if semantic is not None:
-                fresh = np.zeros((1, semantic.shape[1]))
-                if extra is not None:
-                    fresh = fresh + np.asarray(extra, np.float64)[None, :] @ np.asarray(head['embeddings'], np.float64)
-                semantic = np.vstack([semantic, fresh])
-        elif operation == 'merge':
-            counts[first] = counts[first] + counts[second]
-            counts = np.delete(counts, second, axis=0)
-            if semantic is not None:
-                semantic[first] = semantic[first] + semantic[second]
-                semantic = np.delete(semantic, second, axis=0)
-        child['counts'] = counts
-        if semantic is not None:
-            child['target_sum'] = semantic
-        child['mass'] = counts.sum(1, keepdims=True)
-        child['distinct'] = (counts > 1e-9).sum(1, keepdims=True)
-        return child
-
-    def _head_score(self, statistics, data, weights, head, targets, rows, parents=None):
-        """Log-probability of the target of each of ``rows``, from a structure and an observed head."""
-        part = tuple(block[rows] for block in data[:3])
-        t = self._route(statistics, part, weights)[0]
-        reading = self._head_read(head, targets, parents=parents)
-        return np.log(np.maximum(np.einsum('ij,ji->i', t, reading), 1e-300))
-
-    def _candidate_parents(self, operation, first=None, second=None, column=None, masses=None):
-        """The parents of every level above the working one after an operation, without acting it."""
-        parents = self._head_parents()
-        if not parents:
-            return None
-        last = self._parents_after(operation, first, second=second, column=column, masses=masses)
-        if last is None:
-            return None
-        return list(parents[:-1]) + [last]
-
-    def _head_refresh(self, index):
-        """Re-read the head rows whose followers changed, keeping the same kappa."""
-        index = np.asarray(index, np.int64)
-        for head in self._head_rows():
-            if head.get('shallow'):
-                head['mass'] = head['counts'].sum(1, keepdims=True)
-                head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
-                head['probability'] = self._head_read(head)
-                continue
-            counts = head['counts'][index]
-            head['mass'][index] = counts.sum(1, keepdims=True)
-            head['distinct'][index] = (counts > 1e-9).sum(1, keepdims=True)
-            head['probability'] = self._head_read(head)
-
-    def _head_append(self, count=1):
-        """A new concept starts without followers: its reading is the prior until counts arrive."""
-        for head in self._head_rows():
-            zeros = np.zeros((count, head['counts'].shape[1]))
-            reading = categorical_reading(zeros, np.zeros((count, 1)), np.zeros((count, 1)),
-                                          head['prior'], head['kappa'], np)
-            head['counts'] = np.vstack([head['counts'], zeros])
-            head['mass'] = np.vstack([head['mass'], np.zeros((count, 1))])
-            head['distinct'] = np.vstack([head['distinct'], np.zeros((count, 1))])
-            if head.get('target_sum') is not None:
-                head['target_sum'] = np.vstack([head['target_sum'], np.zeros((count, head['target_sum'].shape[1]))])
-            head['probability'] = np.vstack([head['probability'], reading])
-            if head.get('shallow'):
-                head['probability'][-count:] = self._head_read(head)[-count:]
-
-    def _head_split(self, ci, fraction):
-        """The child takes the same share of the accumulated followers the split gave it of the rows."""
-        for head in self._head_rows():
-            counts = np.array(head['counts'], dtype=np.float64, copy=True)
-            child = counts[ci] * (1. - fraction)
-            counts[ci] = counts[ci] * fraction
-            head['counts'] = np.vstack([counts, child[None]])
-            head['mass'] = np.vstack([head['mass'], np.zeros((1, 1))])
-            head['distinct'] = np.vstack([head['distinct'], np.zeros((1, 1))])
-            if head.get('target_sum') is not None:
-                profile = np.array(head['target_sum'], dtype=np.float64, copy=True)
-                head['target_sum'] = np.vstack([profile, (profile[ci] * (1. - fraction))[None]])
-                head['target_sum'][ci] = profile[ci] * fraction
-            head['probability'] = np.vstack([head['probability'], np.zeros((1, head['probability'].shape[1]))])
-            self._head_refresh([ci, len(counts)])
-
-    def _head_merge(self, keep, drop):
-        for head in self._head_rows():
-            head['counts'] = np.array(head['counts'], dtype=np.float64, copy=True)
-            head['counts'][keep] += head['counts'][drop]
-            head['counts'] = np.delete(head['counts'], drop, axis=0)
-            if head.get('target_sum') is not None:
-                head['target_sum'] = np.array(head['target_sum'], dtype=np.float64, copy=True)
-                head['target_sum'][keep] += head['target_sum'][drop]
-                head['target_sum'] = np.delete(head['target_sum'], drop, axis=0)
-            head['mass'] = np.delete(head['mass'], drop, axis=0)
-            head['distinct'] = np.delete(head['distinct'], drop, axis=0)
-            head['probability'] = np.delete(head['probability'], drop, axis=0)
-            self._head_refresh([keep - int(drop < keep)])
-
-    def _parents_grow(self, operation, first, second=None, column=None, masses=None):
-        """Keep the parent matrix of the working level in step with its concepts.
-
-        It is ``levels[-1]['parents']`` (distribution of the members of a concept over the
-        concepts of the level above, columns summing to one): a division copies the column to
-        the child, a union mixes the two columns by their masses, a birth puts the distribution
-        of its own rows over the concepts above. The graph keeps its edges and the reading along
-        the graph its parents.
-        """
-        parents = self._parents_after(operation, first, second=second, column=column, masses=masses)
-        if parents is not None:
-            self.levels[-1]['parents'] = parents
-
-    def _parents_after(self, operation, first, second=None, column=None, masses=None):
-        """The parent matrix of the working level after an operation, without changing the model."""
-        levels = getattr(self, 'levels', None) or []
-        if len(levels) < 2 or levels[-1].get('parents') is None:
-            return None
-        parents = np.array(levels[-1]['parents'], dtype=np.float64, copy=True)
-        if operation == 'append':
-            if column is None:
-                column = np.full(parents.shape[0], 1. / max(parents.shape[0], 1))
-            column = np.asarray(column, np.float64).reshape(-1, 1)
-            parents = np.concatenate([parents, column], axis=1)
-        elif operation == 'split':
-            parents = np.insert(parents, parents.shape[1], parents[:, first], axis=1)
-        elif operation == 'merge':
-            keep, drop = first, second
-            masses = self.statistics['C'] if masses is None else masses
-            total = float(masses[keep] + masses[drop])
-            if total > 1e-12:
-                parents[:, keep] = (masses[keep]*parents[:, keep] + masses[drop]*parents[:, drop]) / total
-            parents = np.delete(parents, drop, axis=1)
-        return parents
-
-    def _group_ids(self, onehot):
-        """The name each row carries in every group of key columns: which symbol came last, which pair.
-
-        The key columns of a group are the digits of the symbol, high radix: their bucket values
-        together name it exactly, with no loss (three columns of 32 values hold 32768 symbols).
-        The composite index is the mixed radix number of those values, so two rows share it when
-        and only when they name the same symbol. ``-1`` where a column is missing.
-        """
-        ids = []
-        for group in getattr(self, 'key_groups', None) or ():
-            value, present = None, np.ones(onehot.shape[0], bool)
-            for name in group:
-                if name not in self.encoder.categorical:
-                    continue
-                block = self.encoder.block(name)
-                if block.stop > onehot.shape[1]:
-                    continue
-                observed = onehot[:, block]
-                code = observed.argmax(1) if observed.shape[1] else np.zeros(len(observed), int)
-                value = code if value is None else value*max(observed.shape[1], 1)+code
-                present = present & (observed.sum(1) > 0)
-            if value is not None:
-                ids.append(np.where(present, value, -1))
-        return ids
-
-    def _value_cuts(self, here, onehot, groups):
-        """Rows of a concept divided along the names its key columns carry: one symbol, one pair.
-
-        The keys name the previous symbols exactly (``_group_ids``). A cut separates the rows of one
-        frequent name from the others: a region of the table becomes a concept for that lexical
-        context, which then keeps its own counts of the next symbol. Only cuts that leave at least
-        eight rows on each side are proposed, the most frequent names of every group first, at most
-        ``growth_cuts`` per concept. Each proposal carries the group and the name, so the cut can be
-        judged on the held-out rows of that very name.
-        """
-        cuts = []
-        if not len(here):
-            return cuts
-        ranked = []
-        for index, value_all in enumerate(groups):
-            names = value_all[here]
-            names = names[names >= 0]
-            tokens, frequency = np.unique(names, return_counts=True)
-            ranked.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
-        turn = 0
-        while any(turn < len(item) for item in ranked):
-            for item in ranked:                                  # one name per group, most frequent first
-                if turn >= len(item):
-                    continue
-                value, index = item[turn]
-                inside = groups[index][here] == value
-                left, right = here[inside], here[~inside]
-                if len(left) < 8 or len(right) < 8:
-                    continue
-                cuts.append((left, right, index, value))
-                if len(cuts) >= self.growth_cuts:
-                    return cuts
-            turn += 1
-        return cuts
-
-    def _grow(self, statistics, data, weight, reading, calibration, weights, judged=None, block_targets=None):
-        """Propose births, splits and unions to the working level, judged on calibration rows.
-
-        The calibration rows took no part in any estimate, so a proposal is kept when their paired
-        log-likelihood gains more than its paired standard error; a union, which buys parsimony,
-        is kept when it loses no more than a tenth of that standard error. Births are proposed on
-        the rows the working level reads worst, splits on the concepts whose block rows disagree
-        most with their own variance, unions on the most aligned centres. With ``judged`` — the
-        label of an observed target and its values for the calibration rows — the proposals are
-        judged on the log-likelihood of what the model is for, those target values, splits rank
-        the concepts that read their own targets worst, and every candidate carries its own head
-        and parents so the comparison is exact. A concept is first cut along the names its key
-        columns carry (``_value_cuts``), judged on the held-out rows of that very name: this is how a
-        region becomes a lexical context; only when none of those cuts earns its standard error
-        does it fall back to the geometric median.
-        """
-        cal = self._seen(self.encoder.transform(calibration))[0]
-        rows = np.arange(len(cal[0]))
-        if not len(rows):
-            return statistics
-        if len(rows) > self.calibration_rows:
-            rows = rows[np.unique(np.linspace(0, len(rows) - 1, self.calibration_rows).round().astype(int))]
-        head, targets, values_all = None, None, None
-        if judged is not None:
-            candidate = getattr(self, 'observed_targets', {}).get(judged[0])
-            values = np.asarray(judged[1], np.int64)
-            if candidate is not None and 'counts' in candidate and len(values) == len(cal[0]):
-                head, values_all, targets = candidate, values, values[rows]
-        cal_groups = self._group_ids(cal[2]) if head is not None else []
-        block_values = None
-        if head is not None and block_targets is not None:
-            block_values = np.asarray(block_targets, np.int64).reshape(-1)
-            if len(block_values) != len(data[0]):
-                block_values = None
-        def block_counts(part):
-            """Counts of the target among those block rows (empty when the block brought none)."""
-            if block_values is None:
-                return None
-            return np.bincount(block_values[part], minlength=head['counts'].shape[1]).astype(np.float64)
-        base = None if head is not None else self._score(statistics, cal, weights, rows)
-        target_base = None if head is None else self._head_score(statistics, cal, weights, head, targets, rows)
-        x, mask, onehot, hard = data[0], data[1], data[2], weight.argmax(1)
-
-        # 1. Birth: the rows read worst ask for a concept of their own.
-        novel = np.argsort(reading)[:max(self.birth_rows, int(round(self.novelty*len(x))))]
-        if len(novel) >= self.birth_rows and len(statistics['C']) < self.max_concepts:
-            born = self._statistics(np.ones((len(novel), 1)), tuple(part[novel] for part in data))
-            # The newborn starts with the mass of an average concept, not with the few rows that
-            # proposed it: every sum is scaled alike, so centres, variances and scales are its own,
-            # while the routing prior lets it compete with the concepts already in place.
-            factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
-            born = {key: value*factor for key, value in born.items()}
-            cand = {key: np.concatenate([value, born[key]]) for key, value in statistics.items()}
-            above = self._above_membership(data, weights)
-            column = None if above is None else above[novel].mean(0)
-            if head is None:
-                gain = self._score(cand, cal, weights, rows) - base
-            else:
-                cand_head = self._head_candidate(head, 'append', extra=block_counts(novel))
-                cand_parents = self._candidate_parents('append', column=column)
-                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
-                gain = score - target_base
-            if self._paired_accepts(gain):
-                statistics = cand
-                if head is None:
-                    base = self._score(statistics, cal, weights, rows)
-                else:
-                    target_base = score
-                self._parents_grow('append', None, column=column)
-                self._head_append(1)
-
-        groups = self._group_ids(onehot)
-
-        # 1b. Birth by name: when the rows of one symbol name are spread over several concepts, no
-        # single concept holds enough of them for a cut, yet the name asks for a concept of its own.
-        # The rows the block gives that name are the concept, with the laws of a birth; it is accepted
-        # only if the held-out rows that carry that name read better from it by more than their paired
-        # standard error, and only when there are enough of them to say so.
-        tried, accepted = 0, 0
-        named = []
-        for index, value_all in enumerate(groups):
-            names = value_all[value_all >= 0]
-            tokens, frequency = np.unique(names, return_counts=True)
-            named.append([(int(value), index) for value in tokens[np.argsort(-frequency)]])
-        turn = 0
-        grown = False
-        while (any(turn < len(item) for item in named) and accepted < self.growth_splits
-               and tried < self.growth_trials and len(statistics['C']) < self.max_concepts):
-            for item in named:                                    # one name per group, most frequent first
-                if (turn >= len(item) or accepted >= self.growth_splits or tried >= self.growth_trials
-                        or len(statistics['C']) >= self.max_concepts):
-                    continue
-                value, index = item[turn]
-                rows_of = np.flatnonzero(groups[index] == value)
-                if len(rows_of) < self.birth_rows:
-                    continue
-                focus = None
-                if head is not None:
-                    focus = np.flatnonzero(cal_groups[index] == value) if index < len(cal_groups) else np.zeros(0, int)
-                    if len(focus) < 8:                            # too few held-out rows of that name: no evidence
-                        continue
-                tried += 1
-                born = self._statistics(np.ones((len(rows_of), 1)), self._rows(data, rows_of))
-                factor = float(statistics['C'].mean()) / max(float(born['C'][0]), 1e-12)
-                born = {key: value_*factor for key, value_ in born.items()}
-                cand = {key: np.concatenate([value_, born[key]]) for key, value_ in statistics.items()}
-                above = self._above_membership(data, weights)
-                column = None if above is None else above[rows_of].mean(0)
-                if head is None:
-                    gain = self._score(cand, cal, weights, rows) - base
-                else:
-                    cand_head = self._head_candidate(head, 'append', extra=block_counts(rows_of))
-                    cand_parents = self._candidate_parents('append', column=column)
-                    before = self._head_score(statistics, cal, weights, head, values_all[focus], focus)
-                    score = self._head_score(cand, cal, weights, cand_head, values_all[focus], focus,
-                                             parents=cand_parents)
-                    gain = score - before
-                if not self._paired_accepts(gain):
-                    continue
-                statistics = cand
-                self._parents_grow('append', None, column=column)
-                self._head_append(1)
-                accepted += 1
-                grown = True
-                if head is None:
-                    base = self._score(statistics, cal, weights, rows)
-            turn += 1
-        if grown and head is not None:
-            target_base = self._head_score(statistics, cal, weights, head, targets, rows)
-
-        def split_attempt(ci, left, right, focus=None):
-            nonlocal statistics, base, target_base
-            if len(left) < 8 or len(right) < 8:
-                return False
-            fraction = len(left)/float(len(left)+len(right))
-            share = np.maximum(mask[left].sum(0), 1e-12)
-            shift = (x[left]*mask[left]).sum(0)/share - statistics['U'][ci]/max(float(statistics['C'][ci]), 1e-12)
-            cand = self._split_statistics(statistics, ci, fraction, shift)
-            if head is None:
-                gain = self._score(cand, cal, weights, rows) - base
-            else:
-                cand_head = self._head_candidate(head, 'split', ci, fraction=fraction,
-                                                  extra=(block_counts(left), block_counts(right)))
-                cand_parents = self._candidate_parents('split', ci)
-                if focus is None:
-                    score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
-                    gain = score - target_base
-                else:                                            # judged where the cut changes the reading
-                    before = self._head_score(statistics, cal, weights, head, values_all[focus], focus)
-                    score = self._head_score(cand, cal, weights, cand_head, values_all[focus], focus, parents=cand_parents)
-                    gain = score - before
-            if not self._paired_accepts(gain):
-                return False
-            statistics = cand
-            self._parents_grow('split', ci)
-            self._head_split(ci, fraction)
-            if head is None:
-                base = self._score(statistics, cal, weights, rows)
-            elif focus is None:
-                target_base = score
-            else:
-                target_base = self._head_score(statistics, cal, weights, head, targets, rows)
-            return True
-
-        # 2. Split: the concepts whose block rows disagree most with their own variance (or, with a
-        # judged target, the concepts that read their own targets worst).
-        counts = np.bincount(hard, minlength=len(statistics['C']))
-        priority = np.full(len(counts), -np.inf)
-        if len(statistics['C']) < self.max_concepts:
-            if head is None:
-                centre, variance = self._parameters(statistics)[:2]
-                members, seen = {}, mask.sum(1) > 0
-                for row in np.flatnonzero(seen):
-                    members.setdefault(int(hard[row]), []).append(row)
-                for ci, here in members.items():
-                    if len(here) < self.split_rows:
-                        continue
-                    here = np.asarray(here)
-                    priority[ci] = float(np.median(((x[here]-centre[ci])**2/variance[ci]*mask[here]).sum(1)/mask[here].sum(1)))
-            else:
-                t_cal = self._route(statistics, tuple(block[rows] for block in cal[:3]), weights)[0]
-                worth = np.log(np.maximum(self._head_read(head, targets), 1e-300))
-                mass = np.maximum(t_cal.sum(0), 1e-12)
-                reading = np.einsum('nk,kn->k', t_cal, worth) / mass
-                for ci in np.flatnonzero(counts >= self.split_rows):
-                    priority[ci] = -float(reading[ci])
-        for ci in np.argsort(-priority):
-            if accepted >= self.growth_splits or tried >= self.growth_trials or not np.isfinite(priority[ci]):
-                break
-            if counts[ci] < self.split_rows or len(statistics['C']) >= self.max_concepts:
-                continue
-            here = np.flatnonzero(hard == ci)
-            cut = False
-            for left, right, group, value in self._value_cuts(here, onehot, groups):
-                if len(statistics['C']) >= self.max_concepts or tried >= self.growth_trials:
-                    break
-                tried += 1
-                focus = None
-                if head is not None:
-                    focus = np.flatnonzero(cal_groups[group] == value) if group < len(cal_groups) else np.zeros(0, int)
-                    if len(focus) < 8:                           # no held-out rows of that name: no evidence
-                        continue
-                if split_attempt(ci, left, right, focus=focus):
-                    accepted += 1
-                    cut = True
-                    break
-            if cut:
-                continue
-            weight_mask = mask[here]
-            centre = np.maximum(weight_mask.sum(0), 1e-12)
-            mean = (x[here]*weight_mask).sum(0)/centre
-            spread = (((x[here]-mean)**2)*weight_mask).sum(0)/centre
-            axis = int(np.argmax(spread))
-            median = float(np.median(x[here, axis]))
-            left, right = here[x[here, axis] <= median], here[x[here, axis] > median]
-            tried += 1
-            if split_attempt(ci, left, right):
-                accepted += 1
-
-        # 3. Union: two collinear centres are one concept described twice.
-        top = np.argsort(-statistics['C'])[:32]
-        centres = statistics['U'][top] / np.maximum(statistics['Cm'][top], 1e-12)
-        norm = centres / np.maximum(np.linalg.norm(centres, axis=1, keepdims=True), 1e-9)
-        cosine = norm @ norm.T
-        upper = np.triu_indices(len(top), 1)
-        pairs = sorted(((float(cosine[a, b]), int(top[a]), int(top[b])) for a, b in zip(*upper)
-                        if cosine[a, b] > self.merge_cosine), reverse=True)
-        for _, keep, drop in pairs[:self.growth_candidates]:
-            cand = self._merge_statistics(statistics, keep, drop)
-            if head is None:
-                gain = self._score(cand, cal, weights, rows) - base
-            else:
-                cand_head = self._head_candidate(head, 'merge', keep, drop)
-                cand_parents = self._candidate_parents('merge', keep, drop, masses=statistics['C'])
-                score = self._head_score(cand, cal, weights, cand_head, targets, rows, parents=cand_parents)
-                gain = score - target_base
-            if self._paired_accepts(gain, tolerance=-.1):
-                self._parents_grow('merge', keep, drop, masses=statistics['C'])
-                statistics = cand
-                if head is None:
-                    base = self._score(statistics, cal, weights, rows)
-                else:
-                    target_base = score
-                self._head_merge(keep, drop)
-                break                                            # indices moved: the next block proposes again
-        return statistics
-
     def fit_counted_numeric(self, frame, counts):
         """Fit a table of finite numeric rows with positive integral occurrence counts.
 
@@ -1326,66 +773,222 @@ class ConceptModel:
         self._finish(batches, counted=True)
         return self
 
-    def fit_chunks(self, read, labels=(), encoder=None, progress=None):
-        """Learn from a table too large to hold: ``read()`` gives its rows as an iterator of frames.
+    def fit_chunks(self, read, labels=(), encoder=None, progress=None, resume=None, checkpoint=None,
+                   checkpoint_rows=0, calibration=None, review_rows=0):
+        """Learn from a table too large to hold, reading the rows as they come.
 
-        Three passes, each linear in the rows and with one chunk in memory:
-        1. the scale of every attribute, and ``refine_rows`` rows drawn at random;
-        2. the scan: every row enters a block once, and the blocks are generalized (acan/core/scan.py);
-        3. the levels are found on the rows drawn, starting from the concepts of the scan, and in a
-           last pass every row is added to the concepts of the working level: their sums are over
-           the whole table.
+        Two passes. The first counts the scale of the attributes. The second reads the rows once,
+        a chunk at a time, and the graph grows with them: while the rows read stay within
+        ``refine_rows`` the graph is learned again on all of them at every doubling of the rows —
+        so the model of a prefix is what ``fit`` gives on those same rows — and once the rows pass
+        that bound the graph is no longer rebuilt: every chunk adds its exact statistics to the
+        working level (sums over every row read) and every ``review_rows`` rows the most redundant
+        pair of concepts may be united when the held-out rows of ``calibration`` read no worse
+        than before by more than a tenth of their paired standard error. Nothing is drawn at
+        random. ``checkpoint(phase, state)`` saves what is needed to go on after the scale
+        (``scale``) and the graph with its sums (``learn``, and in the read every
+        ``checkpoint_rows`` rows); ``resume`` is the last such state: the passes it names are not
+        run again.
         """
+        def chunks(skip=0):
+            try:
+                frames = read(skip)
+            except TypeError:                                    # a reader that always starts from the top
+                frames, left = read(), int(skip or 0)
+
+                def after():
+                    nonlocal left
+                    for frame in frames:
+                        if left >= len(frame):
+                            left -= len(frame)
+                            continue
+                        if left:
+                            frame = frame.iloc[left:] if hasattr(frame, 'iloc') else frame[left:]
+                            left = 0
+                        yield frame
+
+                return after()
+            return frames
+
         self.category_regions = {}
         self.observed_targets = {}
         self.labels = list(labels)
-        rng = np.random.default_rng(self.seed)
-        self.encoder = encoder or Encoder().fit_chunks(read())
-        drawn, keys, self.rows = None, np.zeros(0), 0
-        total = getattr(self, '_total', None)                    # known when the table is held in memory
-        join = lambda first, second: pd.concat((first, second)) if hasattr(first, 'iloc') else np.concatenate((first, second))
-        take = lambda rows, index: rows.iloc[index] if hasattr(rows, 'iloc') else rows[index]
-        for frame in read():                                     # the rows with the smallest random keys: a uniform draw
-            self.rows += len(frame)
-            key = rng.random(len(frame))
-            drawn = frame if drawn is None else join(drawn, frame)
-            keys = np.concatenate((keys, key))
-            if len(keys) > self.refine_rows:
-                keep = np.sort(np.argpartition(keys, self.refine_rows)[:self.refine_rows])
-                drawn, keys = take(drawn, keep), keys[keep]
-            self._tell('scale', rows=self.rows, total=total)
-        sample = self.encoder.transform(drawn)
-        self._roots(sample)
-        k = int(min(self.max_concepts, max(self.rows//self.rows_per_concept, 1)))
-        blocks = Scan(self, self._block(k, self.rows))
-        # Chunks are independent: their blocks are added afterwards. The processes are started afresh
-        # (spawn), so a script that asks for them must protect its entry point with ``if __name__ == '__main__'``.
-        if self.workers > 1:
-            import multiprocessing
-            from concurrent.futures import ProcessPoolExecutor
-            with ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context('spawn')) as pool:
-                waiting = []
-                for frame in read():                             # a few chunks in flight, in the order of the table
-                    waiting.append(pool.submit(scan_part, (self, blocks.bins, frame)))
-                    if len(waiting) >= 2*self.workers:
-                        blocks.absorb(waiting.pop(0).result())
-                        self._tell('scan', rows=blocks.rows, total=self.rows, concepts=blocks.concepts())
-                for part in waiting:
-                    blocks.absorb(part.result())
-                    self._tell('scan', rows=blocks.rows, total=self.rows, concepts=blocks.concepts())
+        resume = dict(resume or {})
+        passed = resume.get('phase')
+        total = getattr(self, '_total', None)
+        if encoder is not None:
+            self.encoder = encoder
+        if resume.get('encoder') is not None and getattr(self, 'encoder', None) is None:
+            self.encoder = resume['encoder']
+        if passed not in ('sample', 'scale', 'scan', 'learn', 'finish'):
+            base = None if getattr(self, 'encoder', None) is not None else Encoder()
+            count = bar = square = None
+            seen = {}
+            self.rows = 0
+            for frame in chunks(0):                                # the scale of the attributes
+                self.rows += len(frame)
+                if base is not None:
+                    if count is None:
+                        base.numeric = [c for c in frame if pd.api.types.is_numeric_dtype(frame[c])]
+                        base.categorical = [c for c in frame if c not in base.numeric]
+                        count, bar, square = (np.zeros(len(base.numeric)) for _ in range(3))
+                        seen = {c: set() for c in base.categorical}
+                    values = frame[base.numeric].apply(pd.to_numeric, errors='coerce').to_numpy(float) if base.numeric else np.zeros((len(frame), 0))
+                    present = ~np.isnan(values)
+                    values = np.where(present, values, 0.)
+                    count, bar, square = count+present.sum(0), bar+values.sum(0), square+(values*values).sum(0)
+                    for c in base.categorical:
+                        seen[c].update(frame[c].dropna().astype(str).unique())
+                self._tell('scale', rows=self.rows, total=total)
+            if base is not None:
+                base.mean = np.where(count > 0, bar/np.maximum(count, 1), 0.)
+                std = np.sqrt(np.maximum(square/np.maximum(count, 1)-base.mean**2, 0.))
+                base.std = np.where(std > 1e-12, std, 1.)
+                base.categories = {c: sorted(seen[c]) for c in base.categorical}
+                base.offsets, start_at = {}, 0
+                for c in base.categorical:
+                    base.offsets[c] = start_at
+                    start_at += len(base.categories[c])
+                base.width = start_at
+                self.encoder = base
+            if checkpoint is not None:
+                checkpoint('scale', dict(phase='scale', rows=self.rows, encoder=self.encoder))
+
+        if passed in ('learn', 'finish'):
+            if resume.get('model'):
+                self.__dict__.update(resume['model'])
+            rows = int(resume.get('rows') or 0)
+            if getattr(self, 'encoder', None) is None:
+                self.encoder = resume.get('encoder')
         else:
-            for frame in read():
-                blocks.push(self.encoder.transform(frame))
-                self._tell('scan', rows=blocks.rows, total=self.rows, concepts=blocks.concepts())
-        self._learn(sample, progress, specific=blocks.result())
-        if self.rows > len(drawn):
-            self._finish(read)
+            rows = 0
+            self.rows = 0
+        held = None if calibration is None else self.encoder.transform(calibration)
+        cap = max(int(self.refine_rows), 2)
+        learned = int(getattr(self, 'rows_learned', 0) or 0)
+
+        def prefix(count):
+            # the first ``count`` rows of the table, read from the top: the rows the graph learns on
+            parts, seen = [], 0
+            for frame in chunks(0):
+                if seen >= count or not len(frame):
+                    break
+                room = count - seen
+                part = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
+                parts.append(part)
+                seen += len(part)
+            if not parts:
+                return None
+            if len(parts) == 1:
+                return parts[0]
+            return pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0)
+
+        reviewed, saved = int(rows), int(rows)
+        for frame in chunks(rows):                                 # every row after the first ones
+            rows += len(frame)
+            self.rows = rows
+            if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
+                upto = min(rows, cap)
+                base_rows = prefix(upto)
+                if base_rows is not None:
+                    self._learn(self.encoder.transform(base_rows), progress)   # the fit of these rows
+                    learned = self.rows_learned = len(base_rows)
+                extra = int(rows-upto)                             # rows of this chunk past the cap
+                if extra > 0:
+                    tail = frame.iloc[len(frame)-extra:] if hasattr(frame, 'iloc') else frame[len(frame)-extra:]
+                    self._add_rows(self.encoder.transform(tail), self.train_weights)
+            else:
+                self._add_rows(self.encoder.transform(frame), self.train_weights)
+            if review_rows and held is not None and rows-reviewed >= int(review_rows):
+                reviewed = rows
+                self._review(held, self.train_weights)
+            self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])),
+                       levels=[int(len(lv['mass'])) for lv in self.levels])
+            if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
+                saved = rows
+                checkpoint('learn', self._state())
+        if learned < cap and rows > learned:                       # all rows read: the graph learns on them
+            base_rows = prefix(int(rows))
+            if base_rows is not None:
+                self._learn(self.encoder.transform(base_rows), progress)
+                learned = self.rows_learned = len(base_rows)
+        self.rows = rows
+        if checkpoint is not None:
+            checkpoint('learn', self._state())
         return self
 
-    def _finish(self, read, counted=False):
+    def _state(self):
+        """What is needed to go on from here: the graph with its sums, without the callbacks."""
+        model = {key: value for key, value in self.__dict__.items()
+                 if key not in ('report', '_total', 'encoder', 'label', 'progress')}
+        return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
+
+    def _add_rows(self, data, weights):
+        """Add the exact sums of the rows read to the working level: every row enters once."""
+        t = self._route(self.statistics, data, weights)[0]
+        part = self._statistics(t, data)
+        self.statistics = {key: value+part[key] for key, value in self.statistics.items()}
+        if self.cross is not None:                              # features recognized together, additive too
+            self.cross = self.cross+self._cross(t, data)
+        hard = self._statistics(self._hard(t), data)
+        last = self.levels[-1]
+        last['statistics'] = self.statistics
+        last['table'] = {key: value+hard[key] for key, value in last['table'].items()}
+        mass = self.statistics['C']
+        last['mass'] = mass/max(float(mass.sum()), 1e-12)
+        last['concepts'] = int(len(mass))
+
+    def _log_reading(self, s, data, weights):
+        """Log-likelihood of every row under ``s``: the same reading the route uses."""
+        prior = np.log(np.maximum(s['C'], 1e-300)/s['C'].sum())
+        return _logsumexp(self._log_density(s, data, weights)+prior, axis=1)
+
+    def _review(self, data, weights):
+        """Unite the most redundant pair of concepts when the held-out rows do not read worse."""
+        k = len(self.statistics['C'])
+        if k < 3:
+            return False
+        masses = np.asarray(self.statistics['C'], np.float64).copy()
+        first, second = np.triu_indices(k, 1)
+        cost = self._pair_costs(self.statistics, first, second)
+        i, j = int(first[int(np.argmin(cost))]), int(second[int(np.argmin(cost))])
+        merged = {}
+        for key, value in self.statistics.items():
+            union = value.copy()
+            union[i] = union[i]+union[j]
+            merged[key] = np.delete(union, j, axis=0)
+        before = self._log_reading(self.statistics, data, weights)
+        after = self._log_reading(merged, data, weights)
+        if not self._paired_accepts(after-before, tolerance=-.1):  # a union must not lose more than a tenth of its SE
+            return False
+        self.statistics = merged
+        if self.cross is not None:
+            union = self.cross.copy()
+            union[i] = union[i]+union[j]
+            self.cross = np.delete(union, j, axis=0)
+        last = self.levels[-1]
+        last['statistics'] = merged
+        for key, value in last['table'].items():
+            union = value.copy()
+            union[i] = union[i]+union[j]
+            last['table'][key] = np.delete(union, j, axis=0)
+        if last.get('parents') is not None:                    # the parents of a union: the mass-weighted mix
+            parents = np.asarray(last['parents'], np.float64).copy()
+            total = max(float(masses[i])+float(masses[j]), 1e-12)
+            parents[:, i] = (masses[i]*parents[:, i]+masses[j]*parents[:, j])/total
+            last['parents'] = np.delete(parents, j, axis=1)
+        mass = merged['C']
+        last['mass'] = mass/max(float(mass.sum()), 1e-12)
+        last['concepts'] = int(len(mass))
+        return True
+
+
+    def _finish(self, read, counted=False, start=0, sums=None, checkpoint=None, checkpoint_rows=0):
         """Every row of the table is added to the concepts of the working level, as it recognizes them."""
-        total, cross, done = None, None, 0
-        for item in read():
+        total, cross, done = sums, None, int(start)
+        saved = done
+        items = read() if counted else read(start)
+        for item in items:
             frame, counts = item if counted else (item, None)
             done += len(frame)
             self._tell('finish', rows=done, total=self.rows, concepts=len(self.statistics['C']))
@@ -1398,13 +1001,25 @@ class ConceptModel:
             if self.cross is not None:
                 products = self._cross(t, data)
                 cross = products if cross is None else cross+products
+            if checkpoint is not None and checkpoint_rows and done - saved >= checkpoint_rows:
+                saved = done
+                checkpoint('finish', dict(phase='finish', rows=self.rows, done=done, total=total))
         self.statistics = total
         if self.cross is not None:
             self.cross = cross
         self.levels[-1]['statistics'] = self.statistics
 
+    @staticmethod
+    def _ladder(start, stop, slots):
+        """Positions of the intermediate levels: equally spaced in the log of the concepts."""
+        if slots < 1 or start < 1 or stop <= start:
+            return []
+        ratio = (float(stop)/float(start))**(1./(slots+1))
+        return [start*ratio**(j+1) for j in range(slots)]
+
     def _learn(self, base, progress=None, specific=None):
         n = len(base[0])
+        self.kappa, self.distinct = self.kappa0, self.distinct0  # the search runs on the model's own settings
         self._roots(base)
         features = len(self.encoder.numeric)+len(self.encoder.categorical)-len(self.labels)
         weights = self.train_weights = self._weights(float(max(features, 1)))   # targets weigh as much as all features
@@ -1437,40 +1052,23 @@ class ConceptModel:
                       key=lambda step: (nodes(step), -step['score']))
         local_work = any(step is working for step in particular)
         data, pool = (local, particular) if local_work else (root, general)
-        # Levels between the general concepts and the working level: each is the cut that
-        # maximizes the pair criterion against the level above.
-        # Seen through the general concepts a level may well have fewer concepts than they are:
-        # the behaviours that several general concepts share are counted once.
+        # Levels between the general concepts and the working level: equally spaced in the log of the
+        # concepts, so the level budget goes where the concepts are far apart and not on the first
+        # steps above the general ones. Seen through the general concepts a level may well have fewer
+        # concepts than they are: the behaviours that several general concepts share are counted once.
+        positions = self._ladder(first['k'], working['k'], self.max_levels-2)
         levels, current = [], None
         if local_work or first['k'] < working['k']:
             levels, current = [first], first
         while current is not None and len(levels) < self.max_levels-1:
-            # Candidates are the steps of the generalization that produced the working level:
-            # along one generalization the pair criterion has a single interior maximum.
+            # Candidates are the steps of the generalization that produced the working level.
             finer = current['k'] if current['data'] is data else 1
             between = [step for step in pool if step['restart'] == working['restart']
                        and finer < step['k'] < working['k']]
-            if not between:
+            if not between or not positions:
                 break
-            # Measured on partitions: every row counts in its concept, and takes its scale from its
-            # concept of the current level. A candidate equal to the current level measures zero.
-            against = self._context(current['statistics'], current['data'], weights, hard=True)
-            for step in between:
-                membership = self._hard(self._route(step['statistics'], data, weights)[0])
-                step['pair_criterion'] = self.pair_criterion(self._statistics(membership, against))
-            following = self._most_general(between)
-            # What a level adds is measured in units of what the general concepts add:
-            # within the tolerance of ties, there is no further level.
-            if following['pair_criterion'] <= TIE*max(first['pair_criterion'], 0)+1e-9:
-                break
-            # The pair criterion cannot stop by itself: a level is kept only if, as a description
-            # of the table, it reads unseen rows better than the level above.
-            for step in (current, following):
-                if 'structure' not in step:
-                    step['structure'] = self._score(step['statistics'], step['data'], weights, judged, structure=True)
-            gain = following['structure']-current['structure']
-            if gain.mean() <= gain.std()/np.sqrt(len(gain))+1e-9:
-                break
+            aim = positions[min(len(levels)-1, len(positions)-1)]
+            following = min(between, key=lambda step: (abs(float(np.log(max(step['k'], 1)/aim))), step['k']))
             levels.append(following)
             current = following
         self.statistics = self._em(working['statistics'], data, weights, 20)
@@ -1599,7 +1197,8 @@ class ConceptModel:
             return None
         return self._route(stats, data, weights)[0]
 
-    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None):
+    def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,
+                            progress=None, every_rows=0, total=None):
         """Fit a new categorical column after fitting the geometry on its observed predictors.
 
         Batches give predictor rows and integer indices into categories. The same memberships read
@@ -1635,6 +1234,8 @@ class ConceptModel:
             shares = self._level_memberships(rows) if widths else [self.assignments(rows)]
             return shares, targets
 
+        held = [encode(rows, targets) for rows, targets in validation] if progress is not None else []
+        done, reported = 0, 0
         for rows, targets in chunks:
             if not len(rows):
                 continue
@@ -1646,6 +1247,28 @@ class ConceptModel:
             if vectors is not None:
                 for part, t in zip(vectors, shares):
                     part += t.T @ basis[targets]
+            done += len(targets)
+            if progress is not None and held and every_rows and done-reported >= int(every_rows):
+                reported = done
+                reading = dict(categories=categories, kappa=1., prior=(counts[0].sum(0)+1)/max(float(counts[0].sum()+len(categories)), 1.),
+                               counts=counts[-1], mass=counts[-1].sum(1, keepdims=True),
+                               distinct=(counts[-1] > 1e-9).sum(1, keepdims=True))
+                if vectors is not None:
+                    reading.update(target_sum=vectors[-1], embeddings=basis, semantic_weight=1.)
+                if widths and len(widths) > 1:
+                    reading['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
+                                               distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
+                    reading['graph'] = True
+                probability = self._head_read(reading)
+                losses = []
+                for shares_held, targets_held in held:
+                    q = self._head_read(reading, targets_held)
+                    p = np.einsum('ij,ji->i', shares_held[-1], q)
+                    losses.append(-np.log(np.maximum(p, 1e-300)))
+                nll = float(np.concatenate(losses).mean())
+                reading['probability'] = probability
+                progress(dict(phase='head', rows=done, total=total, live_nll=nll, concepts=int(counts[-1].shape[0]),
+                              reading=reading))
         if counts[-1].sum() == 0:
             raise ValueError("Servono righe di training per il target.")
         frequency = counts[0].sum(0) + 1
@@ -1684,41 +1307,6 @@ class ConceptModel:
             self.observed_targets = {}
         self.observed_targets[label] = head
         getattr(self, 'category_regions', {}).pop(label, None)
-        return self
-
-    def update_observed_target(self, label, rows, targets):
-        """Add rows to an observed categorical target already fitted: the counts are additive.
-
-        The rows are read through the working level exactly as in ``fit_observed_target``; the
-        smoothing chosen on validation is kept, so the reading stays the same law.
-        """
-        head = getattr(self, 'observed_targets', {}).get(label)
-        if head is None or 'counts' not in head:
-            raise ValueError('Serve prima fit_observed_target sul target.')
-        targets = np.asarray(targets)
-        if not len(targets) or len(rows) != len(targets):
-            return self
-        if np.any((targets < 0) | (targets >= len(head['categories']))):
-            raise ValueError('Categoria fuori dal dizionario.')
-        order = np.argsort(targets, kind='stable')
-        values, starts = np.unique(targets[order], return_index=True)
-        if head.get('shallow'):
-            shares = self._level_memberships(rows)
-            for part, t in zip(head['shallow'] + [head], shares):
-                part['counts'][:, values] += np.add.reduceat(t[order], starts, axis=0).T
-                part['mass'] = part['counts'].sum(1, keepdims=True)
-                part['distinct'] = (part['counts'] > 1e-9).sum(1, keepdims=True)
-            if head.get('target_sum') is not None and head.get('embeddings') is not None:
-                head['target_sum'] = head['target_sum'] + shares[-1].T @ np.asarray(head['embeddings'], np.float64)[targets]
-            head['probability'] = self._head_read(head)
-            return self
-        shares = self.assignments(rows)
-        head['counts'][:, values] += np.add.reduceat(shares[order], starts, axis=0).T
-        head['mass'] = head['counts'].sum(1, keepdims=True)
-        head['distinct'] = (head['counts'] > 1e-9).sum(1, keepdims=True)
-        if head.get('target_sum') is not None and head.get('embeddings') is not None:
-            head['target_sum'] = head['target_sum'] + shares.T @ np.asarray(head['embeddings'], np.float64)[targets]
-        head['probability'] = self._head_read(head)
         return self
 
     def select_target_kappa(self, label, chunks, grid=KAPPA_GRID, tolerance=1.):

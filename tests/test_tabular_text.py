@@ -183,7 +183,6 @@ class TextTabularEncodingTest(unittest.TestCase):
             ema_horizons=(8, 64),
             max_local_order=3,
             eos=0,
-            episodic=True,
         )
         # Arbitrary lengths (short 12-token and long 1500-token crossing EOS boundaries + repeated episodic cues)
         for length in (12, 1500):

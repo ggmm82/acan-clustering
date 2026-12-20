@@ -127,7 +127,7 @@ def create_app(root=None, token=None):
             detailed=not summaries or job['id']==selected
             if not detailed:
                 summary_keys = ('step', 'tokens_trained', 'validation_nll', 'best_validation_nll', 'tokens_per_second',
-                                'reading', 'graft', 'budget_bytes')
+                                'reading', 'graft', 'budget_bytes', 'tabular_next')
                 if job['status'] in ACTIVE:
                     summary_keys += ('structure', 'network', 'concepts_per_level')
                 has_graph = bool((job['progress'].get('network_graph') or {}).get('nodes'))

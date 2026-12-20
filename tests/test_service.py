@@ -228,6 +228,31 @@ class TestProjectManagementAndSeries(unittest.TestCase):
         self.assertEqual(len(self.client.get('/state', headers=self.headers).get_json()['jobs']), 1)   # no new project
         self.assertEqual(self.client.post('/public-corpora/unknown/import', headers=self.headers).status_code, 400)
 
+    def test_the_summary_tells_that_the_model_is_the_tabular_one(self):
+        from unittest.mock import patch
+        from acan.lm.service import create_app
+        token = 'internal-test-token-' + 'x'*32
+        headers = {'Authorization': 'Bearer ' + token, 'X-ACAN-Workspace': 'a'*64}
+        with tempfile.TemporaryDirectory() as root:
+            app = create_app(root, token)
+            client = app.test_client()
+            corpus = client.post('/corpora', headers=headers, json=dict(name='sample.txt', size=6)).get_json()
+            cid = corpus['id']
+            client.post(f'/corpora/{cid}/chunks', headers=dict(headers, **{'X-Offset': '0'}), data=b'hello ')
+            client.post(f'/corpora/{cid}/finish', headers=headers)
+            with patch('acan.lm.service.launch'):
+                created = client.post('/jobs', headers=headers, json=dict(corpus_id=cid, total_steps=2)).get_json()
+            store = app.store
+            progress = dict(store.job(created['id'])['progress'] or {})
+            progress.update(tabular_next=True, structure=dict(phase='learn', done=10, piece=100, label='lettura'))
+            store.update(created['id'], progress=progress, status='running')
+            job = client.get('/state?summary=1', headers=headers).get_json()['jobs'][0]
+            self.assertTrue(job['progress'].get('tabular_next'))
+            if job['status'] in ('queued', 'preparing', 'running', 'pausing'):
+                self.assertEqual(job['progress']['structure']['phase'], 'learn')
+            detailed = client.get('/state', headers=headers).get_json()['jobs'][0]['progress']
+            self.assertEqual(detailed['structure']['done'], 10)
+
     def test_rename_and_delete(self):
         other = {**self.headers, 'X-ACAN-Workspace': 'b'*64}
         renamed = self.client.post(f"/jobs/{self.job['id']}/rename", headers=self.headers, json=dict(name='Dante, prima prova'))
