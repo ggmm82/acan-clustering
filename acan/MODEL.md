@@ -15,11 +15,16 @@ Versione **12.4.0** — **modello unico**.
 >
 > **Novità 12.4.x — un solo fit a blocchi, che cresce leggendo.** Il modello di testo e le tabelle
 > grandi si addestrano con un unico `ConceptModel.fit_chunks`: la passata di scala, poi una lettura
-> sola in cui il grafo si ri-impara su tutte le righe lette a ogni raddoppio finché stanno dentro
-> `refine_rows` (oltre quella soglia le statistiche si sommano esattamente e ogni `REVIEW_ROWS` righe
-> si può unire la coppia di concetti più ridondante, giudicata sulle righe trattenute), poi la
-> testa che conta il simbolo successivo per concetto misurando la NLL di validazione ogni
-> `HEAD_ROWS` righe. `ConceptModel.partial_fit`, la crescita a blocco con nascite e divisioni, i
+> sola in cui il grafo si impara **una volta**, sul blocco di `refine_rows` righe che la lettura
+> raggiunge (prima di quel blocco si contano solo le colonne di identità: la curva dell'esito
+> comincia col primo blocco, non dopo il bootstrap; un flusso più corto impara alla fine su tutte le
+> sue righe), poi le statistiche si sommano esattamente a ogni blocco successivo e ogni
+> `REVIEW_ROWS` righe si può unire la coppia di concetti più ridondante, giudicata sulle righe
+> trattenute. L'esito si conta durante la lettura: ogni `live_rows` righe (200.000 per il testo) la
+> NLL di validazione si misura sui conteggi raccolti, dalla lettura gerarchica e dalle identità. La
+> passata della testa (`head`, che misura la curva ogni `HEAD_ROWS` righe) resta solo quando quei
+> conteggi non ci sono: ripresa da un checkpoint vecchio, o flusso più corto del blocco.
+> `ConceptModel.partial_fit`, la crescita a blocco con nascite e divisioni, i
 > candidati di testa e le colonne di chiave dei simboli sono stati rimossi: la §5.2 lo dice. Il
 > testo entra in tabella con le colonne del codec (lag locali, medie esponenziali, prefisso,
 > posizione, profilo in $E_y$ del simbolo corrente) e con la porzione di memoria del documento
@@ -178,7 +183,7 @@ $$\widetilde{\nabla}_{S_k} \mathcal{F} = \widehat{S}_k(B_s) - S_k^{(s)}, \qquad 
 
 #### 5.2 · Il grafo si costruisce una volta, con il fit a blocchi
 
-Il grafo ha un solo costruttore: `ConceptModel.fit_chunks`. Sul prefisso di righe lette (fino a `refine_rows`) `_learn` sceglie il percorso di generalizzazione dai concetti specifici della scansione (giudizio 1-SE sulle righe trattenute), lo strato di lavoro, gli strati intermedi (criterio di coppia) e le responsabilita' per EM; poi `_finish` somma le statistiche dello strato di lavoro su tutte le righe del corpus. Non esiste una seconda via di crescita: le nascite, le divisioni e le unioni proposte a blocco (`partial_fit`, `_grow`, i candidati di testa, la matrice dei genitori, i tagli e le nascite lungo nomi di chiave) sono state rimosse con il passaggio al fit unico. Un concetto esiste perche' la geometria del campione lo ha trovato, e resta quello che il fit ha deciso.
+Il grafo ha un solo costruttore: `ConceptModel.fit_chunks`. Sul prefisso di righe lette (fino a `refine_rows`) `_learn` sceglie il percorso di generalizzazione dai concetti specifici della scansione (giudizio 1-SE sulle righe trattenute), lo strato di lavoro, gli strati intermedi (criterio di coppia) e le responsabilita' per EM; poi `_finish` somma le statistiche dello strato di lavoro su tutte le righe del corpus. Il bootstrap e' **uno**: `_learn` gira quando la lettura raggiunge `refine_rows` righe (sul prefisso di quel blocco; un flusso che finisce prima lo chiama alla fine, su tutte le sue righe) e non si ripete piu'. Prima del bootstrap non ci sono livelli, quindi le righe lette non possono essere instradate: si contano solo le identita' dei simboli (e l'esito), che non dipendono dal grafo. Non esiste una seconda via di crescita: le nascite, le divisioni e le unioni proposte a blocco (`partial_fit`, `_grow`, i candidati di testa, la matrice dei genitori, i tagli e le nascite lungo nomi di chiave) sono state rimosse con il passaggio al fit unico. Un concetto esiste perche' la geometria del campione lo ha trovato, e resta quello che il fit ha deciso.
 
 Gli strati intermedi fra il primo strato e quello di lavoro sono equispaziati nel logaritmo dei concetti (`_ladder`): il budget di livelli va dove i concetti sono lontani, non sui primi passi sopra lo strato generale, cosi' il prior della lettura del livello profondo e' un vero condizionale. E' l'unica scala, la stessa per ogni tabella. Lo strato di lavoro e' scelto dal giudizio che vale per ogni tabella, `_score`: se la tabella ha un bersaglio (`labels`, come nei dataset di riferimento) legge il bersaglio dalle altre colonne; altrimenti legge ogni attributo dagli altri. Il simbolo successivo del modello di testo non e' ancora una colonna della tabella: finche' non lo sara', i suoi livelli seguono il completamento del contesto, e la risoluzione si decide con i conteggi veri durante la lettura, non sul blocco di ventimila righe.
 
@@ -269,14 +274,15 @@ L'addestramento generativo unificato procede su CPU con un unico fit a blocchi s
 
 1. **Partizione tripartita rigorosa.** Il corpus preparato è separato in flusso di addestramento, insieme di calibrazione (codificato una sola volta e impiegato per i test accoppiati 1-SE e per la calibrazione dei parametri di concentrazione $\kappa$) e insieme di verifica indipendente (sul quale si misurano NLL, perplessità ed errore ripartito per tipologia di simbolo).
 2. **Costruzione della tabella causale per sotto-blocco.** Per ogni documento del sotto-blocco le colonne di ordine locale vengono estratte per scorrimento vettoriale, le medie esponenziali pesate per salienza vengono calcolate senza cicli tramite filtri ricorsivi lineari del primo ordine, la media dell'intero prefisso tramite somme cumulative vettoriali e gli indizi episodici tramite scansione lineare del documento; a destra di ogni riga vengono affiancate le $\ell$ colonne semantiche del simbolo successivo.
-3. **Il grafo cresce leggendo le righe come arrivano.** La tabella (una riga per posizione) si legge come una tabella grande del `ConceptModel`, senza campione sorteggiato. La prima passata conta la scala di ogni attributo (media e scarto su tutte le righe). La seconda legge le righe una volta sola, un blocco per volta: **finché le righe lette stanno dentro `refine_rows` il grafo si ri-impara su tutte le righe lette a ogni raddoppio** (100, 200, 400, ...), così il modello di un prefisso è quello che `fit` dà su quelle stesse righe; oltre quella soglia il grafo non si rifà più e ogni blocco aggiunge le proprie statistiche **esatte** allo strato di lavoro (le somme sono su tutte le righe lette, non su un campione), mentre ogni `REVIEW_ROWS` righe l'unione della coppia di concetti più ridondante (`_pair_costs`) si tiene solo se le righe trattenute di calibrazione non perdono più di un decimo del loro errore standard accoppiato. Poi la testa conta il simbolo successivo per concetto (`fit_observed_target`) e **ogni `HEAD_ROWS` righe ne misura la NLL sulle righe di validazione** (la curva che scende nel riquadro); $\kappa$ e il peso semantico si scelgono sulla validazione.
+3. **Il grafo cresce leggendo le righe come arrivano.** La tabella (una riga per posizione) si legge come una tabella grande del `ConceptModel`, senza campione sorteggiato. La prima passata conta la scala di ogni attributo (media e scarto su tutte le righe). La seconda legge le righe una volta sola, un blocco per volta: **il grafo si impara una volta**, quando le righe lette raggiungono `refine_rows` (sul prefisso di quel blocco), e non si rifà più; prima di quel blocco si contano solo le identità dei simboli e l'esito; da lì in poi ogni blocco aggiunge le proprie statistiche **esatte** allo strato di lavoro (le somme sono su tutte le righe lette, non su un campione), mentre ogni `REVIEW_ROWS` righe l'unione della coppia di concetti più ridondante (`_pair_costs`) si tiene solo se le righe trattenute di calibrazione non perdono più di un decimo del loro errore standard accoppiato. L'esito (il simbolo successivo) si conta dentro ogni livello mentre si legge: **ogni `live_rows` righe (200.000) la NLL di validazione si misura sui conteggi raccolti** — la curva che scende nel riquadro parte col primo blocco, insieme al grafo che si disegna appena i livelli esistono; solo se quei conteggi non ci sono (ripresa da un checkpoint vecchio, o flusso più corto del blocco) la testa fa la sua passata (`fit_observed_target`) e ne misura la NLL ogni `HEAD_ROWS` righe; $\kappa$ e il peso semantico si scelgono sulla validazione.
 
 4. **Avanzamento per fasi, ripresa e persistenza sicura.** Senza passi l'unità di avanzamento è la
    fase del fit (`scale`, `levels`, `learn`, `head`) con le righe lette; lo stato del modello (encoder,
    statistiche e livelli, righe su cui il grafo ha imparato `rows_learned`) è salvato in
    `fit_state.pkl` a ogni passata e ogni `checkpoint_rows` righe, e un fit ripreso o messo in pausa al
    confine di blocco riparte da lì. La NLL si misura sull'insieme di verifica fisso: ogni
-   `HEAD_ROWS` righe durante la fase `head` (la curva che scende) e alla fine del fit; a ogni punto
+   `live_rows` righe durante la fase `learn` (la curva che scende, dai conteggi raccolti mentre si
+   legge; se i conteggi mancano, ogni `HEAD_ROWS` righe durante la fase `head`) e alla fine del fit; a ogni punto
    la lettura provvisoria è installata, così il grafo, le domande di controllo e la NLL si aggiornano
    mentre impara; il checkpoint
    scrive atomicamente tutti gli accumulatori in formato tensoriale binario puro privo di codice

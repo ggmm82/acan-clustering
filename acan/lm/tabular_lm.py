@@ -351,6 +351,7 @@ class TabularNextTokenModel:
             if progress is not None:
                 progress(event)
 
+        self.model = model                                      # the graph of the levels is drawn while reading
         graph_shown = {'done': False}
 
         def learn_progress(event):
@@ -372,6 +373,7 @@ class TabularNextTokenModel:
                     pass
             progress(event)
 
+        model.report = learn_progress                           # every event passes from here
         try:
             model.fit_chunks(lambda skip=0: self._frames(source(), with_targets=True, skip=skip), labels=(),
                              progress=learn_progress,
@@ -382,7 +384,9 @@ class TabularNextTokenModel:
             self.model = model
             if 'y' not in getattr(model, 'observed_targets', {}):
                 counted = getattr(model, 'outcome', None)
-                if counted and counted.get('counts') and counted.get('categories') == self.vocabulary:
+                ready = (counted and counted.get('counts') and counted.get('categories') == self.vocabulary
+                         and float(sum(float(np.asarray(c).sum()) for c in counted['counts'])) > 0)
+                if ready:
                     model.fit_observed_target('y', categories, [], [held], hierarchical=True, precomputed=counted)
                 else:
                     model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
