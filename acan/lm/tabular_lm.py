@@ -351,19 +351,45 @@ class TabularNextTokenModel:
             if progress is not None:
                 progress(event)
 
+        graph_shown = {'done': False}
+
+        def learn_progress(event):
+            # the graph as soon as the levels exist, the curve as the outcome is counted, the answers
+            if progress is None:
+                return
+            if not graph_shown['done'] and event.get('levels') and self.decode is not None:
+                graph_shown['done'] = True
+                try:
+                    event['graph'] = self.graph(top=64, decode=self.decode)
+                except Exception:                      # the graph is a view: never stop a fit for it
+                    pass
+            if (event.get('live_nll') is not None and self.answers is not None
+                    and int(event.get('rows', 0)) - answered['rows'] >= self.ANSWERS_ROWS):
+                answered['rows'] = int(event.get('rows', 0))
+                try:
+                    self.answers(self, int(event.get('rows', 0)), event.get('live_nll'))
+                except Exception:
+                    pass
+            progress(event)
+
         try:
-            model.fit_chunks(lambda skip=0: self._frames(source(), with_targets=True, skip=skip), labels=(), progress=progress,
+            model.fit_chunks(lambda skip=0: self._frames(source(), with_targets=True, skip=skip), labels=(),
+                             progress=learn_progress,
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
                              calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
                              calibration_outcome=held[1])
             categories = [f't{v}' for v in range(self.vocabulary)]
             self.model = model
             if 'y' not in getattr(model, 'observed_targets', {}):
-                model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
-                                          [held], hierarchical=True,
-                                          embeddings=self.causal_encoder.target_embeddings,
-                                          progress=head_progress, every_rows=self.HEAD_ROWS,
-                                          total=int(getattr(model, 'rows', 0) or 0))
+                counted = getattr(model, 'outcome', None)
+                if counted and counted.get('counts') and counted.get('categories') == self.vocabulary:
+                    model.fit_observed_target('y', categories, [], [held], hierarchical=True, precomputed=counted)
+                else:
+                    model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
+                                              [held], hierarchical=True,
+                                              embeddings=self.causal_encoder.target_embeddings,
+                                              progress=head_progress, every_rows=self.HEAD_ROWS,
+                                              total=int(getattr(model, 'rows', 0) or 0))
             model.select_target_kappa('y', [held])
         finally:
             model.report = None

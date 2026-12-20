@@ -293,3 +293,22 @@ class LiveHeadTest(unittest.TestCase):
         self.assertTrue(heads[0].get("graph", {}).get("nodes"))
         self.assertTrue(answers)
         self.assertTrue(all(live is not None for _, live in answers))
+
+class CountingDuringReadTest(unittest.TestCase):
+    """The outcome is counted while the rows are read: the head needs no second pass."""
+
+    vocab, docs = make_corpus()
+
+    def test_the_head_is_built_from_the_counts_of_the_read(self):
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, refine_rows=150)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        cm = model.model
+        self.assertIsNotNone(cm.outcome)                        # counted while reading, no second pass
+        self.assertEqual(cm.outcome["categories"], self.vocab)
+        head = cm.observed_targets["y"]
+        self.assertIn("identity", head)
+        self.assertAlmostEqual(float(head["counts"].sum()), float(cm.outcome["counts"][-1].sum()), places=6)
+        self.assertGreater(float(head["counts"].sum()), 0.)
+        probability = model.distribution(self.docs[22])
+        self.assertAlmostEqual(float(probability.sum()), 1.0, places=6)
+        self.assertTrue(np.isfinite(probability).all())

@@ -826,6 +826,19 @@ class ConceptModel:
             parts = merged
         return parts[0] if parts else (np.zeros(0, np.int64), np.zeros(0, np.float64))
 
+    def _identity_codes(self, data, columns):
+        """Cell of every encoded row at each identity level, read from the one-hot columns of the encoder."""
+        onehot = data[2]
+        ok = np.ones(len(onehot), bool)
+        cells, cell = [], None
+        for column in columns:
+            part = onehot[:, self.encoder.block(column)]
+            code = part.argmax(1).astype(np.int64)
+            ok = ok & (part.sum(1) > 0)
+            cell = code if cell is None else cell*max(part.shape[1], 1) + code
+            cells.append(np.where(ok, cell, -1))
+        return cells
+
     def _identity_head(self, parts, columns, categories, prior, targets, against=None):
         """Build the sparse identity reading and choose its smoothing on the validation rows.
 
@@ -1096,7 +1109,7 @@ class ConceptModel:
             target = (base_outcome, categories) if categories and base_outcome is not None else None
             self._learn(self.encoder.transform(base_rows), progress, target=target)
 
-        reviewed, saved = int(rows), int(rows)
+        reviewed, saved, shown = int(rows), int(rows), int(rows)
         for part in chunks(rows):                                 # every row after the first ones
             frame, values = unpack(part)
             if values is None:
@@ -1119,8 +1132,12 @@ class ConceptModel:
             if review_rows and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
                 self._review(held, self.train_weights, held_outcome)
+            live = None
+            if held_outcome is not None and rows-shown >= max(int(review_rows or 0), 200_000):
+                shown = rows
+                live = self._outcome_live_nll(held, held_outcome)     # the curve starts with the read
             self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])),
-                       levels=[int(len(lv['mass'])) for lv in self.levels])
+                       levels=[int(len(lv['mass'])) for lv in self.levels], live_nll=live)
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows
                 checkpoint('learn', self._state())
@@ -1177,6 +1194,17 @@ class ConceptModel:
         weights = self._weights(0.)
         for li, t in enumerate(self._memberships_data(data)):
             np.add.at(out['counts'][li], (t.argmax(1)[known], values[known]), 1.)
+        columns = self._identity_columns()
+        if columns:                                            # the identity levels are counted as well
+            if out.get('identity') is None:
+                out['identity'] = [[] for _ in columns]
+            for parts, cells in zip(out['identity'], self._identity_codes(data, columns)):
+                keys = cells[known]*out['categories'] + values[known]
+                if len(keys):
+                    uniq, seen = np.unique(keys, return_counts=True)
+                    parts.append((uniq, seen.astype(np.float64)))
+                    if len(parts) >= 64:
+                        parts[:] = [self._merged_counts(parts)]
         if self.candidates:
             view = self._seen(data)[0]
             owner = self._route(self.candidates[-1]['statistics'], view, weights)[0].argmax(1)
@@ -1274,6 +1302,43 @@ class ConceptModel:
                               total=0))
             previous = membership
         return chain
+
+    def _outcome_live_nll(self, data, values, grid=(2., 8.)):
+        """The NLL of the outcome on the held out rows, from the counts collected so far."""
+        out = getattr(self, 'outcome', None)
+        if out is None or values is None or not len(out['counts']):
+            return None
+        values = np.asarray(values, np.int64)
+        known = (values >= 0) & (values < out['categories'])
+        if int(known.sum()) < 8:
+            return None
+        y = values[known]
+        prior = np.asarray(out['counts'][0], np.float64).sum(0) + 0.5
+        prior = prior/prior.sum()
+        memberships = [m[known] for m in self._memberships_data(data)]
+        parents = [level.get('parents') for level in self.levels]
+        parts = out.get('identity')
+        columns = self._identity_columns()
+        codes = [c[known] for c in self._identity_codes(data, columns)] if parts else None
+        identity = (self._identity_head([list(part) for part in parts], columns, out['categories'], prior, [])
+                    if parts and parts[0] else None)
+        best = None
+        for kappa in grid:
+            p, prob = None, None
+            for l, (c, t) in enumerate(zip(out['counts'], memberships)):
+                c = np.asarray(c, np.float64)
+                mass, distinct = c.sum(1), np.maximum((c > 0).sum(1), 1)
+                w = kappa*distinct
+                base = np.broadcast_to(prior, (c.shape[0], prior.size))
+                if l and parents[l] is not None:
+                    base = np.asarray(parents[l], np.float64).T @ p
+                p = (c + w[:, None]*base)/(mass + w)[:, None]
+                prob = np.einsum('ik,ki->i', t, p[:, y])
+            q = self._identity_prob(identity, codes, y, kappa) if identity is not None else prob
+            held = float(-np.log(np.maximum(q, 1e-300)).mean())
+            if best is None or held < best:
+                best = held
+        return best
 
     def _outcome_review(self, data, values):
         """Promote the working level to the next finer candidate when it reads the outcome significantly better."""
@@ -1485,7 +1550,7 @@ class ConceptModel:
         if target is not None and data is root:                 # the outcome is counted as the corpus is read
             self.outcome = dict(categories=int(target[1]),
                                 counts=[np.zeros((int(len(level['mass'])), int(target[1])), np.float32)
-                                        for level in self.levels], total=[0]*len(self.levels))
+                                        for level in self.levels], total=[0]*len(self.levels), identity=None)
             self.candidates = self._plan_candidates(general, working, base, weights)
         return self
 
@@ -1553,7 +1618,7 @@ class ConceptModel:
         return self._route(stats, data, weights)[0]
 
     def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,
-                            progress=None, every_rows=0, total=None):
+                            progress=None, every_rows=0, total=None, precomputed=None):
         """Fit a new categorical column after fitting the geometry on its observed predictors.
 
         Batches give predictor rows and integer indices into categories. The same memberships read
@@ -1579,6 +1644,12 @@ class ConceptModel:
         if basis is not None and basis.shape != (len(categories), basis.shape[1]):
             raise ValueError("La base semantica deve avere una riga per categoria.")
         vectors = [np.zeros((len(part), basis.shape[1])) for part in counts] if basis is not None else None
+        counted = None
+        if precomputed is not None:                            # counted during the read: no second pass
+            counted = precomputed
+            counts = [np.asarray(part, np.float64) for part in precomputed['counts']]
+            vectors = None
+            basis = None
 
         def encode(rows, targets):
             targets = np.asarray(targets)
@@ -1593,7 +1664,7 @@ class ConceptModel:
         identity_parts = [[] for _ in identity_columns]
         held = [encode(rows, targets) for rows, targets in validation] if progress is not None else []
         done, reported = 0, 0
-        for rows, targets in chunks:
+        for rows, targets in (chunks if counted is None else ()):
             if not len(rows):
                 continue
             shares, targets = encode(rows, targets)
@@ -1671,6 +1742,8 @@ class ConceptModel:
         head['semantic_weight'] = weight
         head['probability'] = self._head_read(head)
         if identity_columns:                              # the reading also follows the identity hierarchy
+            if counted is not None and counted.get('identity'):
+                identity_parts = [list(part) for part in counted['identity']]
             held_rows = [(self._identity_cells(rows, identity_columns), np.asarray(targets, np.int64))
                          for rows, targets in validation] if len(validation) and hasattr(validation[0][0], 'columns') else []
             head['identity'] = self._identity_head(identity_parts, identity_columns, len(categories), prior, held_rows)
