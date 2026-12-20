@@ -101,6 +101,22 @@ class ChunkedFitTest(unittest.TestCase):
         self.assertEqual(again.concepts, model.concepts)
         np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])
 
+    def test_a_categorical_label_is_the_outcome_also_for_a_table_read_in_chunks(self):
+        frame = self.frame.assign(kind=np.where(self.frame["a"].to_numpy() > 2., "b", "a"))
+        cal = self.calibration.assign(kind=np.where(self.calibration["a"].to_numpy() > 2., "b", "a"))
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+
+        def read(skip=0):
+            return iter([frame.iloc[s:s + 40] for s in range(max(int(skip or 0), 0), len(frame), 40)])
+
+        model.fit_chunks(read, ["kind"], calibration=cal, review_rows=80)
+        self.assertIsNotNone(model.outcome)                    # the label is counted as the rows are read
+        self.assertEqual(model.outcome["categories"], 2)
+        self.assertEqual(int(model.outcome["counts"][-1].sum()), len(frame) - model.rows_learned)
+        self.assertIsInstance(model.candidates, list)
+        self.assertIsNone(ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+                          .fit_chunks(read, [], calibration=cal).outcome)    # no target: nothing to count
+
     def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
         frame = self.frame.iloc[:160].reset_index(drop=True)
         def read(limit):
@@ -185,3 +201,78 @@ class LadderTest(unittest.TestCase):
         for before, after in zip(sizes[:-1], sizes[1:]):      # no jump: the interval is spread, not walked
             self.assertLessEqual(after/before, 2.0)
 
+class OutcomeReviewTest(unittest.TestCase):
+    """With an outcome the review promotes the working level to a finer candidate when it reads better."""
+
+    def build(self):
+        rng = np.random.default_rng(0)
+        rows = 600
+        x, z = rng.normal(0., 1., rows), rng.normal(0., 1., rows)
+        frame = pd.DataFrame({"x": x, "z": z})
+        model = ConceptModel(max_concepts=8, seed=0, covariance=False)
+        model.encoder = Encoder().fit(frame)
+        model._weights = lambda target_weight: (np.ones(2), np.zeros(0))
+        model.train_weights = (np.ones(2), np.zeros(0))
+        data = model.encoder.transform(frame)
+        model._roots(data)
+        quadrant = (x > 0).astype(int) + 2 * (z > 0).astype(int)
+        coarse = np.eye(2)[(x > 0).astype(int)]
+        fine = np.eye(4)[quadrant]
+        stats_c, stats_f = model._statistics(coarse, data), model._statistics(fine, data)
+        nest = np.zeros((2, 4))
+        for k in range(4):
+            nest[int((x[quadrant == k] > 0).any()), k] = 1.
+        model.statistics = stats_c
+        model.above = None
+        model.levels = [dict(depth=1, concepts=2, mass=coarse.sum(0) / rows, parents=None,
+                             statistics=stats_c, table=stats_c)]
+        model.cross = None
+        model.outcome = dict(categories=4, counts=[np.zeros((2, 4), np.float32)], total=[0])
+        model.candidates = [dict(k=4, statistics=stats_f, parents=nest, parent=(fine.T @ coarse).argmax(1),
+                                 table=stats_f, counts=np.zeros((4, 4), np.float32), total=0)]
+        return model, data, quadrant
+
+    def test_the_finer_level_is_promoted_when_it_reads_the_outcome_better(self):
+        model, data, quadrant = self.build()
+        model._add_outcome(tuple(part[:300] for part in data), quadrant[:300])
+        held = tuple(part[300:] for part in data)
+        self.assertTrue(model._outcome_review(held, quadrant[300:]))
+        self.assertEqual(int(model.levels[-1]["concepts"]), 4)
+        self.assertEqual(model.candidates, [])
+
+    def test_an_unrelated_outcome_promotes_nothing(self):
+        rng = np.random.default_rng(2)
+        unrelated = rng.integers(0, 4, 600)
+        model, data, quadrant = self.build()
+        model._add_outcome(tuple(part[:300] for part in data), unrelated[:300])
+        held = tuple(part[300:] for part in data)
+        self.assertFalse(model._outcome_review(held, unrelated[300:]))
+        self.assertEqual(int(model.levels[-1]["concepts"]), 2)
+        self.assertEqual(len(model.candidates), 1)
+
+class IdentityReadingTest(unittest.TestCase):
+    """The categorical columns of the table read the target as nested identity levels."""
+
+    def test_the_identity_levels_read_what_the_concepts_cannot(self):
+        rng = np.random.default_rng(0)
+        rows = 600
+        names = rng.integers(0, 40, rows)
+        frame = pd.DataFrame({"x": rng.normal(0., 1., rows), "z": rng.normal(0., 1., rows),
+                              "name": ["n%02d" % v for v in names]})
+        kind = names % 4                                     # the outcome depends on the name only
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(frame)
+        train, held = slice(0, 450), slice(450, rows)
+        model.fit_observed_target("kind", ["g0", "g1", "g2", "g3"],
+                                  [(frame.iloc[train], kind[train])],
+                                  [(frame.iloc[held], kind[held])], hierarchical=True)
+        head = model.observed_targets["kind"]
+        self.assertIn("identity", head)
+        self.assertEqual(head["identity"]["columns"], ["name"])
+        probability, classes = model.predict_proba(frame.iloc[held], "kind")
+        accuracy = float((np.asarray(classes)[probability.argmax(1)] == np.array(["g0", "g1", "g2", "g3"])[kind[held]]).mean())
+        self.assertGreater(accuracy, 0.9)
+        t = model.assignments(frame.iloc[held])
+        concept_only = t @ head["probability"]
+        naive = float((concept_only.argmax(1) == kind[held]).mean())
+        self.assertLess(naive, 0.6)                          # the concepts alone cannot see the name
+        np.testing.assert_allclose(probability.sum(1), 1.0, atol=1e-6)

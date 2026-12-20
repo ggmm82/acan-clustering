@@ -129,9 +129,10 @@ class CodecTest(unittest.TestCase):
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
         prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
-                    'log_prefix_length', 'position_', 'profile_', 'episodic_')
+                    'log_prefix_length', 'position_', 'profile_', 'episodic_', 'id_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
-        self.assertEqual(model.model.encoder.categorical, [])
+        self.assertEqual(list(model.model.encoder.categorical),
+                         list(model.causal_encoder.IDENTITY_NAMES))      # the identity of the standing token
         head = model.model.observed_targets['y']
         self.assertEqual(list(head['categories']), [f't{v}' for v in range(self.vocab)])
         self.assertFalse(hasattr(model.model, 'key_groups'))
@@ -274,10 +275,10 @@ class LiveHeadTest(unittest.TestCase):
         events, answers = [], []
         model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5,
                                  decode=lambda ids: [str(int(i)) for i in ids],
-                                 answers=lambda m, rows, live: answers.append((rows, live)))
-        model.HEAD_ROWS = 200
+                                 answers=lambda m, rows, live: answers.append((rows, live)),
+                                 refine_rows=300, chunk_rows=200)
+        model.concept_options["live_rows"] = 200
         model.ANSWERS_ROWS = 1
-        model.chunk_rows = 200
         model.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=events.append)
         codec = [event for event in events if event.get("columns")]
         self.assertTrue(codec)
@@ -285,10 +286,35 @@ class LiveHeadTest(unittest.TestCase):
         self.assertGreater(codec[0]["dim"], 0)
         learns = [event for event in events if event.get("phase") == "learn"]
         self.assertTrue(learns)
-        self.assertTrue(all(event.get("concepts", 0) > 0 and event.get("levels") for event in learns))
-        heads = [event for event in events if event.get("phase") == "head"]
-        self.assertTrue(heads)
-        self.assertEqual(heads[0]["total"], int(model.model.rows))
-        self.assertTrue(heads[0].get("graph", {}).get("nodes"))
+        described = [event for event in learns if event.get("levels")]
+        self.assertTrue(described)                            # the graph after the bootstrap
+        self.assertTrue(all(event["concepts"] > 0 for event in described))
+        self.assertTrue([event for event in learns if (event.get("graph") or {}).get("nodes")])
+        self.assertTrue([event for event in learns if event.get("live_nll") is not None])   # the curve while reading
         self.assertTrue(answers)
         self.assertTrue(all(live is not None for _, live in answers))
+
+
+class CountingDuringReadTest(unittest.TestCase):
+    """The outcome is counted while the rows are read: the head needs no second pass."""
+
+    vocab, docs = make_corpus()
+
+    def test_the_head_is_built_from_the_counts_of_the_read(self):
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, refine_rows=150, chunk_rows=200)
+        seen = []
+        model.concept_options['live_rows'] = 200             # a point of the curve every 200 rows while reading
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=seen.append)
+        cm = model.model
+        live = [event for event in seen if event.get('phase') == 'learn' and event.get('live_nll') is not None]
+        self.assertGreaterEqual(len(live), 2)                # the curve is written while the rows are read
+        self.assertTrue(all(np.isfinite(event['live_nll']) for event in live))
+        self.assertIsNotNone(cm.outcome)                        # counted while reading, no second pass
+        self.assertEqual(cm.outcome["categories"], self.vocab)
+        head = cm.observed_targets["y"]
+        self.assertIn("identity", head)
+        self.assertAlmostEqual(float(head["counts"].sum()), float(cm.outcome["counts"][-1].sum()), places=6)
+        self.assertGreater(float(head["counts"].sum()), 0.)
+        probability = model.distribution(self.docs[22])
+        self.assertAlmostEqual(float(probability.sum()), 1.0, places=6)
+        self.assertTrue(np.isfinite(probability).all())
