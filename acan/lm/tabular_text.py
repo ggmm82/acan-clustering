@@ -226,6 +226,9 @@ class MultiViewTabularEncoder:
     right end of every row. ``features_document`` and ``step`` match causally at every position.
     """
 
+    IDENTITY_NAMES = ('id_a', 'id_b', 'id_c', 'id_d')   # hash signature of the standing token
+    IDENTITY_BUCKETS = 64                               # buckets per identity column
+
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
                  ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
                  segments=32, profile_embeddings=None, phase=True):
@@ -326,6 +329,7 @@ class MultiViewTabularEncoder:
         if self.episodic:
             names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
             names.append('episodic_support')
+        names += list(self.IDENTITY_NAMES)
         return names
 
     @property
@@ -333,7 +337,21 @@ class MultiViewTabularEncoder:
         width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
         width += 2 if self.phase else 0
         width += self.profile_dim if self.profile else 0
-        return width + self.target_dim + 1 if self.episodic else width
+        width = width + self.target_dim + 1 if self.episodic else width
+        return width + len(self.IDENTITY_NAMES)
+
+    def identity_values(self, tokens):
+        """Bucket label of the standing token in each identity column.
+
+        A hash signature of the token a row stands after: the graph cuts by those values with its
+        own criterion, so a concept can isolate a token and read its followers, which the smoothed
+        embeddings of the last token cannot.
+        """
+        codes = np.asarray(tokens, np.int64).reshape(-1)
+        out = np.empty((len(codes), len(self.IDENTITY_NAMES)), np.int64)
+        for i in range(len(self.IDENTITY_NAMES)):
+            out[:, i] = (codes * (1000003 + 1006 * i) + 7 * (i + 1)) % self.IDENTITY_BUCKETS
+        return out
 
     @property
     def view_slices(self):
