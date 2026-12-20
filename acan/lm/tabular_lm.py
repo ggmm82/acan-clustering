@@ -719,6 +719,19 @@ class TabularNextTokenModel:
             tensors['head.target_sum'] = np.ascontiguousarray(head['target_sum'], np.float32)
         for i, part in enumerate(shallow):
             tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
+        identity = head.get('identity')
+        if identity is not None:                             # the nested levels of the categorical columns
+            meta['identity'] = dict(columns=list(identity['columns']), kappa=float(identity['kappa']),
+                                    levels=int(len(identity['levels'])))
+            for i, level in enumerate(identity['levels']):
+                tensors[f'head.id.{i}.cells'] = np.ascontiguousarray(level['cells'], np.int64)
+                tensors[f'head.id.{i}.pair'] = np.ascontiguousarray(level['pair'], np.int64)
+                tensors[f'head.id.{i}.pc'] = np.ascontiguousarray(level['pc'], np.float64)
+                tensors[f'head.id.{i}.mass'] = np.ascontiguousarray(level['mass'], np.float64)
+                tensors[f'head.id.{i}.dis'] = np.ascontiguousarray(level['dis'], np.float64)
+                tensors[f'head.id.{i}.buckets'] = np.array([int(level['buckets'])], np.int64)
+            tensors['tabular_concept_model.meta'] = np.frombuffer(
+                json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy()
         for key in STAT_KEYS + ('N',):
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
@@ -834,6 +847,17 @@ class TabularNextTokenModel:
                 head['target_sum'] = tensors['head.target_sum'].astype(np.float64)
                 head['embeddings'] = np.asarray(enc.target_embeddings, np.float64)
                 head['semantic_weight'] = float(meta.get('semantic_weight', 1.))
+            info = meta.get('identity')
+            if info:
+                levels = [dict(cells=tensors[f'head.id.{i}.cells'].astype(np.int64),
+                               pair=tensors[f'head.id.{i}.pair'].astype(np.int64),
+                               pc=tensors[f'head.id.{i}.pc'].astype(np.float64),
+                               mass=tensors[f'head.id.{i}.mass'].astype(np.float64),
+                               dis=tensors[f'head.id.{i}.dis'].astype(np.float64),
+                               buckets=int(tensors[f'head.id.{i}.buckets'][0]))
+                          for i in range(int(info.get('levels', 0)))]
+                head['identity'] = dict(columns=list(info['columns']), kappa=float(info['kappa']),
+                                        prior=head['prior'], categories=len(head['categories']), levels=levels)
             parts = []
             for i in range(int(meta.get('shallow', 0) or 0)):
                 key = f'head.shallow.{i}.counts'

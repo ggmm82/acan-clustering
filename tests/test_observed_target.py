@@ -249,3 +249,30 @@ class OutcomeReviewTest(unittest.TestCase):
         self.assertFalse(model._outcome_review(held, unrelated[300:]))
         self.assertEqual(int(model.levels[-1]["concepts"]), 2)
         self.assertEqual(len(model.candidates), 1)
+
+class IdentityReadingTest(unittest.TestCase):
+    """The categorical columns of the table read the target as nested identity levels."""
+
+    def test_the_identity_levels_read_what_the_concepts_cannot(self):
+        rng = np.random.default_rng(0)
+        rows = 600
+        names = rng.integers(0, 40, rows)
+        frame = pd.DataFrame({"x": rng.normal(0., 1., rows), "z": rng.normal(0., 1., rows),
+                              "name": ["n%02d" % v for v in names]})
+        kind = names % 4                                     # the outcome depends on the name only
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(frame)
+        train, held = slice(0, 450), slice(450, rows)
+        model.fit_observed_target("kind", ["g0", "g1", "g2", "g3"],
+                                  [(frame.iloc[train], kind[train])],
+                                  [(frame.iloc[held], kind[held])], hierarchical=True)
+        head = model.observed_targets["kind"]
+        self.assertIn("identity", head)
+        self.assertEqual(head["identity"]["columns"], ["name"])
+        probability, classes = model.predict_proba(frame.iloc[held], "kind")
+        accuracy = float((np.asarray(classes)[probability.argmax(1)] == np.array(["g0", "g1", "g2", "g3"])[kind[held]]).mean())
+        self.assertGreater(accuracy, 0.9)
+        t = model.assignments(frame.iloc[held])
+        concept_only = t @ head["probability"]
+        naive = float((concept_only.argmax(1) == kind[held]).mean())
+        self.assertLess(naive, 0.6)                          # the concepts alone cannot see the name
+        np.testing.assert_allclose(probability.sum(1), 1.0, atol=1e-6)

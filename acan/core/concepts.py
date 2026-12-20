@@ -738,6 +738,118 @@ class ConceptModel:
                 prior = prior / np.maximum(prior.sum(-1, keepdims=True), 1e-300)
         return categorical_reading(pick(head['counts']), head['mass'], head['distinct'], prior, kappa, np)
 
+    # ---- identity levels: the categorical columns of the table, nested ----
+    def _identity_columns(self, label=None):
+        """The categorical columns of the table as one nested hierarchy: one level per prefix."""
+        categories = getattr(self.encoder, 'categories', None) or {}
+        return [c for c in getattr(self.encoder, 'categorical', ())
+                if c not in self.labels and c != label and c in categories]
+
+    def _identity_cells(self, frame, columns):
+        """Cell of every row at each identity level (base-NB code of the prefix labels, -1 when unknown)."""
+        ok = np.ones(len(frame), bool)
+        cells, cell = [], None
+        for column in columns:
+            categories = list(self.encoder.categories[column])
+            values = (frame[column].astype(str).to_numpy() if column in frame
+                      else np.full(len(frame), '', dtype=object))
+            if categories:
+                pos = np.clip(np.searchsorted(np.asarray(categories), values.astype(str)), 0, len(categories) - 1)
+                code = np.where(np.asarray(categories)[pos] == values.astype(str), pos, -1).astype(np.int64)
+            else:
+                code = np.full(len(frame), -1, np.int64)
+            ok = ok & (code >= 0)
+            cell = code if cell is None else cell * max(len(categories), 1) + code
+            cells.append(np.where(ok, cell, -1))
+        return cells
+
+    @staticmethod
+    def _merge_two(ka, ca, kb, cb):
+        keys = np.union1d(ka, kb)
+        counts = np.zeros(len(keys), np.float64)
+        counts[np.searchsorted(keys, ka)] += ca
+        counts[np.searchsorted(keys, kb)] += cb
+        return keys, counts
+
+    @classmethod
+    def _merged_counts(cls, parts):
+        parts = [part for part in parts if part is not None and len(part[0])]
+        while len(parts) > 1:
+            merged = [cls._merge_two(*a, *b) for a, b in zip(parts[0::2], parts[1::2])]
+            if len(parts) % 2:
+                merged.append(parts[-1])
+            parts = merged
+        return parts[0] if parts else (np.zeros(0, np.int64), np.zeros(0, np.float64))
+
+    def _identity_head(self, parts, columns, categories, prior, targets):
+        """Build the sparse identity reading and choose its smoothing on the validation rows."""
+        levels = []
+        widths = [len(self.encoder.categories[column]) for column in columns]
+        for i, part in enumerate(parts):
+            keys, counts = self._merged_counts(part)
+            raw = keys // categories if len(keys) else np.zeros(0, np.int64)
+            cells, pos, dis = np.unique(raw, return_index=True, return_counts=True)
+            mass = np.add.reduceat(counts, pos) if len(counts) else np.zeros(0)
+            levels.append(dict(cells=cells, pair=keys, pc=counts, mass=mass, dis=dis.astype(np.float64),
+                               buckets=int(widths[i])))
+        identity = dict(columns=list(columns), prior=np.asarray(prior, np.float64), categories=int(categories),
+                        levels=levels, kappa=1.)
+        if targets:
+            best = None
+            for kappa in KAPPA_GRID:
+                identity['kappa'] = kappa
+                total = 0.
+                for cells, y in targets:
+                    q = self._identity_prob(identity, cells, y, kappa)
+                    total -= float(np.log(np.maximum(q, 1e-300)).sum())
+                if best is None or total < best[0]:
+                    best = (total, kappa)
+            identity['kappa'] = best[1]
+        return identity
+
+    def _identity_prob(self, identity, cells, targets, kappa):
+        """Probability of the given targets per row, reading along the identity chain of its cells."""
+        targets = np.asarray(targets, np.int64)
+        p = np.asarray(identity['prior'], np.float64)[targets]
+        for l, level in enumerate(identity['levels']):
+            raw = np.asarray(cells[l], np.int64)
+            ok = raw >= 0
+            idx = np.clip(np.searchsorted(level['cells'], np.maximum(raw, 0)), 0, max(len(level['cells']) - 1, 0))
+            hit = ok & (len(level['cells']) > 0) & (level['cells'][idx] == raw)
+            key = raw * identity['categories'] + targets
+            ik = np.clip(np.searchsorted(level['pair'], key), 0, max(len(level['pair']) - 1, 0))
+            c = np.where((len(level['pair']) > 0) & (level['pair'][ik] == key), level['pc'][ik], 0.)
+            mass = np.where(hit, level['mass'][idx], 0.) if len(level['mass']) else np.zeros(len(targets))
+            dis = np.where(hit, level['dis'][idx], 0.) if len(level['dis']) else np.zeros(len(targets))
+            w = kappa * np.maximum(dis, 1.)
+            p = np.where(hit, (c + w * p) / (mass + w), p)
+        return p
+
+    def _identity_read(self, identity, cells, kappa):
+        """The distribution over every category for each row, along the identity chain of its cells."""
+        prior = np.asarray(identity['prior'], np.float64)
+        V = prior.size
+        n = len(cells[0]) if cells else 0
+        out = np.empty((n, V))
+        for i in range(n):
+            v = prior.copy()
+            for l, level in enumerate(identity['levels']):
+                raw = int(cells[l][i])
+                if raw < 0 or not len(level['cells']):
+                    continue
+                idx = int(np.clip(np.searchsorted(level['cells'], raw), 0, len(level['cells']) - 1))
+                if int(level['cells'][idx]) != raw:
+                    continue
+                lo = int(np.searchsorted(level['pair'], raw * V))
+                hi = int(np.searchsorted(level['pair'], (raw + 1) * V))
+                w = kappa * max(float(level['dis'][idx]), 1.)
+                mass = float(level['mass'][idx])
+                v = (w * v) / (mass + w)
+                if hi > lo:
+                    v[level['pair'][lo:hi] % V] += level['pc'][lo:hi] / (mass + w)
+            out[i] = v
+        return out
+
     def fit_counted_numeric(self, frame, counts):
         """Fit a table of finite numeric rows with positive integral occurrence counts.
 
@@ -1417,12 +1529,24 @@ class ConceptModel:
             shares = self._level_memberships(rows) if widths else [self.assignments(rows)]
             return shares, targets
 
+        identity_columns = self._identity_columns(label) if hierarchical else []
+        identity_parts = [[] for _ in identity_columns]
         held = [encode(rows, targets) for rows, targets in validation] if progress is not None else []
         done, reported = 0, 0
         for rows, targets in chunks:
             if not len(rows):
                 continue
             shares, targets = encode(rows, targets)
+            if identity_columns:
+                cells = self._identity_cells(rows, identity_columns)
+                for part, cell in zip(identity_parts, cells):
+                    keys = cell * len(categories) + targets
+                    keys = keys[cell >= 0]
+                    if len(keys):
+                        uniq, seen = np.unique(keys, return_counts=True)
+                        part.append((uniq, seen.astype(np.float64)))
+                        if len(part) >= 64:                   # consolidate: memory stays bounded while reading
+                            part[:] = [self._merged_counts(part)]
             order = np.argsort(targets, kind='stable')
             values, starts = np.unique(targets[order], return_index=True)
             for part, t in zip(counts, shares):
@@ -1486,6 +1610,10 @@ class ConceptModel:
         head['kappa'] = kappa
         head['semantic_weight'] = weight
         head['probability'] = self._head_read(head)
+        if identity_columns:                              # the reading also follows the identity hierarchy
+            held_rows = [(self._identity_cells(rows, identity_columns), np.asarray(targets, np.int64))
+                         for rows, targets in validation] if len(validation) and hasattr(validation[0][0], 'columns') else []
+            head['identity'] = self._identity_head(identity_parts, identity_columns, len(categories), prior, held_rows)
         if not hasattr(self, 'observed_targets'):
             self.observed_targets = {}
         self.observed_targets[label] = head
@@ -1615,7 +1743,12 @@ class ConceptModel:
             probability = t @ np.exp(log_p[:, self.encoder.block(label)])
             categories = self.encoder.categories[label]
         else:
-            probability = t @ head['probability']
+            identity = head.get('identity')
+            if identity is not None:
+                cells = self._identity_cells(observed, identity['columns'])
+                probability = self._identity_read(identity, cells, float(identity['kappa']))
+            else:
+                probability = t @ head['probability']
             categories = head['categories']
         reading = getattr(self, 'category_regions', {}).get(label)
         if reading is not None:
