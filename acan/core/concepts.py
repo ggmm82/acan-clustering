@@ -878,6 +878,22 @@ class ConceptModel:
             self.rows = 0
         held = None if calibration is None else self.encoder.transform(calibration)
         held_outcome = None if calibration_outcome is None else np.asarray(calibration_outcome, np.int64)
+        # A categorical target column of the table is the outcome: the same counts during the read and
+        # the same review decide the resolution, whether the target arrives with the rows (the text) or
+        # as a label of the table.
+        label, categories = None, (int(outcome) if outcome else None)
+        if categories is None and len(self.labels) == 1 and self.labels[0] in getattr(self.encoder, 'categorical', ()):
+            label = self.labels[0]
+            categories = len(self.encoder.categories[label])
+
+        def outcome_of(frame):
+            if categories is None or label is None or not hasattr(frame, 'columns') or label not in frame:
+                return None
+            index = {value: i for i, value in enumerate(self.encoder.categories[label])}
+            return frame[label].map(lambda v: index.get(str(v), -1) if pd.notna(v) else -1).to_numpy(np.int64)
+
+        if held_outcome is None and label is not None and calibration is not None:
+            held_outcome = outcome_of(calibration)
         cap = max(int(self.refine_rows), 2)
         learned = int(getattr(self, 'rows_learned', 0) or 0)
 
@@ -891,6 +907,8 @@ class ConceptModel:
                 room = count - seen
                 piece = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
                 parts.append(piece)
+                if values is None:
+                    values = outcome_of(piece)
                 if values is not None:
                     outcomes.append(np.asarray(values, np.int64)[:room])
                 seen += len(piece)
@@ -901,12 +919,14 @@ class ConceptModel:
             return table, (np.concatenate(outcomes) if outcomes and len(outcomes) == len(parts) else None)
 
         def learn_rows(base_rows, base_outcome):
-            target = (base_outcome, int(outcome)) if outcome and base_outcome is not None else None
+            target = (base_outcome, categories) if categories and base_outcome is not None else None
             self._learn(self.encoder.transform(base_rows), progress, target=target)
 
         reviewed, saved = int(rows), int(rows)
         for part in chunks(rows):                                 # every row after the first ones
             frame, values = unpack(part)
+            if values is None:
+                values = outcome_of(frame)
             rows += len(frame)
             self.rows = rows
             if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):

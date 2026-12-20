@@ -101,6 +101,22 @@ class ChunkedFitTest(unittest.TestCase):
         self.assertEqual(again.concepts, model.concepts)
         np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])
 
+    def test_a_categorical_label_is_the_outcome_also_for_a_table_read_in_chunks(self):
+        frame = self.frame.assign(kind=np.where(self.frame["a"].to_numpy() > 2., "b", "a"))
+        cal = self.calibration.assign(kind=np.where(self.calibration["a"].to_numpy() > 2., "b", "a"))
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+
+        def read(skip=0):
+            return iter([frame.iloc[s:s + 40] for s in range(max(int(skip or 0), 0), len(frame), 40)])
+
+        model.fit_chunks(read, ["kind"], calibration=cal, review_rows=80)
+        self.assertIsNotNone(model.outcome)                    # the label is counted as the rows are read
+        self.assertEqual(model.outcome["categories"], 2)
+        self.assertEqual(int(model.outcome["counts"][-1].sum()), len(frame) - model.rows_learned)
+        self.assertIsInstance(model.candidates, list)
+        self.assertIsNone(ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+                          .fit_chunks(read, [], calibration=cal).outcome)    # no target: nothing to count
+
     def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
         frame = self.frame.iloc[:160].reset_index(drop=True)
         def read(limit):
