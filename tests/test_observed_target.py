@@ -166,3 +166,49 @@ class ChunkedFitTest(unittest.TestCase):
         np.testing.assert_allclose(model.cross[:, 0, 0], model.statistics["Q"][:, 0], rtol=1e-8)
         data = model.encoder.transform(self.frame)
         self.assertTrue(np.isfinite(model._route(model.statistics, data, model.train_weights)[0]).all())
+
+
+class OutcomeLevelTest(unittest.TestCase):
+    """With an outcome the graph is judged by it: the working level is the one that reads the outcome best."""
+
+    @staticmethod
+    def table(seed=0, rows=400, constant=False):
+        rng = np.random.default_rng(seed)
+        x = rng.normal(0., 1., rows)
+        frame = pd.DataFrame({"x": x, "z": rng.normal(0., 1., rows)})
+        values = np.zeros(rows, int) if constant else (x > 0).astype(int)
+        return frame, values
+
+    @staticmethod
+    def read(frame, values, size=200, pairs=True):
+        if pairs:
+            return lambda skip=0: iter([(frame.iloc[s:s+size], values[s:s+size])
+                                        for s in range(max(int(skip or 0), 0), len(frame), size)])
+        return lambda skip=0: iter([frame.iloc[s:s+size]
+                                    for s in range(max(int(skip or 0), 0), len(frame), size)])
+
+    @staticmethod
+    def purity(model, frame, values):
+        owner = model._route(model.statistics, model.encoder.transform(frame), model.train_weights)[0].argmax(1)
+        votes = np.zeros((int(owner.max()) + 1, 2))
+        np.add.at(votes, (owner, values), 1.)
+        return float((votes.argmax(1)[owner] == values).mean())
+
+    def test_the_working_level_reads_the_outcome_the_model_predicts(self):
+        frame, values = self.table()
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(self.read(frame, values), outcome=2)
+        self.assertGreater(self.purity(model, frame, values), 0.85)
+        plain = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        plain.fit_chunks(self.read(frame, values, pairs=False))  # the completion of the features does not see the outcome
+        self.assertLess(self.purity(plain, frame, values), 0.8)
+        sizes = [int(len(level["mass"])) for level in model.levels]
+        self.assertGreaterEqual(len(sizes), 3)
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertGreater(sizes[-1], 4*sizes[0])              # the levels are spread, not steps of one concept
+
+    def test_a_constant_outcome_asks_for_no_concepts(self):
+        frame, values = self.table(constant=True)
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(self.read(frame, values), outcome=2)
+        self.assertEqual(int(len(model.statistics["C"])), 1)

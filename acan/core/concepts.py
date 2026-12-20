@@ -120,6 +120,7 @@ class ConceptModel:
     growth_trials = 24                                          # divisions judged per block
     calibration_rows = 6144                                     # held-out rows that judge a proposed structure
     calibration_pool = 16384                                    # held-out rows a cut on one name is judged on
+    target_classes = 512                                        # outcome values the levels are judged on, plus one for the tail
 
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
                  judged_rows=2000, merge_fraction=.05, em_steps=3, restarts=1, restart_rows=5000,
@@ -774,7 +775,7 @@ class ConceptModel:
         return self
 
     def fit_chunks(self, read, labels=(), encoder=None, progress=None, resume=None, checkpoint=None,
-                   checkpoint_rows=0, calibration=None, review_rows=0):
+                   checkpoint_rows=0, calibration=None, review_rows=0, outcome=None):
         """Learn from a table too large to hold, reading the rows as they come.
 
         Two passes. The first counts the scale of the attributes. The second reads the rows once,
@@ -785,11 +786,17 @@ class ConceptModel:
         working level (sums over every row read) and every ``review_rows`` rows the most redundant
         pair of concepts may be united when the held-out rows of ``calibration`` read no worse
         than before by more than a tenth of their paired standard error. Nothing is drawn at
-        random. ``checkpoint(phase, state)`` saves what is needed to go on after the scale
-        (``scale``) and the graph with its sums (``learn``, and in the read every
-        ``checkpoint_rows`` rows); ``resume`` is the last such state: the passes it names are not
-        run again.
+        random. ``outcome`` is how many values the outcome of a row takes when the reader gives
+        it with the row (``(frame, values)`` pairs): the levels the graph keeps are then judged by
+        the outcome itself, not by how well the features read each other, and the working level
+        is the one that reads the outcome best. ``checkpoint(phase, state)`` saves what is needed
+        to go on after the scale (``scale``) and the graph with its sums (``learn``, and in the
+        read every ``checkpoint_rows`` rows); ``resume`` is the last such state: the passes it
+        names are not run again.
         """
+        def unpack(part):                                        # a row and its outcome, when the reader gives it
+            return part if isinstance(part, tuple) and len(part) == 2 else (part, None)
+
         def chunks(skip=0):
             try:
                 frames = read(skip)
@@ -798,14 +805,19 @@ class ConceptModel:
 
                 def after():
                     nonlocal left
-                    for frame in frames:
+                    for part in frames:
+                        frame, values = unpack(part)
                         if left >= len(frame):
                             left -= len(frame)
                             continue
                         if left:
-                            frame = frame.iloc[left:] if hasattr(frame, 'iloc') else frame[left:]
+                            if hasattr(frame, 'iloc'):
+                                frame = frame.iloc[left:]
+                            else:
+                                frame = frame[left:]
+                            values = None if values is None else np.asarray(values, np.int64)[left:]
                             left = 0
-                        yield frame
+                        yield frame if values is None else (frame, values)
 
                 return after()
             return frames
@@ -825,7 +837,8 @@ class ConceptModel:
             count = bar = square = None
             seen = {}
             self.rows = 0
-            for frame in chunks(0):                                # the scale of the attributes
+            for part in chunks(0):                                # the scale of the attributes
+                frame, _ = unpack(part)
                 self.rows += len(frame)
                 if base is not None:
                     if count is None:
@@ -869,29 +882,38 @@ class ConceptModel:
 
         def prefix(count):
             # the first ``count`` rows of the table, read from the top: the rows the graph learns on
-            parts, seen = [], 0
-            for frame in chunks(0):
+            parts, outcomes, seen = [], [], 0
+            for part in chunks(0):
+                frame, values = unpack(part)
                 if seen >= count or not len(frame):
                     break
                 room = count - seen
-                part = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
-                parts.append(part)
-                seen += len(part)
+                piece = frame.iloc[:room] if hasattr(frame, 'iloc') else frame[:room]
+                parts.append(piece)
+                if values is not None:
+                    outcomes.append(np.asarray(values, np.int64)[:room])
+                seen += len(piece)
             if not parts:
-                return None
-            if len(parts) == 1:
-                return parts[0]
-            return pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0)
+                return None, None
+            table = parts[0] if len(parts) == 1 else (
+                pd.concat(parts, ignore_index=True) if hasattr(parts[0], 'iloc') else np.concatenate(parts, axis=0))
+            return table, (np.concatenate(outcomes) if outcomes and len(outcomes) == len(parts) else None)
 
         reviewed, saved = int(rows), int(rows)
-        for frame in chunks(rows):                                 # every row after the first ones
+
+        def learn_rows(base_rows, base_outcome):
+            target = (base_outcome, int(outcome)) if outcome and base_outcome is not None else None
+            self._learn(self.encoder.transform(base_rows), progress, target=target)   # the fit of these rows
+
+        for part in chunks(rows):                                 # every row after the first ones
+            frame, _ = unpack(part)
             rows += len(frame)
             self.rows = rows
             if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
                 upto = min(rows, cap)
-                base_rows = prefix(upto)
+                base_rows, base_outcome = prefix(upto)
                 if base_rows is not None:
-                    self._learn(self.encoder.transform(base_rows), progress)   # the fit of these rows
+                    learn_rows(base_rows, base_outcome)
                     learned = self.rows_learned = len(base_rows)
                 extra = int(rows-upto)                             # rows of this chunk past the cap
                 if extra > 0:
@@ -908,9 +930,9 @@ class ConceptModel:
                 saved = rows
                 checkpoint('learn', self._state())
         if learned < cap and rows > learned:                       # all rows read: the graph learns on them
-            base_rows = prefix(int(rows))
+            base_rows, base_outcome = prefix(int(rows))
             if base_rows is not None:
-                self._learn(self.encoder.transform(base_rows), progress)
+                learn_rows(base_rows, base_outcome)
                 learned = self.rows_learned = len(base_rows)
         self.rows = rows
         if checkpoint is not None:
@@ -1009,7 +1031,93 @@ class ConceptModel:
             self.cross = cross
         self.levels[-1]['statistics'] = self.statistics
 
-    def _learn(self, base, progress=None, specific=None):
+    @staticmethod
+    def _ladder(start, stop, slots):
+        """Positions of the intermediate levels: equally spaced in the log of the concepts."""
+        if slots < 1 or start < 1 or stop <= start:
+            return []
+        ratio = (float(stop)/float(start))**(1./(slots+1))
+        return [start*ratio**(j+1) for j in range(slots)]
+
+    def _target_nll(self, steps, data, weights, judged, target):
+        """How each candidate level of the path reads the outcome of the judged rows.
+
+        The outcome is counted on every other row of the block and read as the head will read it
+        (``categorical_reading`` toward the frequency of the block, the smoothing chosen on the same
+        rows), so the level the target prefers does not depend on the table alone. The outcome is
+        read on its ``target_classes`` most frequent values and on one class for the rest: a block of
+        rows cannot count thirty thousand values inside every concept, and the tail would reward
+        only the concepts that smooth the hardest. Returns the steps with the per-row NLL of the
+        judged rows.
+        """
+        values, categories = np.asarray(target[0], np.int64), int(target[1])
+        known = (values >= 0) & (values < categories)            # an outcome out of range is unknown
+        judged = np.asarray(judged, np.int64)
+        judged = judged[known[judged]] if len(judged) else judged
+        if len(judged) < 2 or not len(values):
+            return []
+        kept = known.copy()
+        kept[judged] = False
+        if int(kept.sum()) < 2:
+            return []
+        frequency = np.bincount(values[kept], minlength=categories).astype(np.float64)+1.
+        limit = int(min(categories, self.target_classes))
+        if limit < categories:                                   # the frequent outcomes apart, one class for the tail
+            top = np.sort(np.argsort(-frequency, kind='stable')[:limit])
+            code = np.full(categories, limit, np.int64)
+            code[top] = np.arange(limit)
+            values, categories = code[values], limit+1
+            frequency = np.bincount(values[kept], minlength=categories).astype(np.float64)+1.
+        prior = frequency/frequency.sum()
+        out, seen = [], set()
+        for step in steps:
+            if not np.isfinite(step.get('score', -np.inf)) or id(step['statistics']) in seen:
+                continue
+            seen.add(id(step['statistics']))
+            k = len(step['statistics']['C'])
+            owner = self._route(step['statistics'], data, weights)[0].argmax(1)
+            table = np.zeros((k, categories), np.float32)
+            np.add.at(table, (owner[kept], values[kept]), 1.)
+            mass = table.sum(1).astype(np.float64)
+            distinct = np.maximum((table > 0).sum(1), 1).astype(np.float64)
+            mine = owner[judged]
+            follow = table[mine, values[judged]].astype(np.float64)
+            target_prior = prior[values[judged]]
+            best = None
+            for kappa in (1/32, 1/8, 1/2, 2.):
+                weight = kappa*distinct[mine]
+                read = (follow+weight*target_prior)/np.maximum(mass[mine]+weight, 1e-12)
+                nll = -np.log(np.maximum(read, 1e-300))
+                if best is None or nll.mean() < best.mean():
+                    best = nll
+            out.append((step, best))
+        return out
+
+    def _target_working(self, steps, data, weights, judged, target):
+        """The working level the target prefers: the fewest concepts that read the judged rows as well as the best.
+
+        The outcome decides only when the block can count it inside the concepts: an outcome of many
+        values is read no better than its frequency by any level of a small block (the concepts that
+        smooth the hardest would win), so the resolution stays with the completion of the table.
+        """
+        values, categories = np.asarray(target[0], np.int64), int(target[1])
+        rows = int(np.sum((values >= 0) & (values < categories)))
+        if min(categories, self.target_classes)+1 > max(64, rows//64):
+            return None
+        readings = self._target_nll(steps, data, weights, judged, target)
+        if not readings:
+            return None
+        best = min(readings, key=lambda item: float(item[1].mean()))
+        follow = []
+        for step, nll in readings:
+            gap = nll-best[1]
+            error = float(gap.std(ddof=1)/np.sqrt(max(len(gap)-1, 1))) if len(gap) > 1 else 0.
+            if float(gap.mean()) <= error+1e-9:
+                follow.append((step, nll))
+        chosen = min(follow, key=lambda item: (item[0]['k'], float(item[1].mean())))
+        return chosen[0]
+
+    def _learn(self, base, progress=None, specific=None, target=None):
         n = len(base[0])
         self.kappa, self.distinct = self.kappa0, self.distinct0  # the search runs on the model's own settings
         self._roots(base)
@@ -1017,6 +1125,12 @@ class ConceptModel:
         weights = self.train_weights = self._weights(float(max(features, 1)))   # targets weigh as much as all features
         rng = np.random.default_rng(self.seed)
         judged = np.sort(rng.choice(n, min(n, self.judged_rows), replace=False))
+        # The outcome is read on at most half of the rows, counted on the others: a judgement with no
+        # rows left to count on would read nothing. Without an outcome nothing is drawn: the table
+        # follows the same random numbers as before.
+        trial = judged
+        if target is not None and len(judged) > n//2:
+            trial = np.sort(rng.choice(n, max(n//2, 1), replace=False))
         root = base
 
         # Level 1: the general concepts of the whole table, on the scale of the root.
@@ -1034,16 +1148,25 @@ class ConceptModel:
             local = self._context(first['statistics'], root, self._weights(0.))
             # Behaviours shared by several general concepts are few by nature: the search starts from few.
             particular = self._path(local, weights, judged, rng, restarts=1, start=self.shared_start)
-        # Working level: the most general step that reads unseen rows as well as the best one.
+        # Working level: the most general step that reads unseen rows as well as the best one. With an
+        # outcome the steps are read by the outcome itself: the features describe the context, and what
+        # the model is for is the outcome, so how well they read each other is not the question asked.
         every = general+particular
         best = max(every, key=lambda step: step['score'])
         # Ties are ties: rounding must not make a finer level look better than a general one.
         # Most general: fewest nodes in the graph. A level seen through the general concepts needs them too.
         nodes = lambda step: step['k']+(first['k'] if step['data'] is not root else 0)
-        working = min((step for step in every if step['score'] >= best['score']-best['error']-1e-9),
-                      key=lambda step: (nodes(step), -step['score']))
+        preferred = self._target_working(general, root, weights, trial, target) if target is not None else None
+        if preferred is not None:
+            working = preferred                                  # the outcome decides, not the completion of the table
+        else:
+            working = min((step for step in every if step['score'] >= best['score']-best['error']-1e-9),
+                          key=lambda step: (nodes(step), -step['score']))
         local_work = any(step is working for step in particular)
         data, pool = (local, particular) if local_work else (root, general)
+        # With an outcome the intermediate levels are equally spaced in the log of the concepts: the level
+        # budget goes where the concepts are far apart, not on the first steps above the general ones.
+        positions = self._ladder(first['k'], working['k'], self.max_levels-2) if target is not None else []
         # Levels between the general concepts and the working level: each is the cut that
         # maximizes the pair criterion against the level above.
         # Seen through the general concepts a level may well have fewer concepts than they are:
@@ -1065,19 +1188,25 @@ class ConceptModel:
             for step in between:
                 membership = self._hard(self._route(step['statistics'], data, weights)[0])
                 step['pair_criterion'] = self.pair_criterion(self._statistics(membership, against))
-            following = self._most_general(between)
-            # What a level adds is measured in units of what the general concepts add:
-            # within the tolerance of ties, there is no further level.
-            if following['pair_criterion'] <= TIE*max(first['pair_criterion'], 0)+1e-9:
-                break
-            # The pair criterion cannot stop by itself: a level is kept only if, as a description
-            # of the table, it reads unseen rows better than the level above.
-            for step in (current, following):
-                if 'structure' not in step:
-                    step['structure'] = self._score(step['statistics'], step['data'], weights, judged, structure=True)
-            gain = following['structure']-current['structure']
-            if gain.mean() <= gain.std()/np.sqrt(len(gain))+1e-9:
-                break
+            if positions:
+                # The outcome decided the working level: the levels between fill the log interval,
+                # they are not judged again by the completion of the features.
+                aim = positions[min(len(levels)-1, len(positions)-1)]
+                following = min(between, key=lambda step: (abs(float(np.log(max(step['k'], 1)/aim))), step['k']))
+            else:
+                following = self._most_general(between)
+                # What a level adds is measured in units of what the general concepts add:
+                # within the tolerance of ties, there is no further level.
+                if following['pair_criterion'] <= TIE*max(first['pair_criterion'], 0)+1e-9:
+                    break
+                # The pair criterion cannot stop by itself: a level is kept only if, as a description
+                # of the table, it reads unseen rows better than the level above.
+                for step in (current, following):
+                    if 'structure' not in step:
+                        step['structure'] = self._score(step['statistics'], step['data'], weights, judged, structure=True)
+                gain = following['structure']-current['structure']
+                if gain.mean() <= gain.std()/np.sqrt(len(gain))+1e-9:
+                    break
             levels.append(following)
             current = following
         self.statistics = self._em(working['statistics'], data, weights, 20)
@@ -1092,6 +1221,8 @@ class ConceptModel:
             if self.pair_criterion(self._statistics(final, against), within=True) > TIE:
                 break
             if not self.labels:
+                if preferred is not None:                        # the outcome chose this level: it stays
+                    break
                 working = levels.pop()
                 data = working['data']
                 self.statistics = self._em(working['statistics'], data, weights, 20)

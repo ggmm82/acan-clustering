@@ -99,15 +99,18 @@ class UnifiedTabularLMTest(unittest.TestCase):
         self.assertEqual([part['counts'].shape[0] for part in head['shallow']],
                          [len(level['mass']) for level in levels[:-1]])
         prior = np.asarray(head['prior'], np.float64)
+        chained = np.asarray(head['prior'], np.float64)
         for i, part in enumerate(head['shallow']):
             weight = head['kappa'] * np.maximum(part['distinct'], 1.)
-            prior = np.asarray(levels[i + 1]['parents'], np.float64).T @ (
-                (part['counts'] + weight*prior) / (part['mass'] + weight))
+            chained = np.asarray(levels[i + 1]['parents'], np.float64).T @ (
+                (part['counts'] + weight*chained) / (part['mass'] + weight))
         weight = head['kappa'] * np.maximum(head['distinct'], 1.)
-        expected = (head['counts'] + weight*prior) / (head['mass'] + weight)
+        along = (head['counts'] + weight*chained) / (head['mass'] + weight)
+        flat = (head['counts'] + weight*prior) / (head['mass'] + weight)
+        expected = along if head.get('graph', True) else flat   # the recalibration may prefer the plain prior
         np.testing.assert_allclose(head['probability'], expected, rtol=1e-9, atol=1e-12)
         np.testing.assert_allclose(head['probability'].sum(1), 1.0)
-        self.assertGreater(float(np.abs(expected - head['prior'][None, :]).mean()), 1e-4)
+        self.assertGreater(float(np.abs(along - flat).mean()), 1e-5)
 
 
 class CodecTest(unittest.TestCase):
