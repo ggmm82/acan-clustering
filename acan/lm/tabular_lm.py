@@ -120,7 +120,10 @@ class TabularNextTokenModel:
             return max(1, min(int(self.embeddings.shape[1]), max(self.vocabulary - 1, 1)))
         req = max(4, int(self.embed_dim))
         if self.auto_dim:
-            return max(4, min(self.vocabulary - 1, max(16, min(req, 32))))
+            # the rank asked for is honoured up to a quarter of a thousand: the semantic space has
+            # to separate the vocabulary, and thirty-two directions for thirty-two thousand tokens
+            # cannot (a token's identity went lost and the graph could not read the last one).
+            return max(4, min(self.vocabulary - 1, max(16, min(req, 256))))
         return max(4, min(req, max(self.vocabulary - 1, 4)))
 
     @staticmethod
@@ -181,7 +184,7 @@ class TabularNextTokenModel:
             sample = sample[:2_000_000]
         sample = sample[(sample >= 0) & (sample < self.vocabulary)]
         L = self._target_width()
-        d_ctx = min(L, max(8, min(16, L // 2 if L >= 24 else L)))
+        d_ctx = min(L, max(8, min(64, L // 2 if L >= 24 else L)))
         if self.embeddings is not None:
             counts = np.bincount(sample, minlength=self.vocabulary).astype(np.float64) if len(sample) else np.zeros(self.vocabulary)
             pi = (counts + 0.5) / max(float(counts.sum()) + 0.5 * self.vocabulary, 1.0)
