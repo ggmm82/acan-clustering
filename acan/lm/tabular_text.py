@@ -343,14 +343,22 @@ class MultiViewTabularEncoder:
     def identity_values(self, tokens):
         """Bucket label of the standing token in each identity column.
 
-        A hash signature of the token a row stands after: the graph cuts by those values with its
-        own criterion, so a concept can isolate a token and read its followers, which the smoothed
-        embeddings of the last token cannot.
+        A mixed hash of the token a row stands after (splitmix64, one salt per column): the four
+        labels together name the token among sixty-four to the fourth, and each label alone is close
+        to a random half of the vocabulary. A linear map would not do: ``(token * s) % 64`` only ever
+        reads the token modulo 64 and every column would name the same six bits.
         """
-        codes = np.asarray(tokens, np.int64).reshape(-1)
+        codes = np.asarray(tokens, np.uint64).reshape(-1)
+        mask = np.uint64(0xFFFFFFFFFFFFFFFF)
         out = np.empty((len(codes), len(self.IDENTITY_NAMES)), np.int64)
         for i in range(len(self.IDENTITY_NAMES)):
-            out[:, i] = (codes * (1000003 + 1006 * i) + 7 * (i + 1)) % self.IDENTITY_BUCKETS
+            salt = np.uint64((0x9E3779B97F4A7C15 + 0x51ED270B * i) & 0xFFFFFFFFFFFFFFFF)
+            x = (codes + salt) & mask
+            x = ((x + np.uint64(0x9E3779B97F4A7C15)) * np.uint64(0xBF58476D1CE4E5B9)) & mask
+            x = ((x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)) & mask
+            x = ((x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)) & mask
+            x = x ^ (x >> np.uint64(31))
+            out[:, i] = (x % np.uint64(self.IDENTITY_BUCKETS)).astype(np.int64)
         return out
 
     @property
