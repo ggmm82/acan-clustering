@@ -226,6 +226,9 @@ class MultiViewTabularEncoder:
     right end of every row. ``features_document`` and ``step`` match causally at every position.
     """
 
+    IDENTITY_NAMES = ('id_a', 'id_b', 'id_c', 'id_d')   # hash signature of the standing token
+    IDENTITY_BUCKETS = 64                               # buckets per identity column
+
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
                  ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
                  segments=32, profile_embeddings=None, phase=True):
@@ -326,6 +329,7 @@ class MultiViewTabularEncoder:
         if self.episodic:
             names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
             names.append('episodic_support')
+        names += list(self.IDENTITY_NAMES)
         return names
 
     @property
@@ -333,7 +337,29 @@ class MultiViewTabularEncoder:
         width = self.immediate_width + len(self.ema_horizons) * self.context_dim + self.context_dim + 1
         width += 2 if self.phase else 0
         width += self.profile_dim if self.profile else 0
-        return width + self.target_dim + 1 if self.episodic else width
+        width = width + self.target_dim + 1 if self.episodic else width
+        return width + len(self.IDENTITY_NAMES)
+
+    def identity_values(self, tokens):
+        """Bucket label of the standing token in each identity column.
+
+        A mixed hash of the token a row stands after (splitmix64, one salt per column): the four
+        labels together name the token among sixty-four to the fourth, and each label alone is close
+        to a random half of the vocabulary. A linear map would not do: ``(token * s) % 64`` only ever
+        reads the token modulo 64 and every column would name the same six bits.
+        """
+        codes = np.asarray(tokens, np.uint64).reshape(-1)
+        mask = np.uint64(0xFFFFFFFFFFFFFFFF)
+        out = np.empty((len(codes), len(self.IDENTITY_NAMES)), np.int64)
+        for i in range(len(self.IDENTITY_NAMES)):
+            salt = np.uint64((0x9E3779B97F4A7C15 + 0x51ED270B * i) & 0xFFFFFFFFFFFFFFFF)
+            x = (codes + salt) & mask
+            x = ((x + np.uint64(0x9E3779B97F4A7C15)) * np.uint64(0xBF58476D1CE4E5B9)) & mask
+            x = ((x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)) & mask
+            x = ((x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)) & mask
+            x = x ^ (x >> np.uint64(31))
+            out[:, i] = (x % np.uint64(self.IDENTITY_BUCKETS)).astype(np.int64)
+        return out
 
     @property
     def view_slices(self):
