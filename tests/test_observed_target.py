@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from acan.concept_algebra import categorical_reading
-from acan.core.concepts import ConceptModel
+from acan.core.concepts import ConceptModel, Encoder
 
 
 class ObservedTargetTests(unittest.TestCase):
@@ -59,112 +59,156 @@ class ObservedTargetTests(unittest.TestCase):
         np.testing.assert_allclose(graph.predict_proba(frame.assign(key=keys), "target")[0], prior)
 
 
-class OnlineGrowthTests(unittest.TestCase):
-    """Online growth: the working level may add, divide and unite concepts after ``fit``."""
+class ChunkedFitTest(unittest.TestCase):
+    """The fit reads the table in chunks as it comes: same model as the fit, sums of every row."""
 
-    def test_a_split_conserves_the_sums_and_the_head_follows_the_concepts(self):
+    def setUp(self):
         rng = np.random.default_rng(0)
-        x = pd.DataFrame(rng.normal(size=(160, 3)), columns=list("abc"))
-        y = (x["a"].to_numpy() > 0).astype(int)
-        graph = ConceptModel(max_concepts=24, covariance=False, seed=0).fit(x)
-        graph.fit_observed_target("target", ["no", "si"], [(x, y)], [(x, y)])
-        head = graph.observed_targets["target"]
-        s = graph.statistics
-        split = ConceptModel._split_statistics(s, 0, .4, np.zeros(3))
-        for key in ("C", "Cm", "U", "Q", "PV", "PP", "PG"):
-            np.testing.assert_allclose(split[key][0] + split[key][-1], s[key][0])
-        self.assertEqual(len(split["C"]), len(s["C"]) + 1)
-        merged = ConceptModel._merge_statistics(s, 0, 1)
-        np.testing.assert_allclose(merged["C"][0], s["C"][0] + s["C"][1])
-        self.assertEqual(len(merged["C"]), len(s["C"]) - 1)
-        total = float(head["counts"].sum())
-        rows = len(s["C"])
-        graph._head_split(0, .4)
-        graph._head_append(1)
-        self.assertEqual(head["counts"].shape[0], rows + 2)
-        self.assertAlmostEqual(float(head["counts"].sum()), total)
-        np.testing.assert_allclose(head["probability"].sum(1), 1.0)
-        graph._head_merge(1, 0)
-        self.assertEqual(head["counts"].shape[0], rows + 1)
-        self.assertAlmostEqual(float(head["counts"].sum()), total)
-        np.testing.assert_allclose(head["probability"].sum(1), 1.0)
-        self.assertTrue(np.all(head["counts"] >= 0))
-
-    def test_additive_step_keeps_every_row_read(self):
-        rng = np.random.default_rng(2)
-        x = pd.DataFrame(rng.normal(size=(120, 2)), columns=["a", "b"])
-        block = pd.DataFrame(rng.normal(loc=3., size=(40, 2)), columns=["a", "b"])
-        graph = ConceptModel(max_concepts=8, covariance=False, seed=0).fit(x)
-        before = graph.statistics
-        seen = graph._seen(graph.encoder.transform(block))[0]
-        graph.partial_fit(block, step=None)
-        after = graph.statistics
-        self.assertEqual(len(after["C"]), len(before["C"]))
-        np.testing.assert_allclose(after["C"].sum(), before["C"].sum() + len(block), rtol=1e-9)
-        np.testing.assert_allclose(after["U"].sum(0) - before["U"].sum(0), seen[0].sum(0), rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(after["Q"].sum(0) - before["Q"].sum(0), (seen[0] ** 2).sum(0), rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(after["Cm"].sum(0) - before["Cm"].sum(0), seen[1].sum(0), rtol=1e-9, atol=1e-9)
-        graph.partial_fit(block, step=.5)
-        self.assertAlmostEqual(float(graph.statistics["C"].sum()),
-                               .5 * float(after["C"].sum()) + .5 * len(block), places=6)
-
-    def test_growth_is_judged_on_the_target_values_when_given(self):
-        rng = np.random.default_rng(3)
         centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
+        self.frame = pd.DataFrame(np.vstack([rng.normal(scale=.5, size=(120, 2)) + c for c in centres]),
+                                  columns=["a", "b"])
+        self.calibration = pd.DataFrame(np.vstack([rng.normal(scale=.5, size=(30, 2)) + c for c in centres]),
+                                        columns=["a", "b"])
 
-        def rows(n, c):
-            return rng.normal(scale=.4, size=(n, 2)) + centres[c]
+    def read(self, size):
+        return lambda skip=0: iter([self.frame.iloc[s:s+size]
+                                    for s in range(max(int(skip or 0), 0), len(self.frame), size)])
 
-        frame = pd.DataFrame(np.vstack([rows(150, 0), rows(150, 1)]), columns=["a", "b"])
-        labels = np.concatenate([np.zeros(150, int), np.ones(150, int)])
-        calibration = pd.DataFrame(np.vstack([rows(60, 0), rows(60, 1), rows(120, 2)]), columns=["a", "b"])
-        expected = np.concatenate([np.zeros(60, int), np.ones(60, int), np.full(120, 2)])
-        block = pd.DataFrame(rows(100, 2), columns=["a", "b"])
-        graph = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
-        graph.fit_observed_target("t", ["a", "b", "c"], [(frame, labels)], [(frame, labels)])
-        before = len(graph.statistics["C"])
-        graph.partial_fit(block, step=None, calibration=calibration, judged=("t", expected))
-        head = graph.observed_targets["t"]
-        self.assertEqual(len(head["counts"]), len(graph.statistics["C"]))
-        self.assertEqual(head["probability"].shape[0], len(graph.statistics["C"]))
-        self.assertTrue(np.isfinite(head["probability"]).all())
-        self.assertGreaterEqual(len(graph.statistics["C"]), before)
+    def test_the_chunked_fit_is_the_fit_on_the_same_rows(self):
+        whole = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(self.frame)
+        chunked = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=len(self.frame))
+        chunked.fit_chunks(self.read(90))                      # 90, 180, 360 righe: l'ultimo raddoppio e' tutto
+        self.assertEqual(chunked.rows, whole.rows)
+        self.assertEqual(chunked.concepts, whole.concepts)
+        np.testing.assert_allclose(chunked.statistics["C"], whole.statistics["C"])
+        np.testing.assert_allclose(chunked.statistics["U"], whole.statistics["U"])
+        np.testing.assert_allclose(chunked.levels[-1]["mass"], whole.levels[-1]["mass"])
 
-    def test_a_candidate_head_carries_the_counts_of_the_block(self):
-        rng = np.random.default_rng(4)
-        frame = pd.DataFrame(rng.normal(size=(80, 2)), columns=["a", "b"])
-        graph = ConceptModel(max_concepts=8, covariance=False, seed=0).fit(frame)
-        labels = np.tile([0, 1], 40)
-        graph.fit_observed_target("t", ["no", "si"], [(frame, labels)], [(frame, labels)])
-        head = graph.observed_targets["t"]
-        spiked = np.zeros(head["counts"].shape[1])
-        spiked[1] = 30.
-        split = ConceptModel._head_candidate(head, "split", 0, fraction=.5, extra=(spiked, spiked * 0.))
-        self.assertAlmostEqual(float(split["counts"][0, 1] - head["counts"][0, 1] * .5), 30.)
-        self.assertAlmostEqual(float(split["counts"][-1, 1] - head["counts"][0, 1] * .5), 0.)
-        born = ConceptModel._head_candidate(head, "append", extra=spiked)
-        self.assertEqual(born["counts"].shape[0], head["counts"].shape[0] + 1)
-        self.assertAlmostEqual(float(born["counts"][-1, 1]), 30.)
-        self.assertAlmostEqual(float(born["mass"][-1, 0]), 30.)
-        if head["counts"].shape[0] >= 2:
-            merged = ConceptModel._head_candidate(head, "merge", 0, 1)
-            self.assertEqual(merged["counts"].shape[0], head["counts"].shape[0] - 1)
+    def test_reading_on_adds_the_sums_of_every_row_and_resumes(self):
+        states = {}
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        model.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40,
+                         checkpoint=lambda phase, state: states.__setitem__(phase, state))
+        self.assertEqual({"scale", "learn"}, set(states))
+        self.assertEqual(model.rows, len(self.frame))
+        self.assertAlmostEqual(float(model.statistics["C"].sum()), len(self.frame), places=6)
+        self.assertEqual(len(model.statistics["C"]), model.levels[-1]["concepts"])
+        self.assertAlmostEqual(float(model.levels[-1]["mass"].sum()), 1.0, places=9)
+        self.assertAlmostEqual(float(model.levels[-1]["table"]["C"].sum()), len(self.frame), places=6)
+        again = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        again.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40, resume=states["learn"])
+        self.assertEqual(again.rows, model.rows)
+        self.assertEqual(again.concepts, model.concepts)
+        np.testing.assert_allclose(again.statistics["C"], model.statistics["C"])
 
-    def test_partial_fit_with_calibration_births_a_concept_for_a_new_group(self):
-        rng = np.random.default_rng(1)
-        centres = np.array([[0., 0.], [4., 0.], [0., -4.]])
+    def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
+        frame = self.frame.iloc[:160].reset_index(drop=True)
+        def read(limit):
+            return lambda skip=0: iter([frame.iloc[s:min(s+40, limit)]
+                                        for s in range(max(int(skip or 0), 0), limit, 40)])
+        states = {}
+        encoder = Encoder().fit(frame)                          # the scale of the whole table, as the fit does
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
+        model.fit_chunks(read(80), encoder=encoder,
+                         checkpoint=lambda phase, state: states.__setitem__(phase, state))
+        self.assertEqual(model.rows_learned, 80)
+        half = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(frame.iloc[:80], (), encoder=encoder)
+        self.assertEqual(model.concepts, half.concepts)
+        np.testing.assert_allclose(model.statistics["C"], half.statistics["C"])
+        model.fit_chunks(read(160), resume=states["learn"])
+        self.assertEqual(model.rows, 160)
+        self.assertEqual(model.rows_learned, 160)
+        same = ConceptModel(max_concepts=16, seed=0, covariance=False)
+        same.encoder = encoder
+        same.labels = []
+        same._learn(encoder.transform(frame), None)
+        self.assertEqual(model.concepts, same.concepts)
+        np.testing.assert_allclose(model.statistics["U"], same.statistics["U"])
+        np.testing.assert_allclose(model.levels[-1]["mass"], same.levels[-1]["mass"])
 
-        def rows(n, c):
-            return rng.normal(scale=.4, size=(n, 2)) + centres[c]
+    def test_a_union_keeps_the_parents_a_distribution_and_the_reading_normalised(self):
+        from unittest import mock
+        def table(n, seed=1):
+            rng = np.random.default_rng(seed)
+            group = rng.integers(0, 6, n)
+            frame = pd.DataFrame(rng.normal(0, 1, (n, 3)) + group[:, None]*3., columns=list("abc"))
+            frame["kind"] = pd.Series(np.where(rng.random(n) < .9, group % 4, rng.integers(0, 4, n))).map(lambda v: f"k{v}")
+            return frame
+        frame, cal = table(400), table(80, 2)
+        model = ConceptModel(max_concepts=32, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(lambda skip=0: iter([frame.iloc[s:s+100] for s in range(max(int(skip or 0), 0), 400, 100)]),
+                         ["kind"])
+        self.assertGreater(len(model.levels), 1)
+        if model.levels[-1].get("parents") is None:
+            self.skipTest("nessun genitore da unire")
+        before = np.asarray(model.levels[-1]["parents"], np.float64)
+        np.testing.assert_allclose(before.sum(0), 1.0, atol=1e-9)
+        k = len(model.statistics["C"])
+        with mock.patch.object(ConceptModel, "_paired_accepts", staticmethod(lambda gain, tolerance=1.: True)):
+            merged = model._review(model.encoder.transform(cal), model.train_weights)
+        self.assertTrue(merged)
+        parents = np.asarray(model.levels[-1]["parents"], np.float64)
+        self.assertEqual(parents.shape[1], k - 1)
+        np.testing.assert_allclose(parents.sum(0), 1.0, atol=1e-9)
+        rng = np.random.default_rng(5)
+        labels = [f"c{i}" for i in range(4)]
+        model.fit_observed_target("t", labels, [(frame, rng.integers(0, 4, len(frame)))],
+                                  [(cal, rng.integers(0, 4, len(cal)))], hierarchical=True)
+        head = model.observed_targets["t"]
+        self.assertEqual(np.asarray(head["counts"]).shape[0], k - 1)
+        np.testing.assert_allclose(model._head_read(head).sum(1), 1.0, atol=1e-9)
 
-        frame = pd.DataFrame(np.vstack([rows(150, 0), rows(150, 1)]), columns=["a", "b"])
-        calibration = pd.DataFrame(np.vstack([rows(60, 0), rows(60, 1), rows(120, 2)]), columns=["a", "b"])
-        block = pd.DataFrame(rows(100, 2), columns=["a", "b"])
-        graph = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
-        before = len(graph.statistics["C"])
-        graph.partial_fit(block, step=.05, calibration=calibration)
-        self.assertGreater(len(graph.statistics["C"]), before)
-        plain = ConceptModel(max_concepts=32, covariance=False, seed=0).fit(frame)
-        plain.partial_fit(block, step=.05)
-        self.assertEqual(len(plain.statistics["C"]), before)
+    def test_features_recognized_together_are_added_over_every_row(self):
+        model = ConceptModel(max_concepts=16, seed=0, covariance=True, refine_rows=160)
+        model.fit_chunks(self.read(40), calibration=self.calibration, review_rows=40)
+        self.assertIsNotNone(model.cross)
+        self.assertEqual(model.cross.shape[0], len(model.statistics["C"]))
+        np.testing.assert_allclose(model.cross[:, 0, 0], model.statistics["Q"][:, 0], rtol=1e-8)
+        data = model.encoder.transform(self.frame)
+        self.assertTrue(np.isfinite(model._route(model.statistics, data, model.train_weights)[0]).all())
 
+
+class OutcomeLevelTest(unittest.TestCase):
+    """With an outcome the graph is judged by it: the working level is the one that reads the outcome best."""
+
+    @staticmethod
+    def table(seed=0, rows=400, constant=False):
+        rng = np.random.default_rng(seed)
+        x = rng.normal(0., 1., rows)
+        frame = pd.DataFrame({"x": x, "z": rng.normal(0., 1., rows)})
+        values = np.zeros(rows, int) if constant else (x > 0).astype(int)
+        return frame, values
+
+    @staticmethod
+    def read(frame, values, size=200, pairs=True):
+        if pairs:
+            return lambda skip=0: iter([(frame.iloc[s:s+size], values[s:s+size])
+                                        for s in range(max(int(skip or 0), 0), len(frame), size)])
+        return lambda skip=0: iter([frame.iloc[s:s+size]
+                                    for s in range(max(int(skip or 0), 0), len(frame), size)])
+
+    @staticmethod
+    def purity(model, frame, values):
+        owner = model._route(model.statistics, model.encoder.transform(frame), model.train_weights)[0].argmax(1)
+        votes = np.zeros((int(owner.max()) + 1, 2))
+        np.add.at(votes, (owner, values), 1.)
+        return float((votes.argmax(1)[owner] == values).mean())
+
+    def test_the_working_level_reads_the_outcome_the_model_predicts(self):
+        frame, values = self.table()
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(self.read(frame, values), outcome=2)
+        self.assertGreater(self.purity(model, frame, values), 0.85)
+        plain = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        plain.fit_chunks(self.read(frame, values, pairs=False))  # the completion of the features does not see the outcome
+        self.assertLess(self.purity(plain, frame, values), 0.8)
+        sizes = [int(len(level["mass"])) for level in model.levels]
+        self.assertGreaterEqual(len(sizes), 3)
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertGreater(sizes[-1], 4*sizes[0])              # the levels are spread, not steps of one concept
+
+    def test_a_constant_outcome_asks_for_no_concepts(self):
+        frame, values = self.table(constant=True)
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=400)
+        model.fit_chunks(self.read(frame, values), outcome=2)
+        self.assertEqual(int(len(model.statistics["C"])), 1)

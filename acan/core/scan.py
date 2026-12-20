@@ -163,6 +163,35 @@ class Scan:
             self.pending = {key: value[blocks*self.bins:] for key, value in waiting.items()}
         return self
 
+    def save(self):
+        # The counter as plain arrays, to go on scanning from where it stopped.
+        out = {'rows': np.array(float(self.rows)), 'levels': np.array(len(self.counter))}
+        for level, node in enumerate(self.counter):
+            if node is not None:
+                for key, value in node.items():
+                    out[f'level{level}.{key}'] = np.asarray(value)
+        if self.pending is not None:
+            for key, value in self.pending.items():
+                out[f'pending.{key}'] = np.asarray(value)
+        return out
+
+    def load(self, state):
+        # The blocks saved by ``save``: the counter and the rows still filling no block.
+        self.counter = [None]*int(state.get('levels', 0))
+        self.pending = None
+        for name, value in state.items():
+            if name.startswith('level') and '.' in name:
+                head, key = name.split('.', 1)
+                level = int(head[len('level'):])
+                if self.counter[level] is None:
+                    self.counter[level] = {}
+                self.counter[level][key] = np.asarray(value)
+            elif name.startswith('pending.'):
+                self.pending = {} if self.pending is None else self.pending
+                self.pending[name.split('.', 1)[1]] = np.asarray(value)
+        self.rows = int(float(state.get('rows', 0)))
+        return self
+
     def concepts(self):
         """How many concepts the counter holds now."""
         return int(sum(len(node['C']) for node in self.counter if node is not None)+(len(self.pending['C']) if self.pending is not None else 0))
