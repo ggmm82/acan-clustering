@@ -387,7 +387,8 @@ class TabularNextTokenModel:
                 ready = (counted and counted.get('counts') and counted.get('categories') == self.vocabulary
                          and float(sum(float(np.asarray(c).sum()) for c in counted['counts'])) > 0)
                 if ready:
-                    model.fit_observed_target('y', categories, [], [held], hierarchical=True, precomputed=counted)
+                    model.finish_outcome('y', categories, [held],
+                                         embeddings=self.causal_encoder.target_embeddings)
                 else:
                     model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
                                               [held], hierarchical=True,
@@ -752,7 +753,8 @@ class TabularNextTokenModel:
         identity = head.get('identity')
         if identity is not None:                             # the nested levels of the categorical columns
             meta['identity'] = dict(columns=list(identity['columns']), kappa=float(identity['kappa']),
-                                    levels=int(len(identity['levels'])))
+                                    levels=int(len(identity['levels'])),
+                                    weight=float(identity.get('weight', 1.)))
             for i, level in enumerate(identity['levels']):
                 tensors[f'head.id.{i}.cells'] = np.ascontiguousarray(level['cells'], np.int64)
                 tensors[f'head.id.{i}.pair'] = np.ascontiguousarray(level['pair'], np.int64)
@@ -887,7 +889,8 @@ class TabularNextTokenModel:
                                buckets=int(tensors[f'head.id.{i}.buckets'][0]))
                           for i in range(int(info.get('levels', 0)))]
                 head['identity'] = dict(columns=list(info['columns']), kappa=float(info['kappa']),
-                                        prior=head['prior'], categories=len(head['categories']), levels=levels)
+                                        prior=head['prior'], categories=len(head['categories']), levels=levels,
+                                        weight=float(info.get('weight', 1.)))
             parts = []
             for i in range(int(meta.get('shallow', 0) or 0)):
                 key = f'head.shallow.{i}.counts'
