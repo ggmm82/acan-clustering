@@ -153,6 +153,23 @@ class CodecTest(unittest.TestCase):
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
+    def test_the_weight_of_the_identity_reading_survives_the_save(self):
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        head = model.model.observed_targets['y']
+        self.assertIn('identity', head)                        # the standing token is read along its levels
+        head['identity']['weight'] = 0.5                       # a weight between the two readings
+        head['identity']['kappa'] = 4.0
+        expected = model.distribution(self.ids[:12])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.pkl'
+            model.save(path)
+            loaded = UnifiedTabularLM.load(path)
+        identity = loaded.model.observed_targets['y']['identity']
+        self.assertAlmostEqual(float(identity['weight']), 0.5)
+        self.assertAlmostEqual(float(identity['kappa']), 4.0)
+        np.testing.assert_allclose(loaded.distribution(self.ids[:12]), expected, atol=1e-6)
+
     def test_the_episodic_slice_is_part_of_every_row_and_reads_only_the_past(self):
         model = self.model
         episodic_cols = [n for n in model._names if n.startswith('episodic_')]
@@ -252,16 +269,27 @@ if __name__ == '__main__':
 
 
 class LiveHeadTest(unittest.TestCase):
-    """The head of the target counts the rows and measures the validation error as it goes."""
+    """The head of the target counts the rows and measures the validation error as it goes.
+
+    Normally the outcome is already counted while the corpus is read and the reading is built from
+    those counts (``finish_outcome``); the head that counts its own rows is what serves a stream that
+    was not counted (a checkpoint of an older version).
+    """
 
     vocab, docs = make_corpus()
 
     def test_the_head_reports_a_live_error_as_the_rows_are_counted(self):
         events = []
         model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
-        model.HEAD_ROWS = 200
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
         model.chunk_rows = 200                         # frames of 200 rows: the count reports as it goes
-        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=events.append)
+        graph = model.model
+        graph.observed_targets = {}
+        validation = next(model._frames(model._documents(self.docs[18:22]), with_targets=True))
+        graph.fit_observed_target('y', [f't{v}' for v in range(self.vocab)],
+                                  model._frames(model._documents(self.docs[:18]), with_targets=True),
+                                  [validation], hierarchical=True, progress=events.append, every_rows=200,
+                                  embeddings=model.causal_encoder.target_embeddings)
         heads = [event for event in events if event.get("phase") == "head"]
         self.assertGreater(len(heads), 1)
         self.assertTrue(all(np.isfinite(event["live_nll"]) for event in heads))

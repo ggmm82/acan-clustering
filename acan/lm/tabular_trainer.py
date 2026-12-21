@@ -143,6 +143,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 
     def documents():
         # the documents of the corpus, bundle by bundle: the corpus is never held whole in memory
+        counted['rows'] = 0                                # a pass reads the corpus once, however many times it is walked
         for a, b in spans:
             if a >= total:
                 break
