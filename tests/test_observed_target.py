@@ -144,6 +144,20 @@ class ChunkedFitTest(unittest.TestCase):
         self.assertGreater(accuracy, 0.9)
         np.testing.assert_allclose(probability.sum(1), 1.0, atol=1e-6)
 
+    def test_a_large_table_in_memory_holds_a_fifth_out_then_counts_it(self):
+        frame = self.frame.assign(kind=np.where(self.frame["a"].to_numpy() > 2., "b", "a"))
+        cal = self.calibration.assign(kind=np.where(self.calibration["a"].to_numpy() > 2., "b", "a"))
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=100, chunk_rows=60)
+        model.fit(frame, ["kind"])                             # rows > refine_rows: read a chunk at a time
+        self.assertEqual(model.rows, len(frame))
+        self.assertAlmostEqual(float(model.statistics["C"].sum()), len(frame), places=6)
+        head = model.observed_targets["kind"]
+        self.assertEqual(int(head["counts"].sum()), len(frame))     # the fifth judges, then counts once
+        probability, classes = model.predict_proba(cal, "kind")
+        np.testing.assert_allclose(probability.sum(1), 1.0, atol=1e-6)
+        accuracy = float((np.asarray(classes)[probability.argmax(1)] == cal["kind"].to_numpy()).mean())
+        self.assertGreater(accuracy, 0.9)
+
     def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
         frame = self.frame.iloc[:160].reset_index(drop=True)
         def read(limit):

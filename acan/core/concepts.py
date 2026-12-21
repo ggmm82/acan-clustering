@@ -648,14 +648,20 @@ class ConceptModel:
         if len(frame) > self.refine_rows:                        # a large table is read a chunk at a time
             step = self.chunk_rows
             self._total = len(frame)
-            judge = frame.iloc[::5] if hasattr(frame, 'iloc') else frame[::5]   # the rows that choose the reading
-            take = (lambda pos: frame.iloc[pos:pos+step]) if hasattr(frame, 'iloc') else (lambda pos: frame[pos:pos+step])
+            rng = np.random.default_rng(self.seed)
+            held = np.zeros(len(frame), bool)
+            held[rng.choice(len(frame), max(1, len(frame)//5), replace=False)] = True
+            body = frame.iloc[~held] if hasattr(frame, 'iloc') else frame[~held]
+            judge = frame.iloc[held] if hasattr(frame, 'iloc') else frame[held]
+            take = (lambda pos: body.iloc[pos:pos+step]) if hasattr(body, 'iloc') else (lambda pos: body[pos:pos+step])
 
             def read(skip=0):
                 start = max(int(skip or 0), 0)
-                return (take(pos) for pos in range(start, len(frame), step))
+                return (take(pos) for pos in range(start, len(body), step))
 
-            return self.fit_chunks(read, labels, encoder, progress, calibration=judge)
+            self.fit_chunks(read, labels, encoder, progress, calibration=judge)
+            self._add_held_rows(judge)                           # the fifth judges, then counts like every row
+            return self
         self.labels = list(labels)
         self.encoder = encoder or Encoder().fit(frame)
         self.rows = len(frame)
@@ -695,6 +701,32 @@ class ConceptModel:
         self.observed_targets[label] = head
         getattr(self, 'category_regions', {}).pop(label, None)
         return head
+
+    def _add_held_rows(self, judge):
+        """The fifth a large table held out judges the reading first, then counts like every other row.
+
+        The graph was learned while those rows were out of the stream; here their sums and their
+        outcome enter every level once and the reading is rebuilt with the settings already chosen.
+        """
+        if not len(judge):
+            return
+        data = self.encoder.transform(judge)
+        self._add_rows(data, self.train_weights)
+        self.rows += len(judge)
+        for label in self.labels:
+            if label not in getattr(self.encoder, 'categories', {}):
+                continue
+            head = (getattr(self, 'observed_targets', None) or {}).get(label)
+            if head is None or not getattr(self, 'outcome', None) or not self.outcome.get('counts'):
+                continue
+            names = list(self.encoder.categories[label])
+            index = {str(value): i for i, value in enumerate(names)}
+            values = judge[label].astype(str).map(lambda v: index.get(v, -1)).to_numpy(np.int64)
+            chosen = self._chosen(head)
+            self._add_outcome(data, values)
+            self.observed_targets[label] = self._fit_outcome_head(
+                label, names, self.outcome['counts'], self.outcome.get('identity'), None, None,
+                [(judge, values)], chosen=chosen)
 
     def _outcome_counts(self, categories):
         """Empty outcome counts: one matrix per level of the graph; the identity levels collect as read."""
@@ -1132,21 +1164,23 @@ class ConceptModel:
                 values = outcome_of(frame)
             rows += len(frame)
             self.rows = rows
-            if learned < cap and rows >= cap:                      # one bootstrap, on the whole block it learns on
-                base_rows, base_outcome = prefix(cap)
+            data = self.encoder.transform(frame)
+            if values is not None and getattr(self, 'outcome', None) is not None:
+                self._add_outcome(data, values, levels=False)      # the identity levels of every row, once
+            if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
+                upto = min(rows, cap)                              # the graph of the prefix read so far, up to the block
+                base_rows, base_outcome = prefix(upto)
                 if base_rows is not None:
                     learn_rows(base_rows, base_outcome)
                     learned = self.rows_learned = len(base_rows)
                 extra = int(rows-max(learned, 0))                  # rows of this chunk past the block
                 if extra > 0:
-                    tail = frame.iloc[len(frame)-extra:] if hasattr(frame, 'iloc') else frame[len(frame)-extra:]
                     tail_values = None if values is None else np.asarray(values, np.int64)[len(frame)-extra:]
-                    self._add_rows(self.encoder.transform(tail), self.train_weights, tail_values)
-            elif learned < cap:                                    # before the bootstrap: the identity is counted anyway
-                if values is not None and getattr(self, 'outcome', None) is not None:
-                    self._add_outcome(self.encoder.transform(frame), values, levels=False)
-            else:
-                self._add_rows(self.encoder.transform(frame), self.train_weights, values)
+                    self._add_rows(self._rows_at(data, slice(len(frame)-extra, len(frame))), self.train_weights,
+                                   tail_values, identity=False)
+            elif learned >= cap:
+                self._add_rows(data, self.train_weights, values, identity=False)
+            # between two doublings the rows count only for the identity levels, counted just above
             if review_rows and learned and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
                 self._review(held, self.train_weights, held_outcome)
@@ -1181,8 +1215,11 @@ class ConceptModel:
                  if key not in ('report', '_total', 'encoder', 'label', 'progress')}
         return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
 
-    def _add_rows(self, data, weights, values=None):
-        """Add the exact sums of the rows read to the working level: every row enters once."""
+    def _add_rows(self, data, weights, values=None, identity=True):
+        """Add the exact sums of the rows read to the working level: every row enters once.
+
+        ``identity`` false leaves the identity levels alone: the caller has already counted them.
+        """
         t = self._route(self.statistics, data, weights)[0]
         part = self._statistics(t, data)
         self.statistics = {key: value+part[key] for key, value in self.statistics.items()}
@@ -1196,7 +1233,7 @@ class ConceptModel:
         last['mass'] = mass/max(float(mass.sum()), 1e-12)
         last['concepts'] = int(len(mass))
         if values is not None and getattr(self, 'outcome', None) is not None:
-            self._add_outcome(data, values)
+            self._add_outcome(data, values, identity=identity)
 
     def _memberships_data(self, data):
         """Responsibility of every level of the graph for rows already encoded, general first."""
