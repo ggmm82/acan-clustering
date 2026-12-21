@@ -648,62 +648,106 @@ class ConceptModel:
         if len(frame) > self.refine_rows:                        # a large table is read a chunk at a time
             step = self.chunk_rows
             self._total = len(frame)
-
-            take = (lambda pos: frame.iloc[pos:pos+step]) if hasattr(frame, 'iloc') else (lambda pos: frame[pos:pos+step])
+            scale = encoder or Encoder().fit(frame)              # the scale of the whole table, as in the fit
+            rng = np.random.default_rng(self.seed)
+            held = np.zeros(len(frame), bool)
+            held[rng.choice(len(frame), max(1, len(frame)//5), replace=False)] = True
+            body = frame.iloc[~held] if hasattr(frame, 'iloc') else frame[~held]
+            judge = frame.iloc[held] if hasattr(frame, 'iloc') else frame[held]
+            take = (lambda pos: body.iloc[pos:pos+step]) if hasattr(body, 'iloc') else (lambda pos: body[pos:pos+step])
 
             def read(skip=0):
                 start = max(int(skip or 0), 0)
-                return (take(pos) for pos in range(start, len(frame), step))
+                return (take(pos) for pos in range(start, len(body), step))
 
-            return self.fit_chunks(read, labels, encoder, progress)
+            self.fit_chunks(read, labels, scale, progress, calibration=judge)
+            self._add_held_rows(judge)                           # the fifth judges, then counts like every row
+            return self
         self.labels = list(labels)
         self.encoder = encoder or Encoder().fit(frame)
         self.rows = len(frame)
-        self.identity_targets = {}
-        self._learn(self.encoder.transform(frame), progress)
+        data = self.encoder.transform(frame)
+        self._learn(data, progress)
         for label in self.labels:                               # a categorical label is read like an outcome
-            if label in self.encoder.categorical:
-                self._fit_identity_target(label, frame)
+            if label in getattr(self.encoder, 'categories', {}):
+                self._fit_table_outcome(label, frame, data)
         return self
 
-    def _fit_identity_target(self, label, frame):
-        """The categorical label read along the nested levels of the table's categorical columns.
+    def _fit_table_outcome(self, label, frame, data):
+        """The outcome of a table read in memory, counted and read as the text is.
 
-        The smoothing and the weight of the identity reading are chosen on rows held out of its counts:
-        a table is small and in-sample they would always pick the finest reading.
+        The label is counted row by row inside every level and inside the nested levels of the
+        categorical columns, then read by the same head. The smoothing and the weight of the identity
+        reading are chosen on a fifth of the rows held out of the counts: a table is small and
+        in-sample they would always pick the finest reading.
         """
-        columns = self._identity_columns(label)
-        if not columns:
-            return
-        categories = list(self.encoder.categories[label])
-        index = {str(value): i for i, value in enumerate(categories)}
-        targets = frame[label].astype(str).map(lambda v: index.get(v, -1)).to_numpy(np.int64)
-        known = targets >= 0
-        if not known.any():
-            return
-        cells = self._identity_cells(frame, columns)
-        _, _, log_p = self._parameters(self.statistics)
-        concept = self._route(self.statistics, self._seen(self.encoder.transform(frame))[0], self._weights(0.))[0]
-        concept = (concept @ np.exp(log_p[:, self.encoder.block(label)]))[np.arange(len(frame)), np.clip(targets, 0, None)]
+        names = list(self.encoder.categories[label])
+        index = {str(value): i for i, value in enumerate(names)}
+        values = frame[label].astype(str).map(lambda v: index.get(v, -1)).to_numpy(np.int64)
+        if not (values >= 0).any():
+            return None
+        self.candidates = []
+        self.outcome = self._outcome_counts(len(names))
         rng = np.random.default_rng(self.seed)
         held = np.zeros(len(frame), bool)
         held[rng.choice(len(frame), max(1, len(frame)//5), replace=False)] = True
-        prior = np.bincount(targets[known], minlength=len(categories)).astype(np.float64) + 0.5
-        prior = prior/prior.sum()
+        judge = frame.iloc[held] if hasattr(frame, 'iloc') else frame[held]
+        self._add_outcome(self._rows_at(data, ~held), values[~held])
+        head = self._fit_outcome_head(label, names, self.outcome['counts'], self.outcome.get('identity'),
+                                      None, None, [(judge, values[held])])
+        self._add_outcome(self._rows_at(data, held), values[held])         # every row counts once
+        head = self._fit_outcome_head(label, names, self.outcome['counts'], self.outcome.get('identity'),
+                                      None, None, [(judge, values[held])], chosen=self._chosen(head))
+        self.observed_targets = getattr(self, 'observed_targets', None) or {}
+        self.observed_targets[label] = head
+        getattr(self, 'category_regions', {}).pop(label, None)
+        return head
 
-        def parts_of(mask):
-            out = []
-            for cell in cells:
-                keys = cell[mask]*len(categories) + targets[mask]
-                uniq, seen = np.unique(keys, return_counts=True) if len(keys) else (np.zeros(0, np.int64), np.zeros(0))
-                out.append([(uniq, seen.astype(np.float64))] if len(uniq) else [])
-            return out
+    def _add_held_rows(self, judge):
+        """The fifth a large table held out judges the reading first, then counts like every other row.
 
-        trial = known & held
-        chosen = self._identity_head(parts_of(known & ~held), columns, len(categories), prior,
-                                     [([c[trial] for c in cells], targets[trial])] if trial.any() else [], against=[concept[trial]])
-        chosen['levels'] = self._identity_head(parts_of(known), columns, len(categories), prior, [])['levels']
-        self.identity_targets[label] = chosen
+        The graph was learned while those rows were out of the stream; here their sums and their
+        outcome enter every level once and the reading is rebuilt with the settings already chosen.
+        """
+        if not len(judge):
+            return
+        data = self.encoder.transform(judge)
+        self._add_rows(data, self.train_weights)
+        self.rows += len(judge)
+        self._tell('learn', rows=int(self.rows), total=int(getattr(self, '_total', 0) or self.rows),
+                   concepts=int(len(self.statistics['C'])),
+                   levels=[int(len(level['mass'])) for level in (getattr(self, 'levels', None) or ())])
+        for label in self.labels:
+            if label not in getattr(self.encoder, 'categories', {}):
+                continue
+            head = (getattr(self, 'observed_targets', None) or {}).get(label)
+            if head is None or not getattr(self, 'outcome', None) or not self.outcome.get('counts'):
+                continue
+            names = list(self.encoder.categories[label])
+            index = {str(value): i for i, value in enumerate(names)}
+            values = judge[label].astype(str).map(lambda v: index.get(v, -1)).to_numpy(np.int64)
+            chosen = self._chosen(head)
+            self._add_outcome(data, values)
+            self.observed_targets[label] = self._fit_outcome_head(
+                label, names, self.outcome['counts'], self.outcome.get('identity'), None, None,
+                [(judge, values)], chosen=chosen)
+
+    def _outcome_counts(self, categories):
+        """Empty outcome counts: one matrix per level of the graph; the identity levels collect as read."""
+        return dict(categories=int(categories),
+                    counts=[np.zeros((len(level['mass']), int(categories)), np.float32) for level in self.levels],
+                    total=[0]*len(self.levels), identity=None)
+
+    @staticmethod
+    def _rows_at(data, mask):
+        return tuple(part[mask] for part in data)
+
+    @staticmethod
+    def _chosen(head):
+        """What a reading chose, to rebuild it when more rows have been counted."""
+        identity = head.get('identity') or {}
+        return dict(kappa=head.get('kappa'), graph=head.get('graph'), semantic_weight=head.get('semantic_weight'),
+                    identity_kappa=identity.get('kappa'), identity_weight=identity.get('weight'))
 
 
     def _set_statistics(self, statistics):
@@ -841,12 +885,13 @@ class ConceptModel:
             cells.append(np.where(ok, cell, -1))
         return cells
 
-    def _identity_head(self, parts, columns, categories, prior, targets, against=None):
+    def _identity_head(self, parts, columns, categories, prior, targets, against=None, chosen=None):
         """Build the sparse identity reading and choose its smoothing on the validation rows.
 
         With ``against`` (the probability the graph's concepts give to the same rows) the weight of
         the identity reading in the mixture is chosen on those rows too: one is the whole reading when
-        the identity levels know the answer, zero leaves it to the concepts.
+        the identity levels know the answer, zero leaves it to the concepts. ``chosen`` keeps a
+        smoothing and a weight already chosen, to rebuild the reading as more rows are counted.
         """
         levels = []
         widths = [len(self.encoder.categories[column]) for column in columns]
@@ -860,6 +905,9 @@ class ConceptModel:
         identity = dict(columns=list(columns), prior=np.asarray(prior, np.float64), categories=int(categories),
                         levels=levels, kappa=1.)
         identity['weight'] = 1. if against is None else 0.
+        if chosen is not None:
+            identity['kappa'], identity['weight'] = float(chosen[0]), float(chosen[1])
+            return identity
         if targets:
             best = None
             for kappa in KAPPA_GRID:
@@ -1120,21 +1168,23 @@ class ConceptModel:
                 values = outcome_of(frame)
             rows += len(frame)
             self.rows = rows
-            if learned < cap and rows >= cap:                      # one bootstrap, on the whole block it learns on
-                base_rows, base_outcome = prefix(cap)
+            data = self.encoder.transform(frame)
+            if values is not None and getattr(self, 'outcome', None) is not None:
+                self._add_outcome(data, values, levels=False)      # the identity levels of every row, once
+            if learned < cap and (learned == 0 or rows >= 2*learned or rows >= cap):
+                upto = min(rows, cap)                              # the graph of the prefix read so far, up to the block
+                base_rows, base_outcome = prefix(upto)
                 if base_rows is not None:
                     learn_rows(base_rows, base_outcome)
                     learned = self.rows_learned = len(base_rows)
                 extra = int(rows-max(learned, 0))                  # rows of this chunk past the block
                 if extra > 0:
-                    tail = frame.iloc[len(frame)-extra:] if hasattr(frame, 'iloc') else frame[len(frame)-extra:]
                     tail_values = None if values is None else np.asarray(values, np.int64)[len(frame)-extra:]
-                    self._add_rows(self.encoder.transform(tail), self.train_weights, tail_values)
-            elif learned < cap:                                    # before the bootstrap: the identity is counted anyway
-                if values is not None and getattr(self, 'outcome', None) is not None:
-                    self._add_outcome(self.encoder.transform(frame), values, levels=False)
-            else:
-                self._add_rows(self.encoder.transform(frame), self.train_weights, values)
+                    self._add_rows(self._rows_at(data, slice(len(frame)-extra, len(frame))), self.train_weights,
+                                   tail_values, identity=False)
+            elif learned >= cap:
+                self._add_rows(data, self.train_weights, values, identity=False)
+            # between two doublings the rows count only for the identity levels, counted just above
             if review_rows and learned and held is not None and rows-reviewed >= int(review_rows):
                 reviewed = rows
                 self._review(held, self.train_weights, held_outcome)
@@ -1154,6 +1204,11 @@ class ConceptModel:
                 learn_rows(base_rows, base_outcome)
                 learned = self.rows_learned = len(base_rows)
         self.rows = rows
+        if (label is not None and categories and bool(getattr(self, 'outcome', None))
+                and self.outcome.get('counts')
+                and float(np.asarray(self.outcome['counts'][-1]).sum()) > 0
+                and calibration is not None and held_outcome is not None):
+            self.finish_outcome(label, self.encoder.categories[label], [(calibration, held_outcome)])
         if checkpoint is not None:
             checkpoint('learn', self._state())
         return self
@@ -1164,8 +1219,11 @@ class ConceptModel:
                  if key not in ('report', '_total', 'encoder', 'label', 'progress')}
         return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
 
-    def _add_rows(self, data, weights, values=None):
-        """Add the exact sums of the rows read to the working level: every row enters once."""
+    def _add_rows(self, data, weights, values=None, identity=True):
+        """Add the exact sums of the rows read to the working level: every row enters once.
+
+        ``identity`` false leaves the identity levels alone: the caller has already counted them.
+        """
         t = self._route(self.statistics, data, weights)[0]
         part = self._statistics(t, data)
         self.statistics = {key: value+part[key] for key, value in self.statistics.items()}
@@ -1179,7 +1237,7 @@ class ConceptModel:
         last['mass'] = mass/max(float(mass.sum()), 1e-12)
         last['concepts'] = int(len(mass))
         if values is not None and getattr(self, 'outcome', None) is not None:
-            self._add_outcome(data, values)
+            self._add_outcome(data, values, identity=identity)
 
     def _memberships_data(self, data):
         """Responsibility of every level of the graph for rows already encoded, general first."""
@@ -1191,18 +1249,22 @@ class ConceptModel:
         return [self._route(stats, data if li == 0 or local is None else local, weights)[0]
                 for li, stats in enumerate(levels)]
 
-    def _add_outcome(self, data, values, levels=True):
-        """Count the outcome inside every level of the graph and every finer candidate, as rows are read."""
+    def _add_outcome(self, data, values, levels=True, identity=True):
+        """Count the outcome inside every level of the graph and every finer candidate, as rows are read.
+
+        Before the graph exists only the identity levels are counted (``levels=False``): they do not
+        depend on it, so the rows read before the bootstrap are not read again for them.
+        """
         out = self.outcome
         values = np.asarray(values, np.int64)
         known = (values >= 0) & (values < out['categories'])
         if not known.any():
             return
+        weights = self._weights(0.)
         if levels and out['counts']:
-            weights = self._weights(0.)
             for li, t in enumerate(self._memberships_data(data)):
                 np.add.at(out['counts'][li], (t.argmax(1)[known], values[known]), 1.)
-        columns = self._identity_columns()
+        columns = self._identity_columns() if identity else []
         if columns:                                            # the identity levels are counted as well
             if out.get('identity') is None:
                 out['identity'] = [[] for _ in columns]
@@ -1464,6 +1526,7 @@ class ConceptModel:
 
     def _learn(self, base, progress=None, specific=None, target=None):
         n = len(base[0])
+        identity = (getattr(self, 'outcome', None) or {}).get('identity')   # levels counted before the graph
         self.candidates, self.outcome = [], None            # finer levels and their counts, when the outcome is read
         self.kappa, self.distinct = self.kappa0, self.distinct0  # the search runs on the model's own settings
         self._roots(base)
@@ -1571,12 +1634,15 @@ class ConceptModel:
         self.edges = [(int(i), int(j), float(w/n)) for i, j, w in zip(first_edge, second_edge, weight)]
         self._judge_reading(data, weights, judged)
         self.final_score = float(self._score(self.statistics, data, weights, judged).mean())
-        if target is not None and data is root:                 # the outcome is counted as the corpus is read
+        if target is not None:                                  # the outcome is counted as the corpus is read
             self.outcome = dict(categories=int(target[1]),
                                 counts=[np.zeros((int(len(level['mass'])), int(target[1])), np.float32)
                                         for level in self.levels], total=[0]*len(self.levels),
-                                identity=(self.outcome or {}).get('identity'))   # the identity counts survive
-            self.candidates = self._plan_candidates(general, working, base, weights)
+                                identity=identity)                  # the identity counts survive the graph
+            if data is root:                                    # finer levels of the same path, to promote later
+                self.candidates = self._plan_candidates(general, working, base, weights)
+            if target[0] is not None:                           # the rows the graph learns on count once
+                self._add_outcome(base, target[0], identity=False)
         return self
 
     def _judge_reading(self, data, weights, judged):
@@ -1641,6 +1707,103 @@ class ConceptModel:
         if self.above is not None and len(levels) < 3:      # level 1 lives on the root, not on this data
             return None
         return self._route(stats, data, weights)[0]
+
+    def finish_outcome(self, label, categories, validation, hierarchical=True, embeddings=None):
+        """Build the head that reads a categorical outcome from the counts collected while reading.
+
+        The counts are ``self.outcome``: one matrix for every level of the graph and the nested
+        levels of the categorical columns, counted inside every row (``_add_outcome``). ``validation``
+        are ``(frame, values)`` pairs of rows that took no part in the counts: they choose the
+        smoothing, the prior of the reading (the graph above, or the frequency of the table) and the
+        weight of the identity reading. ``embeddings`` is the target basis of the codec, when there is
+        one: the sum of the target vectors of a level is the counts times the basis. A table read in
+        memory, a table read a chunk at a time and the text come through here.
+        """
+        out = getattr(self, 'outcome', None)
+        if not out or not out.get('counts') or not len(out['counts']):
+            return None
+        parts = out.get('identity') if hierarchical else None
+        vectors = basis = None
+        if embeddings is not None:                            # the profile of the followers in the target basis
+            basis = np.asarray(embeddings, np.float64)
+            vectors = [np.asarray(part, np.float64) @ basis for part in out['counts']]
+        head = self._fit_outcome_head(label, categories, out['counts'], parts, vectors, basis, validation)
+        if head is None:
+            return None
+        self.observed_targets = getattr(self, 'observed_targets', None) or {}
+        self.observed_targets[label] = head
+        getattr(self, 'category_regions', {}).pop(label, None)
+        return head
+
+    def _fit_outcome_head(self, label, categories, counts, identity_parts, vectors, basis, validation, chosen=None):
+        """The one head that reads a categorical outcome from its counts, and its identity reading.
+
+        ``counts``: one matrix of counts per level of the graph, the general first and the working
+        level last; ``identity_parts``: the counts of the nested levels of the categorical columns;
+        ``vectors`` and ``basis``: the sum of the target vectors per concept and the target basis, when
+        the semantic profile takes part in the reading; ``validation``: the rows that took no part in
+        the counts. ``chosen`` keeps the settings already chosen, to rebuild the reading with them.
+        """
+        categories = list(categories)
+        counts = [np.asarray(part, np.float64) for part in counts]
+        frequency = counts[0].sum(0) + 1
+        prior = frequency / frequency.sum()
+        shallow = len(counts) > 1
+        head = dict(categories=categories, kappa=1., prior=prior, counts=counts[-1],
+                    mass=counts[-1].sum(1, keepdims=True), distinct=(counts[-1] > 1e-9).sum(1, keepdims=True))
+        if vectors is not None:
+            head.update(target_sum=vectors[-1], embeddings=basis, semantic_weight=1.)
+        if shallow:
+            head['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
+                                    distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
+        columns = self._identity_columns(label) if identity_parts and any(len(part) for part in identity_parts) else []
+        held, cells = [], []
+        for rows, values in validation or ():
+            targets = np.asarray(values)
+            if targets.ndim != 1 or len(targets) != len(rows) or not np.issubdtype(targets.dtype, np.integer):
+                raise ValueError("Serve una categoria codificata per ogni riga.")
+            if len(targets) and (targets.min() < 0 or targets.max() >= len(categories)):
+                raise ValueError("Categoria fuori dal dizionario.")
+            if not len(rows):
+                continue
+            shares = self._level_memberships(rows) if shallow else [self.assignments(rows)]
+            held.append((shares, targets))
+            if columns:
+                cells.append((self._identity_cells(rows, columns), targets))
+        grid, weights = KAPPA_GRID, ((0., .25, .5, .75, 1.) if vectors is not None else (1.,))
+        follows = shallow and bool(self._graph_levels())          # the reading may lean on the graph above
+        if chosen is None:
+            def score(graph):
+                head['graph'] = graph
+                return sum(float(-np.log(np.maximum(np.einsum('ij,ji->i', shares[-1],
+                                                               self._head_read(head, targets)), 1e-300)).sum())
+                           for shares, targets in held)
+
+            n = sum(len(targets) for _, targets in held)
+            chosen = dict(kappa=1., graph=shallow, semantic_weight=weights[0])
+            if n:
+                scores = np.zeros((len(grid), len(weights)))
+                for w, weight in enumerate(weights):
+                    head['semantic_weight'] = weight
+                    for j, kappa in enumerate(grid):
+                        head['kappa'] = kappa
+                        scores[j, w] = score(shallow)
+                j, w = np.unravel_index(int(scores.argmin()), scores.shape)
+                chosen = dict(kappa=grid[j], graph=shallow, semantic_weight=weights[w])
+                if follows:                                   # the frequency of the table, instead of the graph
+                    head['kappa'], head['semantic_weight'] = chosen['kappa'], chosen['semantic_weight']
+                    chosen['graph'] = bool(score(True) <= score(False))
+        head['kappa'] = float(chosen.get('kappa') or 1.)
+        head['semantic_weight'] = float(chosen.get('semantic_weight', 1.))
+        if shallow:
+            head['graph'] = bool(chosen.get('graph', True))
+        head['probability'] = self._head_read(head)
+        if columns:
+            against = [np.einsum('ij,ji->i', shares[-1], self._head_read(head, targets)) for shares, targets in held]
+            pick = None if chosen.get('identity_kappa') is None else (chosen['identity_kappa'], chosen['identity_weight'])
+            head['identity'] = self._identity_head([list(part) for part in identity_parts], columns,
+                                                   len(categories), prior, cells, against=against, chosen=pick)
+        return head
 
     def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,
                             progress=None, every_rows=0, total=None, precomputed=None):
@@ -1734,46 +1897,13 @@ class ConceptModel:
                               reading=reading))
         if counts[-1].sum() == 0:
             raise ValueError("Servono righe di training per il target.")
-        frequency = counts[0].sum(0) + 1
-        prior = frequency / frequency.sum()
-        head = dict(categories=categories, kappa=1., prior=prior,
-                    counts=counts[-1], mass=counts[-1].sum(1, keepdims=True),
-                    distinct=(counts[-1] > 1e-9).sum(1, keepdims=True))
-        if vectors is not None:
-            head.update(target_sum=vectors[-1], embeddings=basis, semantic_weight=1.)
-        if widths and len(widths) > 1:
-            head['shallow'] = [dict(counts=part, mass=part.sum(1, keepdims=True),
-                                    distinct=(part > 1e-9).sum(1, keepdims=True)) for part in counts[:-1]]
-            head['graph'] = True                    # read along the graph, the recalibration may change it
-        grid = KAPPA_GRID
-        weights = (0., .25, .5, .75, 1.) if vectors is not None else (1.,)
-        scores = np.zeros((len(grid), len(weights)))
-        n = 0
-        for rows, targets in validation:
-            shares, targets = encode(rows, targets)
-            n += len(targets)
-            for w, weight in enumerate(weights):
-                head['semantic_weight'] = weight
-                for j, kappa in enumerate(grid):
-                    head['kappa'] = kappa
-                    q = self._head_read(head, targets)
-                    p = np.einsum('ij,ji->i', shares[-1], q)
-                    scores[j, w] -= np.log(np.maximum(p, 1e-300)).sum()
-        if not n:
+        if not any(len(rows) for rows, _ in validation):
             raise ValueError("Servono righe di validazione per il giudizio.")
-        j, w = np.unravel_index(int(scores.argmin()), scores.shape)
-        kappa, weight = grid[j], weights[w]
-        head['kappa'] = kappa
-        head['semantic_weight'] = weight
-        head['probability'] = self._head_read(head)
-        if identity_columns:                              # the reading also follows the identity hierarchy
-            if counted is not None and counted.get('identity'):
-                identity_parts = [list(part) for part in counted['identity']]
-            held_rows = [(self._identity_cells(rows, identity_columns), np.asarray(targets, np.int64))
-                         for rows, targets in validation] if len(validation) and hasattr(validation[0][0], 'columns') else []
-            head['identity'] = self._identity_head(identity_parts, identity_columns, len(categories), prior, held_rows)
-        if not hasattr(self, 'observed_targets'):
-            self.observed_targets = {}
+        if counted is not None and counted.get('identity'):
+            identity_parts = [list(part) for part in counted['identity']]
+        head = self._fit_outcome_head(label, categories, counts,
+                                      identity_parts if identity_columns else None, vectors, basis, validation)
+        self.observed_targets = getattr(self, 'observed_targets', None) or {}
         self.observed_targets[label] = head
         getattr(self, 'category_regions', {}).pop(label, None)
         return self
