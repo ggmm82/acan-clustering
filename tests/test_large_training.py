@@ -79,7 +79,9 @@ class LargeTrainingTests(unittest.TestCase):
         phases = [item['phase'] for item in seen]
         self.assertEqual(sorted(set(phases), key=phases.index), ['scale', 'levels', 'learn'])
         self.assertEqual(max(item['rows'] for item in seen if item['phase'] == 'learn'), 26000)   # every row, once
-        self.assertEqual(max(item['rows'] for item in seen if item['phase'] == 'scale'), 26000)
+        scales = [item for item in seen if item['phase'] == 'scale']
+        self.assertEqual(max(item['rows'] for item in scales), 20800)   # a fifth stays out to judge the reading
+        self.assertEqual({item.get('total') for item in scales}, {26000})
         root = graph.clusterModel[graph.rootId]
         self.assertEqual(root.n, 26000)
         self.assertGreater(root.k(), 1)

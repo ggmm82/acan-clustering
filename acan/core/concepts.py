@@ -648,6 +648,7 @@ class ConceptModel:
         if len(frame) > self.refine_rows:                        # a large table is read a chunk at a time
             step = self.chunk_rows
             self._total = len(frame)
+            scale = encoder or Encoder().fit(frame)              # the scale of the whole table, as in the fit
             rng = np.random.default_rng(self.seed)
             held = np.zeros(len(frame), bool)
             held[rng.choice(len(frame), max(1, len(frame)//5), replace=False)] = True
@@ -659,7 +660,7 @@ class ConceptModel:
                 start = max(int(skip or 0), 0)
                 return (take(pos) for pos in range(start, len(body), step))
 
-            self.fit_chunks(read, labels, encoder, progress, calibration=judge)
+            self.fit_chunks(read, labels, scale, progress, calibration=judge)
             self._add_held_rows(judge)                           # the fifth judges, then counts like every row
             return self
         self.labels = list(labels)
@@ -713,6 +714,9 @@ class ConceptModel:
         data = self.encoder.transform(judge)
         self._add_rows(data, self.train_weights)
         self.rows += len(judge)
+        self._tell('learn', rows=int(self.rows), total=int(getattr(self, '_total', 0) or self.rows),
+                   concepts=int(len(self.statistics['C'])),
+                   levels=[int(len(level['mass'])) for level in (getattr(self, 'levels', None) or ())])
         for label in self.labels:
             if label not in getattr(self.encoder, 'categories', {}):
                 continue
