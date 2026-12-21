@@ -112,10 +112,37 @@ class ChunkedFitTest(unittest.TestCase):
         model.fit_chunks(read, ["kind"], calibration=cal, review_rows=80)
         self.assertIsNotNone(model.outcome)                    # the label is counted as the rows are read
         self.assertEqual(model.outcome["categories"], 2)
-        self.assertEqual(int(model.outcome["counts"][-1].sum()), len(frame) - model.rows_learned)
+        self.assertEqual(int(model.outcome["counts"][-1].sum()), len(frame))    # every row counts once
+        head = model.observed_targets["kind"]                  # and the reading is built from those counts
+        self.assertEqual(int(head["counts"].sum()), len(frame))
+        self.assertNotIn("identity", head)                    # no categorical predictor to nest
         self.assertIsInstance(model.candidates, list)
         self.assertIsNone(ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=160)
                           .fit_chunks(read, [], calibration=cal).outcome)    # no target: nothing to count
+
+    def test_the_label_is_read_the_same_way_in_memory_and_read_in_chunks(self):
+        rng = np.random.default_rng(3)
+        frame = self.frame.iloc[:120].reset_index(drop=True)
+        names = rng.integers(0, 24, len(frame))
+        frame = frame.assign(name=["n%02d" % v for v in names], kind=["g%d" % (v % 3) for v in names])
+        cal_names = rng.integers(0, 24, len(self.calibration))
+        cal = self.calibration.assign(name=["n%02d" % v for v in cal_names],
+                                      kind=["g%d" % (v % 3) for v in cal_names])
+        whole = ConceptModel(max_concepts=16, seed=0, covariance=False).fit(frame, ["kind"])
+
+        def read(skip=0):
+            return iter([frame.iloc[s:s + 40] for s in range(max(int(skip or 0), 0), len(frame), 40)])
+
+        chunked = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=len(frame))
+        chunked.fit_chunks(read, ["kind"], calibration=cal, review_rows=0)
+        for model in (whole, chunked):
+            head = model.observed_targets["kind"]
+            self.assertEqual(head["identity"]["columns"], ["name"])   # the label is read along the names
+            np.testing.assert_allclose(head["counts"], whole.observed_targets["kind"]["counts"])
+        probability, classes = chunked.predict_proba(cal, "kind")
+        accuracy = float((np.asarray(classes)[probability.argmax(1)] == cal["kind"].to_numpy()).mean())
+        self.assertGreater(accuracy, 0.9)
+        np.testing.assert_allclose(probability.sum(1), 1.0, atol=1e-6)
 
     def test_the_graph_learns_again_at_every_doubling_of_the_rows(self):
         frame = self.frame.iloc[:160].reset_index(drop=True)
