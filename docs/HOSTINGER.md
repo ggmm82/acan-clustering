@@ -46,20 +46,22 @@ cookie is marked Secure in this deployment, so use HTTPS.
 
 ## Operations
 
-- The worker learns one piece of text per step. Its size is capped by the worker's
-  memory (about 3.5 kB per token, measured), so the default million-token step
-  becomes shorter on a small worker instead of exhausting it: raise
-  `ACAN_LM_MEMORY` to learn bigger pieces per step. The tokens read in total, and
-  therefore what the model learns, do not change.
-- The default limit is 1 GiB RAM and two CPU cores, with a 256 MiB temporary
-  filesystem. Start with small datasets. Increase resource limits only after
-  checking the VPS capacity alongside RigHaven and other applications.
+- ACAN 13.2 executes both tabular discovery and generative streaming on CPU via
+  OpenBLAS/NumPy/SciPy (a GPU is not required). The worker automatically scales
+  its concept capacity, hierarchy depth, conditional operator resolution, and
+  BLAS thread count (`OPENBLAS_NUM_THREADS`) to the container's cgroup RAM and
+  CPU limits (`ACAN_LM_MEMORY` and `ACAN_LM_CPUS`, overridable via
+  `ACAN_LM_THREADS`).
+- For corpora of 10–50M tokens, allocate at least **4–8 vCPU** and **8–16 GiB
+  RAM** (`ACAN_LM_CPUS=4`, `ACAN_LM_MEMORY=8g` or higher) so the concept graph
+  and conditional operator $W_c$ can scale smoothly without memory pressure.
 - No Docker socket, privileged container, Redis or separate database is needed
-  by ACAN. A single Gunicorn worker owns the in-memory training jobs.
-- Export model JSON and results before upgrades. Jobs, browser-held data and
-  in-memory models are not a persistent model registry; restarting the container
-  does not resume training. The current application has no persistent model/data
-  directory to put on a named volume.
+  by ACAN. A single Gunicorn worker owns the in-memory tabular jobs; the
+  separate `generative` service persists streaming checkpoints and models on the
+  named volume `acan-lm-data`.
+- Export model JSON and results before upgrades. Tabular browser sessions are
+  local to the tab; for generative projects, keep the worker's named data volume
+  and exact image pinned, and pause active training before redeploying.
 - Upgrade by deploying the sealed Compose of a newer release while preserving
   the project name and environment values. Roll back with the older release's
   Compose. Do not edit its image to a mutable `latest` tag.
@@ -71,20 +73,15 @@ CI checks the Compose interpolation, sealed digest and checksum. The actual VPS,
 DNS, certificate issuance and Hostinger routing must be validated after deployment;
 repository CI does not have access to that infrastructure.
 
-
-For the optional **Generativo** tab, retain the normal frontend deployment and
-configure a durable worker. For the bundled CPU worker, deploy the single sealed
-`compose.generative.hostinger.yaml` instead of the normal frontend-only Compose.
-It includes both images and the persistent worker volume, with no Docker profile.
-The worker defaults to one CPU. Set `ACAN_LM_CPUS` to override the limit.
-Set the private `ACAN_LM_SERVICE_TOKEN` environment variable in Hostinger and
-retain the same project name so the existing data volume is reused. Download
-the raw YAML asset; rich-text copy/paste can introduce invalid non-breaking
-spaces in the indentation. No user authentication is added;
-for long training connect a private HTTPS GPU worker using `ACAN_LM_URL` and
-`ACAN_LM_SERVICE_TOKEN`. The frontend does not store optimizer state. Keep the
-worker's named data volume and exact image pinned, and do not remove volumes
-on deploy. See [Generative setup and recovery](GENERATIVE.md).
+For the **Generativo** tab, deploy the single sealed
+`compose.generative.hostinger.yaml` attached to the verified release instead of
+the frontend-only Compose. It includes both images and the persistent worker
+volume, with no Docker profile. Set `ACAN_LM_CPUS` and `ACAN_LM_MEMORY` to match
+the host CPU cores and available RAM (see the hardware sizing table in
+[acan/MODEL.md](../acan/MODEL.md)), set the private `ACAN_LM_SERVICE_TOKEN`
+environment variable, and retain the same project name so the existing data
+volume is reused. Download the raw YAML asset; rich-text copy/paste can
+introduce invalid non-breaking spaces in the indentation.
 
 ### `ACAN_LM_SERVICE_TOKEN is missing a value`
 
