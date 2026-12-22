@@ -216,22 +216,134 @@ def build_canonical_semantic_space(ids, vocabulary, embed_dim=64, context_dim=No
     )
 
 
+def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42):
+    """Build bounded-norm shifted-PMI exponential-family target vectors ``U_y`` and context vectors ``E_x``.
+
+    Unlike density-ratio ``L^2(pi)`` coordinates (whose rare-token norm scales as ``pi_v^{-1/2}`` and
+    destabilizes exponential tilts), shifted positive PMI factorizes log-odds directly and normalizes
+    each target vector onto the unit ball ``||u_v||_2 <= 1`` before centering in ``pi``. This gives
+    uniformly bounded natural-parameter inner products ``<theta, u_v>`` across the entire vocabulary.
+    """
+    V = max(int(vocabulary), 2)
+    eos = int(eos)
+    ids = np.asarray(ids, np.int64).reshape(-1)
+    ids = ids[(ids >= 0) & (ids < V)]
+    counts = np.bincount(ids, minlength=V).astype(np.float64) if len(ids) else np.zeros(V, np.float64)
+    total = max(float(counts.sum()), 1.0)
+    pi = (counts + 0.5) / (total + 0.5 * V)
+
+    L = max(4, min(int(embed_dim), V - 1))
+    d_x = max(4, min(int(context_dim) if context_dim is not None else min(48, L), L))
+    rng = np.random.default_rng(int(seed))
+
+    n_exact = min(V, 4096)
+    n_tail = 0 if n_exact >= V else 512
+    n_ctx = n_exact + n_tail
+    rank = np.argsort(-counts, kind='stable')
+    tok_bin = np.empty(V, np.int64)
+    tok_bin[rank[:n_exact]] = np.arange(n_exact, dtype=np.int64)
+    if n_tail:
+        tok_bin[rank[n_exact:]] = n_exact + rng.integers(0, n_tail, size=V - n_exact)
+
+    rows_l, cols_l, wts_l = [], [], []
+    for lag, weight, blk in ((1, 1.0, 0), (2, 0.5, 1), (3, 0.25, 1), (4, 0.15, 1)):
+        if len(ids) <= lag:
+            continue
+        valid = np.ones(len(ids) - lag, bool)
+        for j in range(lag):
+            valid &= (ids[j:len(ids) - lag + j] != eos)
+        if not valid.any():
+            continue
+        r = blk * n_ctx + tok_bin[ids[:-lag][valid]]
+        c = ids[lag:][valid]
+        rows_l.append(r)
+        cols_l.append(c)
+        wts_l.append(np.full(len(r), weight, np.float64))
+
+    R = 2 * n_ctx
+    if rows_l:
+        rows = np.concatenate(rows_l)
+        cols = np.concatenate(cols_l)
+        wts = np.concatenate(wts_l)
+        keys = rows * V + cols
+        order = np.argsort(keys, kind='stable')
+        ks, ws = keys[order], wts[order]
+        ui = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
+        uk, uw = ks[ui], np.add.reduceat(ws, ui)
+        ur, uc = uk // V, uk % V
+
+        nr = np.bincount(ur, weights=uw, minlength=R)
+        nc = np.bincount(uc, weights=uw, minlength=V)
+        w_tot = max(float(uw.sum()), 1.0)
+        nc_s = nc ** 0.75
+        p_c_s = nc_s[uc] / max(float(nc_s.sum()), 1.0)
+        p_r = nr[ur] / w_tot
+        p_rc = uw / w_tot
+        pmi = np.log(np.maximum(p_rc, 1e-12) / np.maximum(p_r * p_c_s, 1e-12))
+        sppmi = np.maximum(pmi - 0.5, 0.0) * np.sqrt(uw / (uw + 3.0))
+
+        mat = csr_matrix((sppmi, (ur, uc)), shape=(R, V))
+        mat_t = mat.T.tocsr()
+
+        k_proj = min(R, V, L + 12)
+        qv, _ = np.linalg.qr(mat_t @ rng.standard_normal((R, k_proj)))
+        for _ in range(3):
+            qr_mat, _ = np.linalg.qr(mat @ qv)
+            qv, _ = np.linalg.qr(mat_t @ qr_mat)
+        ub, sb, vtb = np.linalg.svd(mat @ qv, full_matrices=False)
+        v_svd = _canonical_sign_columns(qv @ vtb.T)
+        u_svd = _canonical_sign_columns(ub)
+        got = min(v_svd.shape[1], L)
+        s_top = np.maximum(sb[:got], 1e-6)
+        raw_y = v_svd[:, :got] * np.sqrt(s_top)[None, :]
+        if got < L:
+            raw_y = np.hstack([raw_y, rng.standard_normal((V, L - got)) * 0.05])
+        got_x = min(u_svd.shape[1], d_x)
+        raw_x = u_svd[:n_ctx, :got_x] * np.sqrt(np.maximum(sb[:got_x], 1e-6))[None, :]
+        if got_x < d_x:
+            raw_x = np.hstack([raw_x, rng.standard_normal((n_ctx, d_x - got_x)) * 0.05])
+        ex_all = raw_x[tok_bin]
+    else:
+        raw_y = rng.standard_normal((V, L))
+        ex_all = rng.standard_normal((V, d_x))
+
+    nrm_y = np.linalg.norm(raw_y, axis=1, keepdims=True)
+    u_y = np.where(nrm_y > 1e-8, raw_y / np.maximum(nrm_y, 1e-8), 0.0)
+    u_y = (u_y - (pi[:, None] * u_y).sum(0, keepdims=True)).astype(np.float32)
+
+    nrm_x = np.linalg.norm(ex_all, axis=1, keepdims=True)
+    u_x = np.where(nrm_x > 1e-8, ex_all / np.maximum(nrm_x, 1e-8), 0.0)
+    u_x = u_x - (pi[:, None] * u_x).sum(0, keepdims=True)
+    ex_std = np.sqrt((pi[:, None] * (u_x ** 2)).sum(0, keepdims=True) + 1e-6)
+    e_x = (u_x / ex_std).astype(np.float32)
+
+    gates = token_salience_gates(pi, eos=eos)
+    return dict(
+        target_embeddings=u_y,
+        context_embeddings=e_x,
+        counts=counts,
+        pi=pi,
+        salience=gates,
+        token_bins=tok_bin,
+    )
+
+
 class MultiViewTabularEncoder:
     """Encode a token sequence of *any* length into a multi-view causal table predicting ``E_y[w_{t+1}]``.
 
     At every position ``t``, the causal prefix ``w_{0:t}`` is projected onto multiple complementary
     viewpoints (exact local order ``h = 1..max_local_order``, dyadic salience-weighted exponential
-    traces ``ema_horizons``, unbounded whole-prefix mean ``h = inf``, and causal episodic cue memory
-    in ``R^L``), while ``encode_table`` appends the ``L`` target columns ``Y_t = E_y[w_{t+1}]`` at the
-    right end of every row. ``features_document`` and ``step`` match causally at every position.
+    traces ``ema_horizons``, unbounded whole-prefix mean ``h = inf``, and optional causal episodic
+    cues in ``R^L``), while ``encode_table`` appends the ``L`` target columns ``Y_t = E_y[w_{t+1}]``
+    at the right end of every row. ``features_document`` and ``step`` match causally at every position.
     """
 
-    IDENTITY_NAMES = ('id_a', 'id_b', 'id_c', 'id_d')   # hash signature of the standing token
-    IDENTITY_BUCKETS = 64                               # buckets per identity column
+    IDENTITY_NAMES = ('id_a', 'id_b', 'id_c', 'id_d')   # optional legacy hash signature
+    IDENTITY_BUCKETS = 64
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, salience=None,
                  ema_horizons=(8, 64), max_local_order=3, anchor_dim=24, eos=0, episodic=True,
-                 segments=32, profile_embeddings=None, phase=True):
+                 segments=32, profile_embeddings=None, phase=True, identity=False):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -256,7 +368,8 @@ class MultiViewTabularEncoder:
         self.episodic = bool(episodic)
         self.segments = max(1, int(segments))              # phase of the position inside a segment
         self.phase = bool(phase)
-        self.profile = profile_embeddings is not None      # the follower profile of the last token
+        self.identity = bool(identity)
+        self.profile = profile_embeddings is not None      # optional profile columns
         self.profile_embeddings = (self.target_embeddings if profile_embeddings is None
                                    else np.asarray(profile_embeddings, np.float32))
         self.profile_dim = int(self.profile_embeddings.shape[1]) if self.profile else 0
@@ -329,7 +442,8 @@ class MultiViewTabularEncoder:
         if self.episodic:
             names += [f'episodic_sem_{j}' for j in range(self.target_dim)]
             names.append('episodic_support')
-        names += list(self.IDENTITY_NAMES)
+        if self.identity:
+            names += list(self.IDENTITY_NAMES)
         return names
 
     @property
@@ -338,7 +452,7 @@ class MultiViewTabularEncoder:
         width += 2 if self.phase else 0
         width += self.profile_dim if self.profile else 0
         width = width + self.target_dim + 1 if self.episodic else width
-        return width + len(self.IDENTITY_NAMES)
+        return width + (len(self.IDENTITY_NAMES) if self.identity else 0)
 
     def identity_values(self, tokens):
         """Bucket label of the standing token in each identity column.
