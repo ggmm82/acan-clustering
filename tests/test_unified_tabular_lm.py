@@ -519,3 +519,27 @@ class OnlineGrowthTest(unittest.TestCase):
         last_g = graphs[-1]
         self.assertTrue(any(node.get('follows') for node in last_g['nodes']))
 
+    def test_encoder_float32_fast_path_preserves_values_and_uses_zero_byte_mask(self):
+        from acan.core.concepts import Encoder
+        rng = np.random.default_rng(7)
+        arr32 = rng.standard_normal((256, 16)).astype(np.float32)
+        enc = Encoder().fit_chunks([arr32])
+        x32, m32, oh32 = enc.transform(arr32)
+        x64, m64, oh64 = enc.transform(arr32.astype(np.float64))
+        self.assertEqual(x32.dtype, np.float32)
+        self.assertEqual(m32.strides, (0, 0))
+        self.assertEqual(oh32.shape, (256, 0))
+        np.testing.assert_allclose(x32, x64, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(m32, m64, rtol=0, atol=0)
+
+    def test_worker_configure_blas_threads_respects_override_and_bounds(self):
+        import os
+        from unittest import mock
+        from acan.lm.worker import _configure_blas_threads
+        with mock.patch.dict(os.environ, {'ACAN_LM_THREADS': '4'}, clear=False):
+            n = _configure_blas_threads()
+            self.assertEqual(n, 4)
+            self.assertEqual(os.environ.get('OPENBLAS_NUM_THREADS'), '4')
+            self.assertEqual(os.environ.get('OMP_NUM_THREADS'), '4')
+
+
