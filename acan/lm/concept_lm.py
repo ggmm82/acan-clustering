@@ -24,8 +24,8 @@ def memory_limit():
 
 
 def default_budget():
-    """Bytes for the statistics: a quarter of the memory the process may use, at most 2 GB."""
-    return int(min(memory_limit() // 4, 2 << 30))
+    """Bytes for the statistics: a quarter of the memory the process may use, scaling with hardware RAM without a fixed cap."""
+    return max(256 << 20, int(memory_limit() // 4))
 
 
 def from_checkpoint_arrays(arrays, budget_bytes=None):

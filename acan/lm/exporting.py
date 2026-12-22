@@ -107,7 +107,7 @@ def tabular_card(job, state, config, texts, licence, test):
     nll = state.get('validation_nll')
     levels = config.get('concepts_per_level') or []
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
-             '# ACAN 13 unified tabular next-token model (ConceptModel)', '',
+             '# ACAN 13.1 unified tabular next-token model (ConceptModel)', '',
              'A unified tabular language model: every text position is encoded solely as a pure numeric causal tabular row',
              '(exact dual-role PMI-vMF local lags, salience-weighted temporal traces, and unbounded document prefix)',
              'whose target basis is the bounded unit-sphere PMI-vMF vector of the next token, learned directly by',

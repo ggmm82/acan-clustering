@@ -473,3 +473,49 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(model.candidates, [])
         # A subsequent review must not raise any shape mismatch.
         self.assertFalse(model._outcome_review(held, cal_y))
+
+    def test_hardware_adaptive_capacity_scales_with_memory_budget(self):
+        small = ConceptModel(max_concepts=0, memory_budget=512 << 20)
+        large = ConceptModel(max_concepts=0, memory_budget=16 << 30)
+        small.outcome = dict(categories=32000)
+        large.outcome = dict(categories=32000)
+        self.assertGreater(large._online_max_concepts(), 4 * small._online_max_concepts())
+        self.assertGreater(large._cond_max_concepts(128, 128), 4 * small._cond_max_concepts(128, 128))
+        self.assertGreater(large._effective_max_levels(), small._effective_max_levels())
+        # Explicit positive cap is still respected.
+        capped = ConceptModel(max_concepts=128, memory_budget=16 << 30)
+        capped.outcome = dict(categories=32000)
+        self.assertEqual(capped._online_max_concepts(), 128)
+
+    def test_live_graph_follows_and_live_qa_during_streaming_learn(self):
+        rng = np.random.default_rng(19)
+        vocab = 64
+        docs = [np.concatenate([[0], rng.integers(1, vocab, size=80)]) for _ in range(28)]
+        qa_calls, graphs = [], []
+
+        def fake_decode(ids):
+            return ' '.join(f'tok{int(i)}' for i in ids)
+
+        def on_answers(m, rows, live_nll):
+            gen = m.generate(docs[0][:6], 4, temperature=0.0, seed=0)
+            walk = m.explain(docs[0][:6], gen, fake_decode)
+            qa_calls.append((rows, live_nll, gen, walk))
+
+        def on_progress(ev):
+            if ev.get('graph'):
+                graphs.append(ev['graph'])
+
+        model = UnifiedTabularLM(
+            vocab, embed_dim=16, max_concepts=0, seed=5,
+            refine_rows=150, chunk_rows=200, live_rows=300,
+            decode=fake_decode, answers=on_answers,
+        )
+        model.ANSWERS_ROWS = 300
+        model.fit(docs[:22], calibration_sequences=docs[22:], progress=on_progress)
+        self.assertIsNone(getattr(model.model, '_live_head', None))  # transient snapshot released
+        self.assertTrue(qa_calls, 'Live Q&A must fire during learn via _live_head')
+        self.assertTrue(all(len(gen) > 0 and walk and walk.get('steps') for _, _, gen, walk in qa_calls))
+        self.assertTrue(graphs, 'Live graph must be emitted during learn')
+        last_g = graphs[-1]
+        self.assertTrue(any(node.get('follows') for node in last_g['nodes']))
+

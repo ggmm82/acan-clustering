@@ -1,4 +1,4 @@
-# ACAN clustering (ACAN 13)
+# ACAN clustering (ACAN 13.1)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
@@ -7,9 +7,9 @@ testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
 e senza memorie associative esterne. Backend NumPy/SciPy, PyTorch opzionale.
 Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 13)
+## Il modello unico (ACAN 13.1)
 
-Nel dominio tabulare e nel dominio generativo ACAN 13 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 13.1 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -17,10 +17,14 @@ Nel dominio tabulare e nel dominio generativo ACAN 13 esegue **un solo algoritmo
   forma estensiva senza dimenticanza);
 - grafo gerarchico aciclico diretto (DAG) multi-strato e multi-genitore, con
   crescita morfogenetica online validata dal criterio dell'errore standard
-  accoppiato 1-SE e conteggi sparsi compressi (CSR) per vocabolari estesi;
+  accoppiato 1-SE, conteggi sparsi compressi (CSR) per vocabolari estesi e
+  capacità di concetti, strati e operatori condizionali derivata automaticamente
+  dalla RAM disponibile (`tabular_max_concepts=0`, nessun tetto fisso);
 - lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
   combinata con un operatore condizionale lineare intra-concetto in forma chiusa
-  empirico-bayesiana con centratura ortogonale.
+  empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$, che scala
+  congiuntamente ai concetti del grafo conservando i momenti dei concetti non
+  divisi.
 
 Per il testo ([`acan/lm/tabular_text.py`](acan/lm/tabular_text.py),
 [`acan/lm/tabular_lm.py`](acan/lm/tabular_lm.py)), l'unico componente aggiuntivo è
@@ -69,11 +73,12 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU il modello unificato ACAN 13 (`tabular-next`)
+6. **Generativo**: addestra su CPU il modello unificato ACAN 13.1 (`tabular-next`)
    su code di corpus testuali con warmup incrementale della scala, crescita
-   morfogenetica multi-strato, checkpoint atomici `.safetensors` (formato v4 con
-   conteggi sparsi CSR), pausa/ripresa, ispezione interattiva del grafo e
-   generazione tramite cursore causale in memoria costante.
+   morfogenetica multi-strato adattiva alla RAM, aggiornamento live di grafo e
+   domande/risposte, checkpoint atomici `.safetensors` (formato v4 con conteggi
+   sparsi CSR), pausa/ripresa e generazione tramite cursore causale in memoria
+   costante.
 
 Per avviarla senza il debugger di Dash:
 

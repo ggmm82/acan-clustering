@@ -145,13 +145,13 @@ class _Paused(Exception):
 
 def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
                       eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
-                      pause_requested):
-    """One fit over the whole corpus: two passes, the rows read once as they come, resumable.
+                      pause_requested, budget=None):
+    """One fit over the whole corpus: bounded warmup + single streaming pass, resumable.
 
-    The text table is learned as the tabular model learns a table: the scale, then the graph from
-    the first rows and the exact sums of every row added as the corpus is read, with the union of
-    redundant concepts proposed again every REVIEW_ROWS rows and judged on held-out rows. The
-    state saved after each phase lets the next run go on from there.
+    The text table is learned as the tabular model learns a table: incremental scale & predictive
+    subspace warmup, initial hierarchy on the prefix, then exact additive sums over every row as
+    the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
+    rows. The state saved after each phase lets the next run go on from there.
     """
     from .concept_trainer import piece_from_bundles, record_answers
 
@@ -183,7 +183,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 
     def answers(model, rows, live=None):
         record_answers(directory, model, tokenizer,
-                       dict(state, validation_nll=live if live is not None else state.get('validation_nll')),
+                       dict(state, tokens_trained=max(int(state.get('tokens_trained') or 0), int(rows or 0)),
+                            validation_nll=live if live is not None else state.get('validation_nll')),
                        config.get('probe_prompts') or None, rows=rows)
 
     def report(event):
@@ -211,7 +212,17 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             state['network'] = network
         levels = event.get('levels')
         if levels:
-            state['concepts_per_level'] = [int(count) for count in levels]
+            c_list = [int(count) for count in levels]
+            state['concepts_per_level'] = c_list
+            network = dict(state.get('network') or {})
+            network.update(layers=len(c_list), groups=[(1, c) for c in c_list])
+            if event.get('cond_concepts') is not None:
+                network['cond_concepts'] = int(event['cond_concepts'])
+            state['network'] = network
+        elif event.get('cond_concepts') is not None:
+            network = dict(state.get('network') or {})
+            network['cond_concepts'] = int(event['cond_concepts'])
+            state['network'] = network
         graph = event.get('graph')
         if graph and graph.get('nodes'):
             state['network_graph'] = graph
@@ -227,10 +238,14 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             at = float(steps) * min(1.0, float(rows) / max(float(total), 1.0)) if total else float(steps)
             trace.append([round(at, 4), round(live_val, 4)])
             state['network_trace'] = trace[-512:]
+        mem_b, mem_kib = _rss_bytes()
+        state['memory_peak_bytes'] = max(int(state.get('memory_peak_bytes') or 0), mem_b)
+        state['process_peak_rss_kib'] = max(int(state.get('process_peak_rss_kib') or 0), mem_kib)
         shown_live = float(live) if live is not None else state.get('validation_nll')
         state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
                                   speed=speed, live_nll=shown_live, seconds=elapsed,
-                                  concepts=event.get('concepts'), levels=levels, label=names.get(phase, phase))
+                                  concepts=event.get('concepts'), levels=levels,
+                                  cond_concepts=event.get('cond_concepts'), label=names.get(phase, phase))
         if speed is not None:
             state['tokens_per_second'] = speed
         if phase in ('learn', 'head', 'done'):
@@ -245,12 +260,15 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['fit_phases'] = phase
 
     checkpoint_rows = min(2_000_000, max(int(config.get('tabular_step_rows') or 200_000) * 5, 500_000))
+    raw_mc = config.get('tabular_max_concepts', config.get('concept_max_concepts', 0))
+    max_concepts = 0 if raw_mc in (None, '') else int(raw_mc)
     try:
         model = train_tabular_next_token(
             documents, vocab_size,
             embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
             eos=eos,
-            max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
+            max_concepts=max_concepts,
+            memory_budget=int(budget) if budget else None,
             seed=int(config.get('seed', 42)),
             decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
             covariance=bool(config.get('tabular_covariance', False)),
@@ -395,7 +413,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                          'a blocchi sul corpus; avvia un nuovo progetto.')
     return _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets,
                              total, eos, max_context, vocab_size, calibration, evaluation, state, steps,
-                             tokenizer, kinds, pause_requested)
+                             tokenizer, kinds, pause_requested, budget=budget)
 
 
 def load_tabular_checkpoint(directory):

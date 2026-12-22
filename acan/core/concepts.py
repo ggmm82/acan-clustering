@@ -148,7 +148,7 @@ class ConceptModel:
     def __init__(self, max_concepts=1024, rows_per_concept=4, kappa=1., seed=0,
                  judged_rows=2000, merge_fraction=.05, em_steps=3, restarts=1, restart_rows=5000,
                  covariance=True, covariance_attributes=128, shared_start=128, bins=None, refine_rows=20000, chunk_rows=100000, workers=1,
-                 distinct=False, growth_every=0, live_rows=200_000):
+                 distinct=False, growth_every=0, live_rows=200_000, memory_budget=None):
         self.shared_start = shared_start
         self.live_rows = int(live_rows)                         # rows between two readings of the outcome while reading
         self.growth_every = max(0, int(growth_every))           # rows between two structure proposals (0: every block)
@@ -163,10 +163,30 @@ class ConceptModel:
         self.covariance, self.covariance_attributes = covariance, covariance_attributes
         self.cross, self.cov = None, np.zeros(0, int)            # cross products of the working level, if adopted
         self.projection = None                                   # optional target-predictive routing subspace
-        self.max_concepts, self.rows_per_concept = max_concepts, rows_per_concept
+        self.max_concepts, self.rows_per_concept = int(max_concepts), rows_per_concept
+        self.memory_budget = None if memory_budget is None else max(int(memory_budget), 64 << 20)
+        self._live_head = None                                   # transient snapshot for live generation during streaming learn
         self.kappa, self.seed, self.judged_rows = kappa, seed, judged_rows
         self.merge_fraction, self.em_steps = merge_fraction, em_steps
         self.restarts, self.restart_rows = restarts, restart_rows
+
+    def _memory_budget_bytes(self):
+        """Effective RAM budget in bytes: explicit memory_budget if provided, else hardware-adaptive default."""
+        budget = getattr(self, 'memory_budget', None)
+        if budget is not None and int(budget) > 0:
+            return int(budget)
+        try:
+            from acan.lm.concept_lm import default_budget
+            return int(default_budget())
+        except Exception:
+            return 1 << 30
+
+    def _effective_max_levels(self):
+        """Hierarchy depth ceiling: scales logarithmically with effective concept capacity (no fixed bottleneck)."""
+        if 'max_levels' in self.__dict__:
+            return max(2, int(self.max_levels))
+        k_cap = max(int(self._online_max_concepts()), 4)
+        return max(int(self.max_levels), int(np.ceil(np.log(k_cap) / np.log(1.30))) + 2)
 
     # ---- nodes: additive statistics --------------------------------------------
     def _blocks(self):
@@ -681,7 +701,8 @@ class ConceptModel:
         was made on more rows than ``data`` holds.
         """
         n = len(data[0])
-        k = int(min(start or self.max_concepts, max(n//self.rows_per_concept, 1)))
+        cap_k = int(self.max_concepts) if int(self.max_concepts) > 0 else min(512, max(16, int(self._online_max_concepts())))
+        k = int(min(start or cap_k, max(n//self.rows_per_concept, 1)))
         path = []
         fast_numeric = (specific is None and not self.encoder.categorical and not self.labels
                         and n > 256 and data[0].shape[1] >= 12 and bool((data[1] > 0).all()))
@@ -929,16 +950,21 @@ class ConceptModel:
             return np.zeros((len(data[0]), 0), dtype=np.float64)
         return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
 
-    @staticmethod
-    def _cond_max_concepts(d):
-        """Maximum concept count for the full-predictor conditional operator W_k within RAM budget."""
+    def _cond_max_concepts(self, d, l_dim=None):
+        """Maximum concept count for the conditional operator W_k, scaling automatically with hardware RAM."""
         d = max(int(d), 1)
-        if d <= 64:
-            return 64
-        return min(128, max(32, int(135_000_000 // max(8 * d * d, 1))))
+        l_w = max(int(l_dim) if l_dim is not None else d, 1)
+        budget = self._memory_budget_bytes()
+        # Reserve up to 30% of memory_budget for Mxx + Mxy (including 1.8x temporary overlap during online promotion).
+        cond_budget = max(135_000_000, int(0.30 * budget))
+        per_concept = max(int(1.8 * 8 * d * (d + l_w)), 1)
+        cap = max(32, cond_budget // per_concept)
+        if int(self.max_concepts) > 0:
+            cap = min(cap, max(int(self.max_concepts), 32))
+        return int(cap)
 
-    def _working_mu_x(self, label=None):
-        """Predictor mean per working-level concept (K_work x d) from additive table statistics."""
+    def _working_mu_x(self, label=None, basis_proj=None):
+        """Predictor mean per working-level concept (K_work x d_c) from additive table statistics."""
         levels = list(getattr(self, 'levels', None) or ())
         if not levels:
             return None
@@ -968,15 +994,16 @@ class ConceptModel:
         if not parts:
             return None
         mu = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
+        if basis_proj is not None and mu.shape[1] == basis_proj.shape[0]:
+            mu = mu.astype(np.float32, copy=False) @ np.asarray(basis_proj, dtype=np.float32)
         return mu.astype(np.float32)
 
-    def _cond_level_index(self):
+    def _cond_level_index(self, d_eff=None, l_dim=None):
         """Hierarchy level holding the within-concept conditional operator W_k.
 
-        When the working level is compact (<= 48 concepts) and no finer candidates are pending,
-        the conditional operator sits on the working level itself (standard tabular tables).
-        Otherwise it sits on the intermediate level closest in log-size to K = 32, keeping W_k
-        well-conditioned, O(1)-RAM, and invariant to working-level promotions.
+        Uses the finest hierarchy level whose concept count fits within ``_cond_max_concepts``
+        (the working level itself whenever it fits, falling back to the finest eligible ancestor
+        only once the working level outgrows the conditional RAM budget).
         """
         levels = list(getattr(self, 'levels', None) or ())
         if not levels:
@@ -984,15 +1011,15 @@ class ConceptModel:
         if len(levels) == 1:
             return 0
         has_candidates = bool(getattr(self, 'candidates', None))
+        k_cap = self._cond_max_concepts(d_eff if d_eff is not None else 64, l_dim=l_dim)
         k_last = int(len(levels[-1]['mass']))
-        if k_last <= 48 and not has_candidates:
+        if k_last <= k_cap and not has_candidates:
             return len(levels) - 1
-        pool = list(range(len(levels) - 1)) if (has_candidates or k_last > 48) else list(range(len(levels)))
-        # Prefer intermediate levels with K <= 64 closest in log-space to 32.
-        bounded = [li for li in pool if int(len(levels[li]['mass'])) <= 64]
-        choices = bounded or pool
-        return min(choices, key=lambda li: (abs(float(np.log(max(len(levels[li]['mass']), 1) / 32.0))),
-                                            -int(len(levels[li]['mass']))))
+        pool = list(range(len(levels) - 1)) if has_candidates else list(range(len(levels)))
+        bounded = [li for li in pool if int(len(levels[li]['mass'])) <= k_cap]
+        if bounded:
+            return bounded[-1]
+        return min(pool, key=lambda li: int(len(levels[li]['mass'])))
 
     def _init_cond_stats(self, basis, label=None, level=None, k=None):
         """Allocate exact additive cross-moment accumulators (C, Ux, Uy, Mxx, Mxy) at level l_cond."""
@@ -1001,16 +1028,24 @@ class ConceptModel:
         basis = np.asarray(basis, dtype=np.float32)
         if basis.ndim != 2 or basis.shape[1] < 1 or basis.shape[1] > 256:
             return None
-        li = self._cond_level_index() if level is None else int(level)
+        num, cat = self._predictor_indices(label)
+        d_raw = len(num) + sum(block.stop - block.start for block in cat)
+        if d_raw < 1 or d_raw > 2048:
+            return None
+        l_dim = int(basis.shape[1])
+        proj = getattr(self, 'projection', None)
+        b_cond = None
+        if (label is None and not cat and proj is not None and proj.get('B_cond') is not None
+                and proj['B_cond'].shape[0] == d_raw and proj['B_cond'].shape[1] < d_raw):
+            b_cond = np.asarray(proj['B_cond'], dtype=np.float32)
+            d = int(b_cond.shape[1])
+        else:
+            d = int(d_raw)
+        li = self._cond_level_index(d_eff=d, l_dim=l_dim) if level is None else int(level)
         if li < 0:
             return None
-        num, cat = self._predictor_indices(label)
-        d = len(num) + sum(block.stop - block.start for block in cat)
-        if d < 1 or d > 512:
-            return None
         k_n = int(len(self.levels[li]['mass'])) if k is None else int(k)
-        l_dim = int(basis.shape[1])
-        return dict(level=int(li), label=label, k=k_n, d=d, L=l_dim, basis=basis,
+        return dict(level=int(li), label=label, k=k_n, d=d, d_raw=d_raw, L=l_dim, basis=basis, B=b_cond,
                     C=np.zeros(k_n, dtype=np.float64),
                     Ux=np.zeros((k_n, d), dtype=np.float64),
                     Uy=np.zeros((k_n, l_dim), dtype=np.float64),
@@ -1029,7 +1064,14 @@ class ConceptModel:
         else:
             t = t_override[known]
         x = self._predictor_matrix(data, label=cond.get('label'))[known]
-        if x.shape[1] != cond['d'] or not len(x):
+        if not len(x):
+            return
+        b_cond = cond.get('B')
+        if b_cond is not None:
+            if x.shape[1] != b_cond.shape[0]:
+                return
+            x = (x.astype(np.float32, copy=False) @ b_cond).astype(np.float64)
+        elif x.shape[1] != cond['d']:
             return
         y = values[known]
         basis = cond['basis']
@@ -1070,7 +1112,7 @@ class ConceptModel:
 
     def _solve_conditional(self, cond, lam, mu_work=None):
         """Empirical-Bayes closed-form ridge solution W_k = (S_xx,k + lam I)^{-1} (S_xy,k + lam W_prior,k)."""
-        c = cond['C']
+        c = np.asarray(cond['C'], dtype=np.float64)
         k_n, d, l_dim = cond['k'], cond['d'], cond['L']
         n_tot = float(c.sum())
         if n_tot <= 1e-6:
@@ -1078,7 +1120,10 @@ class ConceptModel:
         mu_x0 = cond['Ux'].sum(0) / n_tot
         mu_y0 = cond['Uy'].sum(0) / n_tot
         proj = getattr(self, 'projection', None)
-        if proj is not None and proj.get('W0') is not None and proj['W0'].shape == (d, l_dim):
+        b_cond = cond.get('B')
+        if b_cond is not None and proj is not None and proj.get('W0_cond') is not None and proj['W0_cond'].shape == (d, l_dim):
+            w0 = np.asarray(proj['W0_cond'], dtype=np.float64)
+        elif b_cond is None and proj is not None and proj.get('W0') is not None and proj['W0'].shape == (d, l_dim):
             w0 = np.asarray(proj['W0'], dtype=np.float64)
         else:
             sxx0 = cond['Mxx'].sum(0) - n_tot * np.outer(mu_x0, mu_x0)
@@ -1088,29 +1133,39 @@ class ConceptModel:
         prior_map = cond.get('prior_map')
         use_parent = (prior_w is not None and prior_map is not None
                       and len(prior_map) == k_n and prior_w.shape[1:] == (d, l_dim))
-        mu_x = np.empty((k_n, d), dtype=np.float64)
+        lam_f = float(lam)
+        active = c > 1e-6
+        mu_x = np.broadcast_to(mu_x0, (k_n, d)).copy()
         W = np.empty((k_n, d, l_dim), dtype=np.float64)
-        eye = float(lam) * np.eye(d)
-        for c_id in range(k_n):
-            wp = np.asarray(prior_w[int(prior_map[c_id])], dtype=np.float64) if use_parent else w0
-            ck = float(c[c_id])
-            if ck <= 1e-6:
-                mu_x[c_id] = mu_x0
-                W[c_id] = wp
-                continue
-            mx = cond['Ux'][c_id] / ck
-            my = cond['Uy'][c_id] / ck
-            mu_x[c_id] = mx
-            sxx = cond['Mxx'][c_id] - ck * np.outer(mx, mx)
-            sxy = cond['Mxy'][c_id] - ck * np.outer(mx, my)
-            W[c_id] = np.linalg.solve(sxx + eye, sxy + float(lam) * wp)
+        if use_parent:
+            W[:] = np.asarray(prior_w, dtype=np.float64)[np.asarray(prior_map, dtype=np.int64)]
+        else:
+            W[:] = w0[None, :, :]
+        act_ids = np.flatnonzero(active)
+        if len(act_ids):
+            c_act = c[act_ids]
+            mx = cond['Ux'][act_ids] / c_act[:, None]
+            my = cond['Uy'][act_ids] / c_act[:, None]
+            mu_x[act_ids] = mx
+            eye = lam_f * np.eye(d, dtype=np.float64)
+            # Chunked batched solve keeps peak temporary memory bounded even for large K_cond.
+            step = max(1, min(128, 32_000_000 // max(8 * d * d, 1)))
+            for s0 in range(0, len(act_ids), step):
+                sl = slice(s0, s0 + step)
+                ids = act_ids[sl]
+                cs = c_act[sl]
+                mxs = mx[sl]
+                mys = my[sl]
+                a_mat = cond['Mxx'][ids] - cs[:, None, None] * (mxs[:, :, None] * mxs[:, None, :]) + eye[None, :, :]
+                rhs = cond['Mxy'][ids] - cs[:, None, None] * (mxs[:, :, None] * mys[:, None, :]) + lam_f * W[ids]
+                W[ids] = np.linalg.solve(a_mat, rhs)
         b = np.einsum('kd,kdl->kl', mu_x, W)
         mw = None
         if mu_work is not None and mu_work.ndim == 2 and mu_work.shape[1] == d:
             mw = np.asarray(mu_work, dtype=np.float32)
-        return dict(level=int(cond['level']), label=cond.get('label'),
+        return dict(level=int(cond['level']), label=cond.get('label'), B=b_cond,
                     mu_x=mu_x.astype(np.float32), W=W.astype(np.float32), b=b.astype(np.float32),
-                    mu_work=mw, basis=cond['basis'].astype(np.float32), lam=float(lam), beta=0.)
+                    mu_work=mw, basis=cond['basis'].astype(np.float32), lam=lam_f, beta=0.)
 
     def _conditional_theta(self, conditional, data, t_cond, t_work=None, chunk=1024):
         """Compute per-row natural parameter theta(x) = sum_c T_c(x) W_c^T (x - mu_center(x)).
@@ -1120,7 +1175,11 @@ class ConceptModel:
         so the fine categorical head and the conditional operator decompose mean and local gradient.
         """
         x = self._predictor_matrix(data, label=conditional.get('label'))
+        b_cond = conditional.get('B')
+        if b_cond is not None and x.shape[1] == b_cond.shape[0]:
+            x = x.astype(np.float32, copy=False) @ np.asarray(b_cond, dtype=np.float32)
         W = np.asarray(conditional['W'], dtype=np.float32)
+        k_cond, _, l_dim = W.shape
         mu_work = conditional.get('mu_work')
         use_fine = (mu_work is not None and t_work is not None
                     and t_work.shape[1] == mu_work.shape[0] and mu_work.shape[1] == W.shape[1])
@@ -1129,8 +1188,9 @@ class ConceptModel:
             else np.einsum('kd,kdl->kl', np.asarray(conditional['mu_x'], dtype=np.float32), W)
         )
         n = len(x)
-        l_dim = W.shape[2]
-        out = np.empty((n, l_dim), dtype=np.float32)
+        out = np.zeros((n, l_dim), dtype=np.float32)
+        if not n:
+            return out
         t32 = np.asarray(t_cond, dtype=np.float32)
         tw32 = np.asarray(t_work, dtype=np.float32) if use_fine else None
         mw32 = np.asarray(mu_work, dtype=np.float32) if use_fine else None
@@ -1151,6 +1211,34 @@ class ConceptModel:
                 for c_id in active:
                     acc += w_row[c_id] * (x32 @ W[c_id] - b[c_id])
             out[0] = acc
+            return out
+        if k_cond >= 32:
+            # Sparse-concept path: O(active pairs) with zero (n, K, L) intermediate allocation.
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                xb = x[start:end].astype(np.float32, copy=False)
+                if use_fine:
+                    xb = xb - (tw32[start:end] @ mw32)
+                tb = t32[start:end]
+                rows_nz, cols_nz = np.nonzero(tb > 1e-5)
+                if len(rows_nz) == 0:
+                    rows_nz = np.arange(end - start, dtype=np.int64)
+                    cols_nz = tb.argmax(axis=1)
+                order = np.argsort(cols_nz, kind='stable')
+                cs = cols_nz[order]
+                rs = rows_nz[order]
+                ws = tb[rs, cs]
+                cuts = np.flatnonzero(np.r_[True, cs[1:] != cs[:-1], True])
+                acc = np.zeros((end - start, l_dim), dtype=np.float32)
+                for ci in range(len(cuts) - 1):
+                    lo, hi = int(cuts[ci]), int(cuts[ci + 1])
+                    cid = int(cs[lo])
+                    r_sub = rs[lo:hi]
+                    contrib = xb[r_sub] @ W[cid]
+                    if not use_fine:
+                        contrib = contrib - b[cid]
+                    np.add.at(acc, r_sub, ws[lo:hi, None] * contrib)
+                out[start:end] = acc
             return out
         for start in range(0, n, chunk):
             end = min(start + chunk, n)
@@ -1752,8 +1840,14 @@ class ConceptModel:
                     w_proj = w0 @ q_r
                     z_mean = ((mu_x - self.encoder.mean) * inv_std) @ w_proj
                     z_std = np.sqrt(np.maximum(evals[keep], 1e-10))
+                    b_cond = w0_cond = None
+                    if s_xx0.shape[0] > w0.shape[1] and w0.shape[1] >= 16:
+                        u_w, _, _ = np.linalg.svd(w0, full_matrices=False)
+                        b_cond = u_w.astype(np.float32)
+                        w0_cond = (u_w.T @ w0).astype(np.float64)
                     self.projection = dict(W=w_proj.astype(np.float64), mean=z_mean.astype(np.float64),
-                                           std=z_std.astype(np.float64), W0=w0.astype(np.float64))
+                                           std=z_std.astype(np.float64), W0=w0.astype(np.float64),
+                                           B_cond=b_cond, W0_cond=w0_cond)
             if checkpoint is not None:
                 checkpoint('scale', dict(phase='scale', rows=self.rows, encoder=self.encoder,
                                          projection=self.projection))
@@ -1891,8 +1985,14 @@ class ConceptModel:
                 shown = rows
                 live = self._outcome_live_nll(held, held_outcome)     # the curve starts with the read
             levels = [int(len(lv['mass'])) for lv in (getattr(self, 'levels', None) or ())]
-            self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])) if levels else 0,
-                       levels=levels, live_nll=live)
+            out_now = getattr(self, 'outcome', None)
+            cond_now = out_now.get('cond') if isinstance(out_now, dict) else None
+            cond_k = int(cond_now['k']) if cond_now is not None else None
+            try:
+                self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])) if levels else 0,
+                           levels=levels, cond_concepts=cond_k, live_nll=live)
+            finally:
+                self._live_head = None
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
                 saved = rows
                 checkpoint('learn', self._state())
@@ -1902,6 +2002,7 @@ class ConceptModel:
                 learn_rows(base_rows, base_outcome)
                 learned = self.rows_learned = len(base_rows)
         self._split_buf = None
+        self._live_head = None
         self._flush_outcome_counts()
         self.rows = rows
         if (label is not None and categories and bool(getattr(self, 'outcome', None))
@@ -1918,7 +2019,7 @@ class ConceptModel:
         """What is needed to go on from here: the graph with its sums, without the callbacks."""
         self._flush_outcome_counts()
         model = {key: value for key, value in self.__dict__.items()
-                 if key not in ('report', '_total', 'encoder', 'label', 'progress')}
+                 if key not in ('report', '_total', 'encoder', 'label', 'progress', '_live_head')}
         return dict(phase='learn', rows=int(self.rows), encoder=self.encoder, model=model)
 
     def _add_rows(self, data, weights, values=None, identity=True):
@@ -2145,13 +2246,17 @@ class ConceptModel:
         return True
 
     def _online_max_concepts(self):
-        """Effective working-level concept ceiling respecting max_concepts and final float32 head RAM."""
-        cap = int(self.max_concepts)
+        """Effective working-level concept ceiling derived from hardware RAM budget (or explicit max_concepts)."""
+        req = int(self.max_concepts)
+        budget = self._memory_budget_bytes()
         out = getattr(self, 'outcome', None)
         if out is not None and int(out.get('categories', 0)) > 256:
-            mem_cap = max(64, int(264_000_000 // max(4 * int(out['categories']), 1)))
-            cap = min(cap, mem_cap)
-        return cap
+            prob_budget = max(264_000_000, int(0.32 * budget))
+            mem_cap = max(64, int(prob_budget // max(4 * int(out['categories']), 1)))
+            return min(req, mem_cap) if req > 0 else mem_cap
+        if req > 0:
+            return req
+        return max(1024, int(budget // 131_072))
 
     def _propose_online_split(self, buf_data, buf_values, weights, is_view=False):
         """Propose a nested finer candidate level by splitting the highest-burden working concepts.
@@ -2161,7 +2266,8 @@ class ConceptModel:
         top principal component when unsupervised), refined by local 2-component Gaussian EM with
         empirical-Bayes shrinkage toward the parent's full-stream mean and variance, and nested
         inside the current working level with exact parent pointers. Unsplit concepts retain
-        their full accumulated counts and table sums so promotion never loses prior evidence.
+        their full accumulated counts, table sums, and conditional cross-moments so promotion
+        never loses prior evidence.
         """
         out = getattr(self, 'outcome', None)
         if out is None or not getattr(self, 'levels', None):
@@ -2340,9 +2446,16 @@ class ConceptModel:
                 for c_id in split_ids:
                     cand_counts[c_id] = 0.0
         cand_cond = None
-        if cond is not None and k_new <= self._cond_max_concepts(cond['d']) and k_new > int(cond['k']):
+        if cond is not None and k_new <= self._cond_max_concepts(cond['d'], cond['L']) and k_new > int(cond['k']):
             cand_cond = self._init_cond_stats(cond['basis'], label=cond.get('label'),
                                               level=len(self.levels), k=k_new)
+            if (cand_cond is not None and int(cond['level']) == len(self.levels) - 1
+                    and int(cond['k']) == k_cur and int(cand_cond['d']) == int(cond['d'])):
+                # Preserve exact full-stream conditional cross-moments for every unsplit concept.
+                for key in ('C', 'Ux', 'Uy', 'Mxx', 'Mxy'):
+                    cand_cond[key][:k_cur] = cond[key]
+                    for c_id in split_ids:
+                        cand_cond[key][c_id] = 0.0
         return [dict(k=k_new, statistics=new_stats, parents=nest, parent=parent_map,
                      table=cand_table, counts=cand_counts,
                      total=0, checks=0, online=True, cond=cand_cond)]
@@ -2377,7 +2490,12 @@ class ConceptModel:
         return chain
 
     def _outcome_live_nll(self, data, values, grid=(2., 8.)):
-        """The NLL of the outcome on the held out rows, aligned with semantic base and conditional operator."""
+        """The NLL of the outcome on the held out rows, aligned with semantic base and conditional operator.
+
+        Also caches a transient ``self._live_head`` snapshot so live Q&A generation during
+        streaming training predicts from the exact same calibrated head that produced the metric.
+        """
+        self._live_head = None
         out = getattr(self, 'outcome', None)
         if out is None or values is None:
             return None
@@ -2407,81 +2525,133 @@ class ConceptModel:
         sem_basis = (np.asarray(cond['basis'], np.float32)
                      if (cond is not None and cond.get('basis') is not None and is_large)
                      else None)
-        # Precompute per-level mass, distinct, and semantic tilt factor once in float32.
         lv_stats = []
-        sem_exp = None
         if counts:
             for c_raw in counts:
                 mass64, distinct64 = self._count_mass_distinct(c_raw)
                 mass = mass64.astype(np.float32)
                 distinct = np.maximum(distinct64, 1).astype(np.float32)
                 lv_stats.append((c_raw, mass, distinct))
-            if sem_basis is not None and float(lv_stats[-1][1].sum()) > 0.:
-                c_last, m_last, _ = lv_stats[-1]
+        eval_grid = (2.0, 8.0, 16.0, 32.0, 64.0) if is_large else grid
+        best = None
+        best_kappa = float(eval_grid[0])
+        best_p = None
+        if counts:
+            # Fast exact kappa selection on unique held-out targets, then materialize full (K, V) once.
+            uniq_y, y_inv = np.unique(y, return_inverse=True)
+            prior_sub = prior[uniq_y].astype(np.float64)
+            lv_sub = [(self._count_slice_cols(c_raw, uniq_y, np.float64),
+                       mass.astype(np.float64), distinct.astype(np.float64))
+                      for c_raw, mass, distinct in lv_stats]
+            for kappa in eval_grid:
+                p_sub = None
+                prob = None
+                for l, ((c_s, m64, d64), t) in enumerate(zip(lv_sub, memberships)):
+                    w = float(kappa) * d64
+                    if l < len(parents) and parents[l] is not None:
+                        base_sub = self._apply_parents(parents[l], p_sub, np.float64)
+                    else:
+                        base_sub = np.broadcast_to(prior_sub, (c_s.shape[0], prior_sub.size))
+                    p_sub = (c_s + w[:, None] * base_sub) / (m64 + w)[:, None]
+                    prob = np.einsum('ik,ki->i', t, p_sub[:, y_inv])
+                held = float(-np.log(np.maximum(prob, 1e-300)).mean())
+                if best is None or held < best:
+                    best = held
+                    best_kappa = float(kappa)
+            # Materialize full float32 probability table once for the winning kappa.
+            kf = np.float32(best_kappa)
+            p_plain = None
+            base_last = None
+            for l, (c_raw, mass, distinct) in enumerate(lv_stats):
+                w = kf * distinct
+                if l < len(parents) and parents[l] is not None:
+                    base = self._apply_parents(parents[l], p_plain, np.float32)
+                else:
+                    base = np.broadcast_to(prior, (c_raw.shape[0], prior.size))
+                if l == len(lv_stats) - 1:
+                    base_last = base
+                p_new = (w[:, None] * base).astype(np.float32, copy=True)
+                self._add_counts_into(c_raw, p_new, np.float32)
+                p_new /= (mass + w)[:, None]
+                p_plain = p_new
+            best_p = p_plain
+            if sem_basis is not None and base_last is not None and float(lv_stats[-1][1].sum()) > 0.:
+                c_last, m_last, d_last = lv_stats[-1]
                 tsum = np.asarray(c_last @ sem_basis, dtype=np.float32)
                 sc = np.clip((tsum / np.maximum(m_last[:, None], np.float32(1e-12))) @ sem_basis.T, -30., 30.)
-                sem_exp = np.exp(sc)
-        eval_grid = (8.0,) if (is_large and counts and float(lv_stats[-1][1].sum()) >= 50_000) else grid
-        best = None
-        best_p = None
-        for kappa in eval_grid:
-            kf = np.float32(kappa)
-            q = None
-            p = None
-            if counts:
-                prob = None
-                for l, ((c_raw, mass, distinct), t) in enumerate(zip(lv_stats, memberships)):
-                    w = kf * distinct
-                    if l < len(parents) and parents[l] is not None:
-                        base = self._apply_parents(parents[l], p, np.float32)
-                    else:
-                        base = np.broadcast_to(prior, (c_raw.shape[0], prior.size))
-                    if l == len(counts) - 1 and sem_exp is not None:
-                        base = base * sem_exp
-                        base = base / np.maximum(base.sum(-1, keepdims=True), np.float32(1e-30))
-                    p_new = (w[:, None] * base).astype(np.float32, copy=True)
-                    self._add_counts_into(c_raw, p_new, np.float32)
-                    p_new /= (mass + w)[:, None]
-                    p = p_new
-                    prob = np.einsum('ik,ki->i', t, p[:, y].astype(np.float64))
-                q = prob
-            if identity is not None and q is None:
+                np.exp(sc, out=sc)
+                sc *= base_last
+                sc /= np.maximum(sc.sum(-1, keepdims=True), np.float32(1e-30))
+                w_last = kf * d_last
+                sc *= w_last[:, None]
+                self._add_counts_into(c_last, sc, np.float32)
+                sc /= (m_last + w_last)[:, None]
+                prob_sem = np.einsum('ik,ki->i', memberships[-1], sc[:, y].astype(np.float64))
+                held_sem = float(-np.log(np.maximum(prob_sem, 1e-300)).mean())
+                if held_sem < best:
+                    best = held_sem
+                    best_p = sc
+                del base_last
+        elif identity is not None:
+            for kappa in eval_grid:
                 q = self._identity_prob(identity, codes, y, kappa)
-            if q is None:
-                return None
-            held = float(-np.log(np.maximum(q, 1e-300)).mean())
-            if best is None or held < best:
-                best = held
-                best_p = p
+                held = float(-np.log(np.maximum(q, 1e-300)).mean())
+                if best is None or held < best:
+                    best = held
+                    best_kappa = float(kappa)
+        else:
+            return None
+
+        best_cond = None
         if best_p is not None and cond is not None and float(cond['C'].sum()) >= 512 and cond['level'] < len(memberships):
             use_fine = cond['level'] < len(memberships) - 1
-            mu_work = self._working_mu_x(cond.get('label')) if use_fine else None
-            c_tot = float(cond['C'].sum())
-            if is_large:
-                lam = max(400.0, min(4000.0, (1600.0 if use_fine else 400.0) * max(1.0, c_tot / 2_000_000.0)))
+            mu_work = self._working_mu_x(cond.get('label'), basis_proj=cond.get('B')) if use_fine else None
+            lam_grid = ((150.0, 400.0) if cond.get('B') is not None else (400.0, 1200.0)) if is_large else (10.0,)
+            betas = (8.0, 12.0, 16.0, 20.0) if is_large else (1.0, 2.0)
+            known_idx = np.flatnonzero(known)
+            if is_large and len(known_idx) > 1024:
+                sel = np.linspace(0, len(known_idx) - 1, 1024, dtype=np.int64)
+                sub_mask = known_idx[sel]
+                m_cond = memberships[cond['level']][sel]
+                m_work = memberships[-1][sel]
+                y_sub = y[sel]
             else:
-                lam = 10.0
-            betas = (12.0, 16.0, 20.0) if is_large else (1.0, 2.0)
-            solved = self._solve_conditional(cond, lam, mu_work=mu_work)
-            if solved is not None:
-                known_idx = np.flatnonzero(known)
-                if is_large and len(known_idx) > 512:
-                    sel = np.linspace(0, len(known_idx) - 1, 512, dtype=np.int64)
-                    sub_mask = known_idx[sel]
-                    m_cond = memberships[cond['level']][sel]
-                    m_work = memberships[-1][sel]
-                    y_sub = y[sel]
+                sub_mask = known_idx
+                m_cond = memberships[cond['level']]
+                m_work = memberships[-1]
+                y_sub = y
+            sub_data = self._rows_at(data, sub_mask)
+            # Precompute chunked log(m_work @ best_p) once across all candidate lambdas.
+            tw32 = np.asarray(m_work, dtype=np.float32)
+            log_p_chunks = []
+            for start in range(0, len(y_sub), 256):
+                t_ch = tw32[start:start + 256]
+                if t_ch.shape[1] >= 32:
+                    active = np.flatnonzero(t_ch.max(axis=0) > 1e-7)
+                    p_b = np.maximum(t_ch[:, active] @ best_p[active], 1e-30) if len(active) else np.maximum(t_ch @ best_p, 1e-30)
                 else:
-                    sub_mask = known_idx
-                    m_cond = memberships[cond['level']]
-                    m_work = memberships[-1]
-                    y_sub = y
-                theta = self._conditional_theta(solved, self._rows_at(data, sub_mask), m_cond, t_work=m_work)
-                lls = self._conditional_grid_ll(m_work, best_p, theta, y_sub, cond['basis'], betas)
+                    p_b = np.maximum(t_ch @ best_p, 1e-30)
+                log_p_chunks.append(np.log(p_b))
+            for lam in lam_grid:
+                solved = self._solve_conditional(cond, lam, mu_work=mu_work)
+                if solved is None:
+                    continue
+                theta = self._conditional_theta(solved, sub_data, m_cond, t_work=m_work)
+                lls = self._conditional_grid_ll(m_work, best_p, theta, y_sub, cond['basis'], betas,
+                                                log_p_chunks=log_p_chunks)
                 for b in betas:
                     cand_nll = float(-lls[float(b)].mean())
                     if cand_nll < best:
                         best = cand_nll
+                        best_cond = dict(solved, beta=float(b))
+        if best_p is not None:
+            self._live_head = dict(
+                categories=[f't{v}' for v in range(out['categories'])],
+                probability=best_p,
+                prior=prior,
+                kappa=best_kappa,
+                conditional=best_cond,
+            )
         return best
 
     def _outcome_review(self, data, values):
@@ -2524,7 +2694,7 @@ class ConceptModel:
                 prob = np.einsum('ik,ki->i', t, p[:, y_inv])
             return p, prob
 
-        kappas = (0.5, 2., 8., 16.)
+        kappas = (0.5, 2., 8., 16., 32.)
         best = None
         for kappa in kappas:
             p, prob = reading(kappa)
@@ -2575,13 +2745,13 @@ class ConceptModel:
                     break
                 anc = np.asarray(p_mat, dtype=np.float64).argmax(0)[anc]
             if anc is not None:
-                lam_p = 400.0 if int(out['categories']) > 256 else 10.0
+                lam_p = (150.0 if old_cond.get('B') is not None else 400.0) if int(out['categories']) > 256 else 10.0
                 solved_old = self._solve_conditional(old_cond, lam_p)
                 if solved_old is not None:
                     cand_cond['prior_W'] = solved_old['W']
                     cand_cond['prior_map'] = anc
 
-        if len(self.levels) >= self.max_levels and len(self.levels) > 2:
+        if len(self.levels) >= self._effective_max_levels() and len(self.levels) > 2:
             protected = {0, len(self.levels) - 1}
             if old_cond is not None and cand_cond is None:
                 protected.add(int(old_cond['level']))
@@ -2696,7 +2866,7 @@ class ConceptModel:
         # Levels between the general concepts and the working level: spaced by genuine ~2x resolution
         # steps so small samples never cram redundant layers and online morphogenesis grows both layers
         # and concepts organically as more rows arrive.
-        init_slots = min(self.max_levels - 2,
+        init_slots = min(self._effective_max_levels() - 2,
                          max(0, int(np.floor(np.log2(max(working['k'], 2) / max(first['k'], 1)))) - 1))
         positions = self._ladder(first['k'], working['k'], init_slots)
         levels, current = [], None
@@ -2960,7 +3130,8 @@ class ConceptModel:
             head['graph'] = bool(chosen.get('graph', True))
         head['probability'] = self._head_read(head)
         if cond is not None and float(cond['C'].sum()) > 1e-6:
-            mu_work = self._working_mu_x(cond.get('label')) if int(cond['level']) < len(self.levels) - 1 else None
+            mu_work = (self._working_mu_x(cond.get('label'), basis_proj=cond.get('B'))
+                       if int(cond['level']) < len(self.levels) - 1 else None)
             if user_chosen:
                 c_beta = float(chosen.get('cond_beta', 0.) or 0.)
                 c_lam = chosen.get('cond_lam')
@@ -2985,8 +3156,8 @@ class ConceptModel:
                     y_all = y_all[sel]
                     x_all = tuple(part[sel] for part in x_all)
                     ll_base = ll_base[sel]
-                lam_grid = (100., 400., 1600., 4000.) if is_large else (1., 5., 20., 100.)
-                beta_grid = (4., 8., 12., 16., 20.) if is_large else (0.5, 1., 2., 4., 8.)
+                lam_grid = ((50., 150., 400., 1200.) if cond.get('B') is not None else (100., 400., 1600., 4000.)) if is_large else (1., 5., 20., 100.)
+                beta_grid = (4., 8., 12., 16., 20., 24.) if is_large else (0.5, 1., 2., 4., 8.)
                 tol = 1.0 if is_large else 1.2
                 # Precompute chunked log(t_work @ head['probability']) once across all lambdas.
                 prob32 = np.asarray(head['probability'], dtype=np.float32)
@@ -3242,6 +3413,8 @@ class ConceptModel:
 
     def predict_proba(self, frame, label):
         head = getattr(self, 'observed_targets', {}).get(label)
+        if head is None and label not in getattr(self.encoder, 'categorical', ()):
+            head = getattr(self, '_live_head', None)
         observed = frame.drop(columns=[*self.labels, label], errors='ignore') if hasattr(frame, 'drop') else frame
         data = self.encoder.transform(observed)
         cond = head.get('conditional') if head is not None else None

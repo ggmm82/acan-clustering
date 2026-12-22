@@ -16,7 +16,7 @@ COMMON = dict(protocol='controlled-v1', routing_profile='concept-pairs-v1', arch
               validation_batches=8, milestone_steps=0, chat_probes=False, probe_prompts=[], auto_resume=False,
               passes=0, warm_start=False, vocabulary=32000, concept_piece=1_000_000)
 TABULAR = dict(tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
-               tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
+               tabular_max_concepts=0, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
                tabular_refine_rows=20_000, tabular_decode_temperature=1.0, tabular_covariance=False)
 EXTRA = {**COMMON, **TABULAR}
 # Retired options from earlier versions: accepted from older saved projects and ignored.
@@ -52,14 +52,14 @@ def validate_options(options, legacy=False):
     for key, lo, label in [('tabular_context', 1, 'Contesto'),
                            ('tabular_start_dim', 0, 'Dimensione embedding'),
                            ('tabular_feature_segments', 1, 'Segmenti di contesto'),
-                           ('tabular_max_concepts', 2, 'Concetti massimi'),
+                           ('tabular_max_concepts', 0, 'Concetti massimi (0 = automatico dalla RAM)'),
                            ('tabular_max_tokens', 0, 'Token massimi'),
                            ('tabular_step_rows', 1, 'Token per passo'),
                            ('tabular_max_rows', 0, 'Righe di addestramento'),
                            ('tabular_refine_rows', 2, 'Righe su cui il grafo impara crescendo')]:
         value = extra[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value < lo:
-            raise ValueError(f'{label}: un intero maggiore o uguale a {lo}.')
+        if isinstance(value, bool) or not isinstance(value, int) or value < lo or (key == 'tabular_max_concepts' and value == 1):
+            raise ValueError(f'{label}: un intero maggiore o uguale a {lo}' + (' (oppure >= 2).' if key == 'tabular_max_concepts' else '.'))
     temperature = extra['tabular_decode_temperature']
     if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature <= 0:
         raise ValueError('Temperatura di decodifica: un numero positivo.')

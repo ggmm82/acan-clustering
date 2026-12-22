@@ -1,6 +1,6 @@
 """
-ACAN 13: Algebraic Concept Attention Network
-============================================
+ACAN 13.1: Algebraic Concept Attention Network
+==============================================
 
 Unified white-box concept discovery on heterogeneous relational tables and
 causal tabular text modeling through a single ``ConceptModel`` engine.
@@ -8,7 +8,7 @@ causal tabular text modeling through a single ``ConceptModel`` engine.
 
 from .core.concepts import ConceptModel
 
-__version__ = "13.0.0"
+__version__ = "13.1.0"
 __all__ = [
     "ConceptModel",
     "ModularClusterNet",

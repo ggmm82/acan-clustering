@@ -423,3 +423,35 @@ class StructureProgressTest(unittest.TestCase):
             edges=[])
         self.assertIn('lm-network-graph', str(graph_section(empty_item)))
         self.assertNotIn('lm-network-graph', str(concept_footprint_view(empty_item)))
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_tabular_13_1_gui_progress_and_footprint_alignment(self):
+        from acan.vis.long_training import footprint_view, profile, queue_table
+
+        cfg = dict(profile(False), total_steps=100, tabular_max_concepts=0,
+                   series=dict(id='q1', order=0, variant='queue', label='corpus.txt'))
+        progress = dict(
+            step=0, tokens_trained=1_000_000, tokens_per_second=8500.0,
+            validation_nll=5.42, best_validation_nll=5.42, baseline_nll=10.37,
+            budget_bytes=1400 * 1024 ** 2, memory_peak_bytes=980 * 1024 ** 2,
+            reading=dict(profile='concept-pairs-v1', vocabulary=32000),
+            concepts_per_level=[4, 10, 23, 56, 81, 117, 170, 246, 357],
+            network=dict(layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580, cond_concepts=357),
+            structure=dict(phase='learn', done=1_000_000, piece=2_000_000, learned=1_000_000,
+                           speed=8500.0, live_nll=5.42, cond_concepts=357, label='lettura e statistiche'),
+            tabular_next=True,
+        )
+        job = dict(id='j0', status='running', checkpoint=None, error=None, progress=progress, config=cfg)
+        q_html = str(queue_table([job]))
+        self.assertIn('50%', q_html)
+        self.assertIn('lettura e statistiche: 1,000,000 di 2,000,000 righe', q_html)
+        item = dict(progress=progress, config=cfg, status='running', checkpoint_bytes=0,
+                    checkpoints=None, token_bytes=1024, corpus_bytes=2048,
+                    disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
+        fp_html = str(footprint_view(item))
+        self.assertIn('ACAN 13.1', fp_html)
+        self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
+        self.assertIn('automatico dalla RAM', fp_html)
+        self.assertNotIn('L²(π)', fp_html)
+        self.assertNotIn('predecessori discreti', fp_html)
+
