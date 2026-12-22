@@ -157,6 +157,15 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
+    if isinstance(resume, dict):
+        res_rows = resume.get('rows')
+        if res_rows is None and isinstance(resume.get('model'), dict):
+            res_rows = resume['model'].get('rows')
+        if res_rows is not None and total:
+            max_at = float(steps) * min(1.0, float(int(res_rows)) / max(float(total), 1.0))
+            cleaned = _clean_saved_trace(state.get('network_trace'), max(int(total // max(steps, 1)), 1), max_step=max_at)
+            if cleaned:
+                state['network_trace'] = cleaned
     limit = int(config.get('tabular_max_rows') or 0) or None
     spans = [(int(a), int(b)) for a, b in (bundles or [(0, total)])]
     counted = {'rows': 0}

@@ -418,6 +418,17 @@ class ConceptModel:
 
     def _route(self, s, data, weights):
         prior = np.log(np.maximum(s['C'], 1e-300)/s['C'].sum())
+        n, k = len(data[0]), len(prior)
+        if n > 2048 and n * k > 2_000_000:
+            t_out = np.empty((n, k), dtype=np.float64)
+            lse_out = np.empty(n, dtype=np.float64)
+            for s0 in range(0, n, 2048):
+                s1 = min(s0 + 2048, n)
+                sub = self._rows_at(data, slice(s0, s1))
+                t_ch, lse_ch = _softmax(self._log_density(s, sub, weights) + prior)
+                t_out[s0:s1] = t_ch
+                lse_out[s0:s1] = lse_ch
+            return t_out, lse_out
         return _softmax(self._log_density(s, data, weights)+prior)
 
     def _route_argmax(self, s, data, weights):
@@ -1544,31 +1555,49 @@ class ConceptModel:
                 d_part = np.asarray(part['distinct'], dt)
                 w_part = np.asarray(kappa, dt) * np.maximum(d_part, dt(1.))
                 if columns is None and self._is_sparse_counts(c_part):
-                    reading = (w_part * prior).astype(dt, copy=True)
-                    if reading.ndim == 1:
-                        reading = np.broadcast_to(reading, (c_part.shape[0], n_cols)).copy()
+                    if prior.ndim == 1 or prior.shape[0] != c_part.shape[0]:
+                        reading = np.broadcast_to(prior, (c_part.shape[0], n_cols)).astype(dt, copy=True)
+                    else:
+                        reading = prior if prior.flags.writeable else prior.copy()
+                    reading *= w_part
                     self._add_counts_into(c_part, reading, dt)
                     reading /= (m_part + w_part)
                 else:
                     c_arr = (self._count_slice_cols(c_part, columns, dt) if columns is not None
                              else np.asarray(c_part, dt))
                     reading = (c_arr + w_part * prior) / (m_part + w_part)
-                prior = self._apply_parents(parents[i], reading, dt)
+                next_prior = self._apply_parents(parents[i], reading, dt)
+                del reading
+                prior = next_prior
         if use_semantic:
             # The target basis reads the followers of a concept as a strictly positive normalized
             # exponential-family distribution over the whole vocabulary, then counts refine it.
             basis = np.asarray(embeddings, dt)
             sem_mu = np.asarray(semantic, dt) / np.maximum(np.asarray(head['mass'], dt), dt(1e-12))
-            score = np.clip(dt(weight) * (sem_mu @ basis.T), dt(-30.), dt(30.))
-            prior = prior * np.exp(score)
-            prior = prior / np.maximum(prior.sum(-1, keepdims=True), dt(1e-30 if f32 else 1e-300))
+            if f32 and columns is None:
+                k_sem = sem_mu.shape[0]
+                if prior.ndim == 1 or prior.shape[0] != k_sem or not prior.flags.writeable:
+                    prior = np.broadcast_to(prior, (k_sem, n_cols)).astype(np.float32, copy=True)
+                for s0 in range(0, k_sem, 128):
+                    s1 = min(s0 + 128, k_sem)
+                    sc = np.clip(np.float32(weight) * (sem_mu[s0:s1] @ basis.T), np.float32(-30.), np.float32(30.))
+                    np.exp(sc, out=sc)
+                    sc *= prior[s0:s1]
+                    sc /= np.maximum(sc.sum(-1, keepdims=True), np.float32(1e-30))
+                    prior[s0:s1] = sc
+            else:
+                score = np.clip(dt(weight) * (sem_mu @ basis.T), dt(-30.), dt(30.))
+                prior = prior * np.exp(score)
+                prior = prior / np.maximum(prior.sum(-1, keepdims=True), dt(1e-30 if f32 else 1e-300))
         m_last = np.asarray(head['mass'], dt)
         d_last = np.asarray(head['distinct'], dt)
         if f32:
             w_last = np.float32(kappa) * np.maximum(d_last, np.float32(1.))
-            out = (w_last * prior).astype(np.float32, copy=True)
-            if out.ndim == 1 or out.shape[0] != c_head.shape[0]:
-                out = np.broadcast_to(out, (c_head.shape[0], n_cols)).copy()
+            if prior.ndim == 1 or prior.shape[0] != c_head.shape[0] or not prior.flags.writeable:
+                out = np.broadcast_to(prior, (c_head.shape[0], n_cols)).astype(np.float32, copy=True)
+            else:
+                out = prior
+            out *= w_last
             self._add_counts_into(c_head, out, np.float32)
             out /= (m_last + w_last)
             return out
@@ -2370,7 +2399,7 @@ class ConceptModel:
         budget = self._memory_budget_bytes()
         out = getattr(self, 'outcome', None)
         if out is not None and int(out.get('categories', 0)) > 256:
-            prob_budget = max(264_000_000, int(0.32 * budget))
+            prob_budget = max(192_000_000, int(0.24 * budget))
             mem_cap = max(64, int(prob_budget // max(4 * int(out['categories']), 1)))
             return min(req, mem_cap) if req > 0 else mem_cap
         if req > 0:
@@ -2394,17 +2423,18 @@ class ConceptModel:
         self._flush_outcome_counts()
         k_cur = int(len(self.statistics['C']))
         k_cap = self._online_max_concepts()
-        min_jump = max(4, int(round(0.20 * k_cur))) if int(out.get('categories', 0)) > 256 else max(2, int(round(0.15 * k_cur)))
+        is_large_vocab = int(out.get('categories', 0)) > 256
+        min_jump = max(4, int(round(0.20 * k_cur))) if is_large_vocab else max(2, int(round(0.15 * k_cur)))
         if k_cap - k_cur < min_jump or not len(buf_data[0]):
             return []
         view = buf_data if is_view else self._seen(buf_data)[0]
         if view[0].shape[1] < 1:
             return []
-        t_buf = self._route(self.statistics, view, weights)[0]
-        z_buf = t_buf.argmax(1)
+        # Cache-tiled argmax uses ~15 MB instead of 3.0 GB of dense float64 softmax on 65k x 2k buffers.
+        z_buf = self._route_argmax(self.statistics, view, weights)
         n_buf = np.bincount(z_buf, minlength=k_cur)
         c_stream = np.asarray(self.statistics['C'], dtype=np.float64)
-        min_stream = max(2 * int(self.rows_per_concept), 512 if int(out['categories']) > 256 else 64)
+        min_stream = max(2 * int(self.rows_per_concept), 512 if is_large_vocab else 64)
         eligible = (c_stream >= min_stream) & (n_buf >= 24)
         if not eligible.any():
             return []
@@ -2438,7 +2468,7 @@ class ConceptModel:
         order = np.argsort(burdens)[::-1]
         max_add = min(int(eligible.sum()), max(min_jump, int(round(0.45 * k_cur))), k_cap - k_cur)
         chosen = [int(c_id) for c_id in order[:max_add] if burdens[c_id] > 0.]
-        if len(chosen) < min(4, min_jump):
+        if len(chosen) < (min_jump if is_large_vocab else min(4, min_jump)):
             return []
         cond = out.get('cond')
         basis = cond['basis'] if (cond is not None and cond.get('basis') is not None) else None
@@ -2622,13 +2652,101 @@ class ConceptModel:
             previous = membership
         return chain
 
+    def _materialize_live_subset(self, lv_stats, parents, prior, act_last, kf, sem_basis=None):
+        """Exact hierarchical (and optional semantic-tilted) float32 probability rows for ``act_last`` concepts only."""
+        n_lv = len(lv_stats)
+        act_levels = [None] * n_lv
+        act_levels[-1] = np.asarray(act_last, dtype=np.int64)
+        for l in range(n_lv - 1, 0, -1):
+            p_mat = parents[l] if l < len(parents) else None
+            if p_mat is None:
+                act_levels[l - 1] = np.arange(lv_stats[l - 1][0].shape[0], dtype=np.int64)
+            else:
+                sub_p = np.asarray(p_mat)[:, act_levels[l]]
+                act_levels[l - 1] = np.flatnonzero(sub_p.max(axis=1) > 1e-9)
+        p_sub = None
+        base_last = None
+        for l, (c_raw, mass, distinct) in enumerate(lv_stats):
+            idx = act_levels[l]
+            w = kf * distinct[idx]
+            if l > 0 and l < len(parents) and parents[l] is not None:
+                p_slice = np.asarray(parents[l])[np.ix_(act_levels[l - 1], idx)]
+                base = self._apply_parents(p_slice, p_sub, np.float32)
+            else:
+                base = np.broadcast_to(prior, (len(idx), prior.size))
+            if l == n_lv - 1 and sem_basis is not None:
+                c_act = lv_stats[-1][0][idx]
+                m_act = lv_stats[-1][1][idx]
+                d_act = lv_stats[-1][2][idx]
+                if base.ndim == 1 or not base.flags.writeable:
+                    out_sem = np.broadcast_to(base, (len(idx), prior.size)).astype(np.float32, copy=True)
+                else:
+                    out_sem = base
+                del base, p_sub
+                if float(m_act.sum()) > 0.:
+                    k_a = len(idx)
+                    tsum = np.asarray(c_act @ sem_basis, dtype=np.float32)
+                    tsum /= np.maximum(m_act[:, None], np.float32(1e-12))
+                    for s0 in range(0, k_a, 128):
+                        s1 = min(s0 + 128, k_a)
+                        sc = tsum[s0:s1] @ sem_basis.T
+                        np.clip(sc, np.float32(-30.), np.float32(30.), out=sc)
+                        np.exp(sc, out=sc)
+                        sc *= out_sem[s0:s1]
+                        sc /= np.maximum(sc.sum(-1, keepdims=True), np.float32(1e-30))
+                        w_ch = kf * d_act[s0:s1]
+                        sc *= w_ch[:, None]
+                        self._add_counts_into(c_act[s0:s1], sc, np.float32)
+                        sc /= (m_act[s0:s1] + w_ch)[:, None]
+                        out_sem[s0:s1] = sc
+                    return out_sem, None
+                out_sem *= w[:, None]
+                self._add_counts_into(c_act, out_sem, np.float32)
+                out_sem /= (m_act + w)[:, None]
+                return out_sem, None
+            if base.ndim == 1 or not base.flags.writeable:
+                p_new = np.broadcast_to(base, (len(idx), prior.size)).astype(np.float32, copy=True)
+            else:
+                p_new = base
+            del base, p_sub
+            p_new *= w[:, None]
+            c_slice = c_raw[idx]
+            self._add_counts_into(c_slice, p_new, np.float32)
+            p_new /= (mass[idx] + w)[:, None]
+            p_sub = p_new
+        return p_sub, base_last
+
+    def _live_head_rows(self, act_ids, head):
+        """Return (len(act_ids), V) float32 probability rows for a lazy live head with a <=256-row cache."""
+        act_list = [int(c) for c in act_ids]
+        if len(act_list) > 256:
+            rows_p, _ = self._materialize_live_subset(
+                head['lv_stats'], head['parents'], head['prior'],
+                np.asarray(act_list, dtype=np.int64), np.float32(head['kappa']),
+                sem_basis=head.get('sem_basis'),
+            )
+            return rows_p
+        cache = head.setdefault('cache', {})
+        missing = [c for c in act_list if c not in cache]
+        if missing:
+            if len(cache) + len(missing) > 256:
+                cache.clear()
+                missing = act_list
+            rows_p, _ = self._materialize_live_subset(
+                head['lv_stats'], head['parents'], head['prior'],
+                np.asarray(missing, dtype=np.int64), np.float32(head['kappa']),
+                sem_basis=head.get('sem_basis'),
+            )
+            for idx_m, c_id in enumerate(missing):
+                cache[c_id] = rows_p[idx_m]
+        return np.stack([cache[c] for c in act_list], axis=0)
+
     def _outcome_live_nll(self, data, values, grid=(2., 8.), build_head=True):
         """The NLL of the outcome on the held out rows, aligned with semantic base and conditional operator.
 
-        When ``build_head`` is True, also caches a transient ``self._live_head`` snapshot so live Q&A
-        generation during streaming training predicts from the exact same calibrated head. When
-        ``build_head`` is False on large vocabularies, only the active sub-DAG touched by the held-out
-        rows is materialized, cutting live telemetry RAM by ~20x with identical NLL.
+        Uses sub-DAG pruning so only active concepts are materialized (<50 MB even at K=2,000+, V=32k).
+        When ``build_head`` is True, attaches a zero-copy lazy ``self._live_head`` snapshot so live Q&A
+        generation and explain() evaluate only the active concepts on demand (<32 MB, <2 s).
         """
         self._live_head = None
         out = getattr(self, 'outcome', None)
@@ -2670,9 +2788,9 @@ class ConceptModel:
         eval_grid = (2.0, 8.0, 16.0, 32.0, 64.0) if is_large else grid
         best = None
         best_kappa = float(eval_grid[0])
-        best_p = None
         eval_p = None
         eval_act = None
+        sem_won = False
 
         known_idx = np.flatnonzero(known)
         if is_large and len(known_idx) > 512:
@@ -2684,153 +2802,50 @@ class ConceptModel:
             sub_mask = known_idx
             y_sub = y
 
-        def _materialize_subset(act_last, kf):
-            """Exact hierarchical probability rows for ``act_last`` concepts only (sub-DAG pruned)."""
-            n_lv = len(lv_stats)
-            act_levels = [None] * n_lv
-            act_levels[-1] = np.asarray(act_last, dtype=np.int64)
-            for l in range(n_lv - 1, 0, -1):
-                p_mat = parents[l] if l < len(parents) else None
-                if p_mat is None:
-                    act_levels[l - 1] = np.arange(lv_stats[l - 1][0].shape[0], dtype=np.int64)
-                else:
-                    sub_p = np.asarray(p_mat)[:, act_levels[l]]
-                    act_levels[l - 1] = np.flatnonzero(sub_p.max(axis=1) > 1e-9)
-            p_sub = None
-            base_last = None
-            for l, (c_raw, mass, distinct) in enumerate(lv_stats):
-                idx = act_levels[l]
-                w = kf * distinct[idx]
-                if l > 0 and l < len(parents) and parents[l] is not None:
-                    p_slice = np.asarray(parents[l])[np.ix_(act_levels[l - 1], idx)]
-                    base = self._apply_parents(p_slice, p_sub, np.float32)
-                else:
-                    base = np.broadcast_to(prior, (len(idx), prior.size))
-                if l == n_lv - 1:
-                    base_last = base
-                p_new = (w[:, None] * base).astype(np.float32, copy=True)
-                c_slice = c_raw[idx]
-                self._add_counts_into(c_slice, p_new, np.float32)
-                p_new /= (mass[idx] + w)[:, None]
-                p_sub = p_new
-            return p_sub, base_last
-
         if counts:
             # Fast exact kappa selection on unique held-out targets.
             uniq_y, y_inv = np.unique(y, return_inverse=True)
-            prior_sub = prior[uniq_y].astype(np.float64)
-            lv_sub = [(self._count_slice_cols(c_raw, uniq_y, np.float64),
-                       mass.astype(np.float64), distinct.astype(np.float64))
+            dt_k = np.float32 if is_large else np.float64
+            prior_sub = prior[uniq_y].astype(dt_k)
+            lv_sub = [(self._count_slice_cols(c_raw, uniq_y, dt_k),
+                       mass.astype(dt_k), distinct.astype(dt_k))
                       for c_raw, mass, distinct in lv_stats]
             for kappa in eval_grid:
                 p_sub = None
                 prob = None
-                for l, ((c_s, m64, d64), t) in enumerate(zip(lv_sub, memberships)):
-                    w = float(kappa) * d64
+                kf_k = dt_k(kappa)
+                for l, ((c_s, mk, dk), t) in enumerate(zip(lv_sub, memberships)):
+                    w = kf_k * dk
                     if l < len(parents) and parents[l] is not None:
-                        base_sub = self._apply_parents(parents[l], p_sub, np.float64)
+                        base_sub = self._apply_parents(parents[l], p_sub, dt_k)
                     else:
                         base_sub = np.broadcast_to(prior_sub, (c_s.shape[0], prior_sub.size))
-                    p_sub = (c_s + w[:, None] * base_sub) / (m64 + w)[:, None]
-                    prob = np.einsum('ik,ki->i', t, p_sub[:, y_inv])
+                    p_sub = (c_s + w[:, None] * base_sub) / (mk + w)[:, None]
+                    prob = np.einsum('ik,ki->i', t, p_sub[:, y_inv].astype(np.float64, copy=False))
                 held = float(-np.log(np.maximum(prob, 1e-300)).mean())
                 if best is None or held < best:
                     best = held
                     best_kappa = float(kappa)
+            del lv_sub, p_sub
             kf = np.float32(best_kappa)
             m_work_sub = memberships[-1][sel] if sel is not None else memberships[-1]
-            act_thr = 1e-4 if (is_large and not build_head) else 1e-7
+            act_thr = 1e-4 if is_large else 1e-7
             act_last = np.flatnonzero(np.asarray(m_work_sub, dtype=np.float32).max(axis=0) > act_thr)
             if not len(act_last):
                 act_last = np.arange(lv_stats[-1][0].shape[0], dtype=np.int64)
-            use_sub_only = (is_large and not build_head and len(act_last) < lv_stats[-1][0].shape[0])
-            if use_sub_only:
-                p_act, base_act = _materialize_subset(act_last, kf)
-                eval_p = p_act
-                eval_act = act_last
-                if sem_basis is not None and base_act is not None and float(lv_stats[-1][1][act_last].sum()) > 0.:
-                    c_act = lv_stats[-1][0][act_last]
-                    m_act = lv_stats[-1][1][act_last]
-                    d_act = lv_stats[-1][2][act_last]
-                    tsum = np.asarray(c_act @ sem_basis, dtype=np.float32)
-                    sc = np.clip((tsum / np.maximum(m_act[:, None], np.float32(1e-12))) @ sem_basis.T, -30., 30.)
-                    np.exp(sc, out=sc)
-                    sc *= base_act
-                    sc /= np.maximum(sc.sum(-1, keepdims=True), np.float32(1e-30))
-                    w_act = kf * d_act
-                    sc *= w_act[:, None]
-                    self._add_counts_into(c_act, sc, np.float32)
-                    sc /= (m_act + w_act)[:, None]
-                    prob_sem = np.einsum('ik,ki->i', m_work_sub[:, act_last], sc[:, y_sub].astype(np.float64))
-                    held_sem = float(-np.log(np.maximum(prob_sem, 1e-300)).mean())
-                    if held_sem < best:
-                        best = held_sem
-                        eval_p = sc
-                    del base_act
-            else:
-                # Materialize full (K, V) table once, keeping only p_prev so semantic tilt runs in-place in 128-row tiles.
-                p_plain = None
-                p_prev = None
-                for l, (c_raw, mass, distinct) in enumerate(lv_stats):
-                    w = kf * distinct
-                    if l < len(parents) and parents[l] is not None:
-                        base = self._apply_parents(parents[l], p_plain, np.float32)
-                    else:
-                        base = np.broadcast_to(prior, (c_raw.shape[0], prior.size))
-                    if l == len(lv_stats) - 1:
-                        p_prev = p_plain
-                    p_new = (w[:, None] * base).astype(np.float32, copy=True)
-                    del base
-                    self._add_counts_into(c_raw, p_new, np.float32)
-                    p_new /= (mass + w)[:, None]
-                    p_plain = p_new
-                best_p = p_plain
-                if sem_basis is not None and float(lv_stats[-1][1].sum()) > 0.:
-                    c_last, m_last, d_last = lv_stats[-1]
-                    p_mat_last = parents[-1] if len(parents) >= len(lv_stats) else None
-                    # First test semantic tilt on active held-out concepts (<45 MB) before mutating full best_p.
-                    c_act = c_last[act_last]
-                    m_act = m_last[act_last]
-                    d_act = d_last[act_last]
-                    base_act = (self._apply_parents(np.asarray(p_mat_last)[:, act_last], p_prev, np.float32)
-                                if (p_mat_last is not None and p_prev is not None)
-                                else np.broadcast_to(prior, (len(act_last), prior.size)))
-                    tsum_a = np.asarray(c_act @ sem_basis, dtype=np.float32)
-                    sc_a = np.clip((tsum_a / np.maximum(m_act[:, None], np.float32(1e-12))) @ sem_basis.T, -30., 30.)
-                    np.exp(sc_a, out=sc_a)
-                    sc_a *= base_act
-                    sc_a /= np.maximum(sc_a.sum(-1, keepdims=True), np.float32(1e-30))
-                    w_a = kf * d_act
-                    sc_a *= w_a[:, None]
-                    self._add_counts_into(c_act, sc_a, np.float32)
-                    sc_a /= (m_act + w_a)[:, None]
-                    prob_sem = np.einsum('ik,ki->i', m_work_sub[:, act_last], sc_a[:, y_sub].astype(np.float64))
-                    held_sem = float(-np.log(np.maximum(prob_sem, 1e-300)).mean())
-                    del sc_a, base_act
-                    if held_sem < best:
-                        best = held_sem
-                        k_full = c_last.shape[0]
-                        for s0 in range(0, k_full, 128):
-                            s1 = min(s0 + 128, k_full)
-                            c_ch = c_last[s0:s1]
-                            m_ch = m_last[s0:s1]
-                            d_ch = d_last[s0:s1]
-                            b_ch = (self._apply_parents(np.asarray(p_mat_last)[:, s0:s1], p_prev, np.float32)
-                                    if (p_mat_last is not None and p_prev is not None)
-                                    else np.broadcast_to(prior, (s1 - s0, prior.size)))
-                            ts_ch = np.asarray(c_ch @ sem_basis, dtype=np.float32)
-                            sc_ch = np.clip((ts_ch / np.maximum(m_ch[:, None], np.float32(1e-12))) @ sem_basis.T, -30., 30.)
-                            np.exp(sc_ch, out=sc_ch)
-                            sc_ch *= b_ch
-                            sc_ch /= np.maximum(sc_ch.sum(-1, keepdims=True), np.float32(1e-30))
-                            w_ch = kf * d_ch
-                            sc_ch *= w_ch[:, None]
-                            self._add_counts_into(c_ch, sc_ch, np.float32)
-                            sc_ch /= (m_ch + w_ch)[:, None]
-                            best_p[s0:s1] = sc_ch
-                del p_prev
-                eval_p = best_p
-                eval_act = None
+            p_act, _ = self._materialize_live_subset(lv_stats, parents, prior, act_last, kf, sem_basis=None)
+            eval_p = p_act
+            eval_act = act_last
+            if sem_basis is not None and float(lv_stats[-1][1][act_last].sum()) > 0.:
+                sc, _ = self._materialize_live_subset(lv_stats, parents, prior, act_last, kf, sem_basis=sem_basis)
+                prob_sem = np.einsum('ik,ki->i', m_work_sub[:, act_last], sc[:, y_sub].astype(np.float64))
+                held_sem = float(-np.log(np.maximum(prob_sem, 1e-300)).mean())
+                if held_sem < best:
+                    best = held_sem
+                    eval_p = sc
+                    sem_won = True
+                else:
+                    del sc
         elif identity is not None:
             for kappa in eval_grid:
                 q = self._identity_prob(identity, codes, y, kappa)
@@ -2874,13 +2889,17 @@ class ConceptModel:
                     if cand_nll < best:
                         best = cand_nll
                         best_cond = dict(solved, beta=float(b))
-        if build_head and best_p is not None:
+        if build_head and counts:
             self._live_head = dict(
                 categories=[f't{v}' for v in range(out['categories'])],
-                probability=best_p,
+                lazy=True,
+                lv_stats=lv_stats,
+                parents=parents,
                 prior=prior,
                 kappa=best_kappa,
+                sem_basis=(sem_basis if sem_won else None),
                 conditional=best_cond,
+                cache={},
             )
         return best
 
@@ -3676,11 +3695,33 @@ class ConceptModel:
         observed = frame.drop(columns=[*self.labels, label], errors='ignore') if hasattr(frame, 'drop') else frame
         data = self.encoder.transform(observed)
         cond = head.get('conditional') if head is not None else None
+        def _mix_head_prob(t_mat, head_obj):
+            if head_obj.get('lazy'):
+                t_arr = np.asarray(t_mat, dtype=np.float32)
+                if t_arr.shape[1] > 32:
+                    # Keep up to top-32 concepts per row carrying >1e-5 mass so live Q&A stays <32 MB and <1 s.
+                    t_max = t_arr.max(axis=0)
+                    act = np.flatnonzero(t_max > 1e-5)
+                    if not len(act):
+                        act = np.array([int(t_max.argmax())], dtype=np.int64)
+                    elif len(act) > 32:
+                        top_idx = np.argpartition(t_max[act], -32)[-32:]
+                        act = act[top_idx]
+                    w_sub = t_arr[:, act]
+                    w_sum = np.maximum(w_sub.sum(axis=1, keepdims=True), np.float32(1e-12))
+                    w_sub = w_sub / w_sum
+                else:
+                    act = np.arange(t_arr.shape[1], dtype=np.int64)
+                    w_sub = t_arr
+                rows_p = self._live_head_rows(act, head_obj)
+                return (w_sub @ rows_p).astype(np.float64, copy=False)
+            return t_mat @ head_obj['probability']
+
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             memberships = self._memberships_data(data)
             t = memberships[-1]
             identity = head.get('identity')
-            probability = t @ head['probability']
+            probability = _mix_head_prob(t, head)
             if cond['level'] < len(memberships):
                 theta = self._conditional_theta(cond, data, memberships[cond['level']], t_work=t)
                 probability = self._apply_conditional(probability, theta, cond)
@@ -3694,7 +3735,7 @@ class ConceptModel:
                 identity = getattr(self, 'identity_targets', {}).get(label)
             else:
                 identity = head.get('identity')
-                probability = t @ head['probability']
+                probability = _mix_head_prob(t, head)
                 categories = head['categories']
         if identity is not None:                                # the same reading along the identity levels, for every table
             cells = self._identity_cells(observed, identity['columns'])

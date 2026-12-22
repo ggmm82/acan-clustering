@@ -1108,10 +1108,14 @@ class TabularNextTokenModel:
 
 
 def save_fit_state(path, state):
-    """Persist chunked fit state so a paused training run resumes cleanly."""
+    """Persist chunked fit state atomically so an interrupted training run resumes cleanly."""
     import pickle
-    with open(path, 'wb') as stream:
+    from pathlib import Path
+    target = Path(path)
+    tmp = target.with_name(f'{target.name}.tmp')
+    with open(tmp, 'wb') as stream:
         pickle.dump(state, stream, protocol=4)
+    tmp.replace(target)
 
 
 def load_fit_state(path):

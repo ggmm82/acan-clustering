@@ -600,5 +600,48 @@ class OnlineGrowthTest(unittest.TestCase):
             self.assertEqual(os.environ.get('OPENBLAS_NUM_THREADS'), '4')
             self.assertEqual(os.environ.get('OMP_NUM_THREADS'), '4')
 
+    def test_tiled_route_and_lazy_live_head_parity_and_atomic_fit_state(self):
+        import tempfile
+        from pathlib import Path
+        from acan.core.concepts import _softmax
+        from acan.lm.tabular_lm import load_fit_state, save_fit_state
+
+        rng = np.random.default_rng(41)
+        x = rng.standard_normal((2400, 8)).astype(np.float32)
+        y = rng.integers(0, 12, 2400)
+        cal_x = rng.standard_normal((200, 8)).astype(np.float32)
+        cal_y = rng.integers(0, 12, 200)
+        model = ConceptModel(max_concepts=24, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        model.fit_chunks(
+            lambda skip=0: iter([(x[i:i + 400], y[i:i + 400]) for i in range(int(skip or 0), 2400, 400)]),
+            labels=(), calibration=cal_x, review_rows=400, outcome=12, calibration_outcome=cal_y,
+        )
+        # Verify tiled _route matches exact untiled softmax.
+        big_x = np.repeat(x[:300], 10, axis=0)  # 3000 rows > 2048 tile size
+        data_big = model._seen(model.encoder.transform(big_x))[0]
+        w0 = model._weights(0.)
+        t_tiled, lse_tiled = model._route(model.statistics, data_big, w0)
+        prior = np.log(np.maximum(model.statistics['C'], 1e-300) / model.statistics['C'].sum())
+        t_ref, lse_ref = _softmax(model._log_density(model.statistics, data_big, w0) + prior)
+        np.testing.assert_allclose(t_tiled, t_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(lse_tiled, lse_ref, rtol=1e-12, atol=1e-12)
+        # Verify lazy _live_head produces normalized probabilities without dense (K, V) matrix.
+        nll = model._outcome_live_nll(model.encoder.transform(cal_x), cal_y, build_head=True)
+        self.assertIsNotNone(nll)
+        self.assertTrue(model._live_head.get('lazy'))
+        self.assertNotIn('probability', model._live_head)
+        prob, cats = model.predict_proba(cal_x[:5], 'y')
+        self.assertEqual(prob.shape, (5, 12))
+        self.assertEqual(len(cats), 12)
+        np.testing.assert_allclose(prob.sum(1), 1.0, atol=1e-5)
+        model._live_head = None
+        # Verify atomic save_fit_state leaves no .tmp artifact.
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / 'fit_state.pkl'
+            save_fit_state(fp, {'rows': 12345})
+            self.assertEqual(load_fit_state(fp)['rows'], 12345)
+            self.assertFalse(fp.with_name('fit_state.pkl.tmp').exists())
+
+
 
 
