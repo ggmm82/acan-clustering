@@ -211,7 +211,11 @@ jobs:
         run: |
           image="ghcr.io/${REPOSITORY,,}-generative:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker tag acan-generative:test "$image"
-          docker push "$image"
+          for attempt in 1 2 3 4; do
+            if docker push "$image"; then break; fi
+            if [ "$attempt" -eq 4 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
           digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
           echo "image=$digest" >> "$GITHUB_OUTPUT"
       - name: Record worker provenance
@@ -331,7 +335,11 @@ jobs:
         run: |
           image="ghcr.io/${REPOSITORY,,}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker tag acan-candidate:test "$image"
-          docker push "$image"
+          for attempt in 1 2 3 4; do
+            if docker push "$image"; then break; fi
+            if [ "$attempt" -eq 4 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
           digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
           python scripts/release_pipeline.py seal --image "$digest"
       - name: Validate the sealed deployment Compose

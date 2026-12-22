@@ -47,41 +47,7 @@ def resume_after_restart(store):
 
 
 def _ensure_concept_graph(store, job):
-    """Populate network_graph and network_concepts from the latest saved checkpoint when missing on an idle job."""
-    progress = job.get('progress') or {}
-    if (job['config'].get('architecture') != 'concepts'
-            or job['status'] in ACTIVE
-            or not job.get('checkpoint')
-            or (progress.get('network_graph') or {}).get('nodes')):
-        return job
-    directory = store.directory('jobs', job['id'])
-    latest = directory / 'checkpoints' / job['checkpoint']
-    if not latest.exists():
-        return job
-    try:
-        from transformers import AutoTokenizer
-        from .concept_lm import default_budget, load
-        from .concept_trainer import judged_pieces
-        from .tokenizer import resolve
-        from .corpus_data import Blocks
-        tok_path, _ = resolve(store, job, job['config'])
-        tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=False, local_files_only=True)
-        budget = int(job['config'].get('concept_memory_mb') or 0) * (1 << 20) or default_budget()
-        loaded, _ = load(latest, budget_bytes=budget)
-        net = getattr(getattr(loaded, 'model', None), 'net', None)
-        if net is not None:
-            blocks = Blocks(directory, job['config']['sequence_length'], job['config']['seed'],
-                            job['config']['validation_batches'])
-            tune, _ = judged_pieces(blocks, job['config']['validation_batches'], disjoint=True)
-            docs = [p[:512] for p in tune[:8] if len(p) >= 2]
-            if docs:
-                progress = dict(progress,
-                                network_concepts=net.describe(docs, tokenizer.decode),
-                                network_graph=net.graph(docs, tokenizer.decode))
-                store.update(job['id'], progress=progress)
-                job['progress'] = progress
-    except Exception:
-        pass
+    """ACAN 13 unified tabular jobs write their concept graph directly during training."""
     return job
 
 

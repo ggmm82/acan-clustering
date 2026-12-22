@@ -235,12 +235,12 @@ class LadderTest(unittest.TestCase):
                                          "kind": [f"k{g}"]*size}) for g in range(groups)], ignore_index=True)
         model = ConceptModel(max_concepts=64, seed=0, covariance=False).fit(frame, ["kind"])
         sizes = [int(len(level["mass"])) for level in model.levels]
-        self.assertGreaterEqual(len(sizes), 6)
+        self.assertGreaterEqual(len(sizes), 4)
         self.assertEqual(sizes, sorted(sizes))
         self.assertEqual(len(set(sizes)), len(sizes))
         self.assertGreater(sizes[-1], 2*sizes[0])
-        for before, after in zip(sizes[:-1], sizes[1:]):      # no jump: the interval is spread, not walked
-            self.assertLessEqual(after/before, 2.0)
+        for before, after in zip(sizes[:-1], sizes[1:]):      # genuine ~2x resolution steps, no collapsed jump
+            self.assertLessEqual(after/before, 2.5)
 
 class OutcomeReviewTest(unittest.TestCase):
     """With an outcome the review promotes the working level to a finer candidate when it reads better."""

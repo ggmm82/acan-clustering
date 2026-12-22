@@ -1,17 +1,16 @@
 """
-ACAN: Algebraic Concept Attention Network (Algebraic Clustering Model v8)
-=========================================================================
+ACAN 13.1: Algebraic Concept Attention Network
+==============================================
 
-A White-Box Differentiable Concept Discovery and Universal Tabular Autocompletion
-framework bridging Relational Generalization Trees and Competitive Slot Attention.
+Unified white-box concept discovery on heterogeneous relational tables and
+causal tabular text modeling through a single ``ConceptModel`` engine.
 """
 
-from .core.network import ModularClusterNet, HAS_TORCH
-from .core.model import AlgebraicClusterModel, GraphClusterModel
-from .core.learner import AlgebraicClusterLearner, ACANPredictor
+from .core.concepts import ConceptModel
 
-__version__ = "12.4.0"
+__version__ = "13.1.0"
 __all__ = [
+    "ConceptModel",
     "ModularClusterNet",
     "AlgebraicClusterModel",
     "GraphClusterModel",
@@ -19,3 +18,23 @@ __all__ = [
     "ACANPredictor",
     "HAS_TORCH",
 ]
+
+_LAZY = {
+    "ModularClusterNet": (".core.network", "ModularClusterNet"),
+    "HAS_TORCH": (".core.network", "HAS_TORCH"),
+    "AlgebraicClusterModel": (".core.model", "AlgebraicClusterModel"),
+    "GraphClusterModel": (".core.model", "GraphClusterModel"),
+    "AlgebraicClusterLearner": (".core.learner", "AlgebraicClusterLearner"),
+    "ACANPredictor": (".core.learner", "ACANPredictor"),
+}
+
+
+def __getattr__(name):
+    target = _LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+    module = import_module(target[0], __name__)
+    value = getattr(module, target[1])
+    globals()[name] = value
+    return value
