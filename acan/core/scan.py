@@ -35,6 +35,15 @@ class Radius:
 
     def __init__(self, model):
         encoder = model.encoder
+        proj = getattr(model, 'projection', None)
+        if proj is not None:
+            n_proj = int(proj['W'].shape[1])
+            self.numeric = np.arange(n_proj, dtype=int)
+            self.blocks = [encoder.block(name) for name in encoder.categorical]
+            self.starts = np.array([block.start for block in self.blocks], int)
+            self.categorical = np.arange(len(encoder.categorical), dtype=int)
+            self.count = max(n_proj + len(encoder.categorical), 1)
+            return
         read = np.array([name in model.labels for name in encoder.numeric+encoder.categorical], bool)
         recognized = ~read if (~read).any() else np.ones_like(read)
         numeric = len(encoder.numeric)
