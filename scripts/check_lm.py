@@ -13,7 +13,7 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = 'acan-unified-tabular-v13'
+PROFILE = 'acan-concept-network-v1'
 PROTOCOL = 'controlled-v1'
 SUITES = (
     'test_tabular_text.py',
