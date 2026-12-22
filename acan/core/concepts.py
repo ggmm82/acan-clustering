@@ -2030,7 +2030,7 @@ class ConceptModel:
                         else:
                             stalls = int(getattr(self, '_growth_stalled', 0) or 0) + 1
                             self._growth_stalled = stalls
-                            cooldown = min(4_000_000, max(int(review_rows), 50_000) * (1 << min(stalls - 1, 4)))
+                            cooldown = min(400_000, max(int(review_rows), 50_000) * (1 << min(stalls - 1, 2)))
                             self._growth_next_row = int(rows) + cooldown
             # between two doublings the rows count only for the identity levels, counted just above
             if review_rows and learned and held is not None and rows-reviewed >= int(review_rows):
@@ -2456,7 +2456,7 @@ class ConceptModel:
         extra_parts = {key: [] for key in keys}
         parent_extra = []
         split_ids = set()
-        m_shrink = 64.0
+        m_shrink = 256.0
         for c_id in chosen:
             idx = np.flatnonzero(z_buf == c_id)
             if len(idx) < 24:
@@ -2510,24 +2510,38 @@ class ConceptModel:
                 s2 = self._statistics(t2, sub_view)
             if float(s2['C'][0]) < 6.0 or float(s2['C'][1]) < 6.0:
                 continue
-            # Regularize child centers and variances toward the full-stream parent statistics so
-            # finite-buffer splits never collapse a coordinate variance or hijack unrelated rows.
+            # Conserve total parent variance via the Law of Total Variance along the 1-D split axis:
+            # child variances tighten only by the between-child mean displacement (floored at 0.85 * p_var),
+            # preventing 32-D log-determinant spikes that would otherwise hijack unrelated neighbor concepts.
             p_mu = mu_par[c_id]
             p_var = var_par[c_id]
             alpha = np.array([float(proj[~right].mean()), float(proj[right].mean())], dtype=np.float64)
             s2_reg = {key: np.asarray(val, dtype=np.float64).copy() for key, val in s2.items()}
             cm2 = np.maximum(s2_reg['Cm'], 1e-12)
             mu2_hat = s2_reg['U'] / cm2
-            var2_hat = np.maximum(s2_reg['Q'] / cm2 - mu2_hat * mu2_hat, 0.)
+            c_tot2 = max(float(s2_reg['C'].sum()), 1e-12)
+            pi_ch = s2_reg['C'] / c_tot2
+            mu_children = np.empty_like(mu2_hat)
             for j_ch in range(2):
                 nj = float(s2_reg['C'][j_ch])
                 w_emp = nj / (nj + m_shrink)
                 mu_axis = p_mu + alpha[j_ch] * v_dir
-                mu_j = w_emp * mu2_hat[j_ch] + (1.0 - w_emp) * mu_axis
-                var_j = np.maximum(w_emp * var2_hat[j_ch] + (1.0 - w_emp) * p_var, 0.5 * p_var)
+                mu_children[j_ch] = w_emp * mu2_hat[j_ch] + (1.0 - w_emp) * mu_axis
+            between_var = (pi_ch[0] * (mu_children[0] - p_mu) ** 2
+                           + pi_ch[1] * (mu_children[1] - p_mu) ** 2)
+            var_child = np.maximum(p_var - between_var, 0.85 * p_var)
+            # Guarantee peak child density <= peak parent density in any dimension r:
+            # -0.5 * sum(log(var_child / p_var)) <= -log(max(pi_ch)) prevents neighbor hijacking.
+            log_ratio = np.log(var_child / p_var)
+            ld_shift = float(-0.5 * np.sum(log_ratio))
+            ld_budget = float(max(0.0, -np.log(max(float(pi_ch.max()), 0.5))))
+            if ld_shift > ld_budget and ld_shift > 1e-12:
+                var_child = p_var * np.exp((ld_budget / ld_shift) * log_ratio)
+            for j_ch in range(2):
+                mu_j = mu_children[j_ch]
                 s2_reg['U'][j_ch] = cm2[j_ch] * mu_j
-                s2_reg['Q'][j_ch] = cm2[j_ch] * (mu_j * mu_j + var_j)
-            scale_f = float(c_stream[c_id]) / max(float(s2_reg['C'].sum()), 1e-12)
+                s2_reg['Q'][j_ch] = cm2[j_ch] * (mu_j * mu_j + var_child)
+            scale_f = float(c_stream[c_id]) / c_tot2
             for key in keys:
                 scaled = s2_reg[key] * scale_f
                 new_parts[key][0][c_id] = scaled[0]
@@ -2937,13 +2951,13 @@ class ConceptModel:
                 finer = (held, np.log(np.maximum(prob, 1e-300)))
         if not self._paired_accepts(finer[1] - best[1], tolerance=1.):
             cand['checks'] = int(cand.get('checks', 0)) + 1
-            limit = 3 if cand.get('online') else 2
+            limit = 5 if cand.get('online') else 2
             if cand['checks'] >= limit:
                 self.candidates = []
                 if cand.get('online'):
                     stalls = int(getattr(self, '_growth_stalled', 0) or 0) + 1
                     self._growth_stalled = stalls
-                    cooldown = min(4_000_000, max(int(getattr(self, 'chunk_rows', 100_000)), 50_000) * (1 << min(stalls - 1, 4)))
+                    cooldown = min(400_000, max(int(getattr(self, 'chunk_rows', 100_000)), 50_000) * (1 << min(stalls - 1, 2)))
                     self._growth_next_row = int(getattr(self, 'rows', 0) or 0) + cooldown
             return False
 

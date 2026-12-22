@@ -377,14 +377,18 @@ class TabularNextTokenModel:
                     event['graph'] = self.graph(top=64, decode=self.decode)
                 except Exception:
                     pass
-            if (event.get('live_nll') is not None and self.answers is not None
-                    and ev_rows - answered['rows'] >= self.ANSWERS_ROWS):
+            need_answers = (event.get('live_nll') is not None and self.answers is not None
+                            and ev_rows - answered['rows'] >= self.ANSWERS_ROWS)
+            progress(event)
+            if need_answers:
                 answered['rows'] = ev_rows
+                status_ev = {k: v for k, v in event.items() if k not in ('live_nll', 'graph')}
+                status_ev['label'] = 'risposte di prova'
+                progress(status_ev)
                 try:
                     self.answers(self, ev_rows, event.get('live_nll'))
                 except Exception:
                     pass
-            progress(event)
 
         model.report = learn_progress
         try:

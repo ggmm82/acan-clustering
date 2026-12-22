@@ -501,9 +501,16 @@ class OnlineGrowthTest(unittest.TestCase):
             walk = m.explain(docs[0][:6], gen, fake_decode)
             qa_calls.append((rows, live_nll, gen, walk))
 
+        qa_labels = []
+        live_rows_seen = []
+
         def on_progress(ev):
             if ev.get('graph'):
                 graphs.append(ev['graph'])
+            if ev.get('live_nll') is not None:
+                live_rows_seen.append(ev.get('rows'))
+            if ev.get('label') == 'risposte di prova':
+                qa_labels.append(ev)
 
         model = UnifiedTabularLM(
             vocab, embed_dim=16, max_concepts=0, seed=5,
@@ -514,10 +521,61 @@ class OnlineGrowthTest(unittest.TestCase):
         model.fit(docs[:22], calibration_sequences=docs[22:], progress=on_progress)
         self.assertIsNone(getattr(model.model, '_live_head', None))  # transient snapshot released
         self.assertTrue(qa_calls, 'Live Q&A must fire during learn via _live_head')
+        self.assertEqual(len(qa_labels), len(qa_calls))
+        self.assertTrue(all('live_nll' not in ev and 'graph' not in ev for ev in qa_labels))
+        self.assertEqual(len(live_rows_seen), len(set(live_rows_seen)), 'Live NLL points must not duplicate on Q&A')
         self.assertTrue(all(len(gen) > 0 and walk and walk.get('steps') for _, _, gen, walk in qa_calls))
         self.assertTrue(graphs, 'Live graph must be emitted during learn')
         last_g = graphs[-1]
         self.assertTrue(any(node.get('follows') for node in last_g['nodes']))
+
+    def test_online_split_bounds_logdet_shift_and_prevents_high_dim_hijack(self):
+        rng = np.random.default_rng(29)
+        dim = 32
+        centres = rng.normal(0.0, 2.5, (8, dim))
+        n_rows = 2400
+        reg = rng.integers(0, 8, n_rows)
+        x = centres[reg] + rng.normal(0.0, 0.7, (n_rows, dim))
+        y = np.where(rng.random(n_rows) < 0.92, reg, rng.integers(0, 8, n_rows))
+        cal_reg = rng.integers(0, 8, 300)
+        cal_x = centres[cal_reg] + rng.normal(0.0, 0.7, (300, dim))
+        cal_y = np.where(rng.random(300) < 0.92, cal_reg, rng.integers(0, 8, 300))
+
+        model = ConceptModel(max_concepts=64, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        basis = model._unit_simplex_basis(8)
+        model.fit_chunks(
+            lambda skip=0: iter([(x[i:i + 400], y[i:i + 400]) for i in range(int(skip or 0), n_rows, 400)]),
+            labels=(), calibration=cal_x, review_rows=400, outcome=8, calibration_outcome=cal_y, embeddings=basis,
+        )
+        proposed = model._propose_online_split(model.encoder.transform(x[:1200]), y[:1200], model.train_weights)
+        self.assertTrue(proposed)
+        cand = proposed[0]
+        ps, cs = model.statistics, cand['statistics']
+        par_map = cand['parent']
+        p_cm = np.maximum(ps['Cm'], 1e-12)
+        p_mu = ps['U'] / p_cm
+        p_var = np.maximum(ps['Q'] / p_cm - p_mu * p_mu, model.resolution)
+        c_cm = np.maximum(cs['Cm'], 1e-12)
+        c_mu = cs['U'] / c_cm
+        c_var = np.maximum(cs['Q'] / c_cm - c_mu * c_mu, model.resolution)
+        # Law of Total Variance conservation + dimension-independent peak-density bound.
+        self.assertTrue(np.all(c_var >= 0.85 * p_var[par_map] - 1e-9))
+        ld_shift = -0.5 * np.sum(np.log(c_var / p_var[par_map]), axis=1)
+        self.assertLessEqual(float(ld_shift.max()), float(np.log(2.0)) + 1e-6)
+        # Cooldown after repeated online rejections must stay capped at <= 400_000 rows.
+        model._growth_stalled = 10
+        model.rows = 1_000_000
+        model.chunk_rows = 200_000
+        k0 = len(ps['C'])
+        p_id = np.eye(k0)
+        t_zero = {k: np.zeros_like(v) for k, v in model.levels[-1]['table'].items()}
+        model.candidates = [dict(
+            k=k0, statistics={k: v.copy() for k, v in ps.items()}, parents=p_id, parent=np.arange(k0),
+            table=t_zero, counts=np.zeros((k0, 8), np.float32), total=100, checks=4, online=True,
+        )]
+        self.assertFalse(model._outcome_review(model.encoder.transform(cal_x), cal_y))
+        self.assertEqual(model.candidates, [])
+        self.assertLessEqual(model._growth_next_row - model.rows, 400_000)
 
     def test_encoder_float32_fast_path_preserves_values_and_uses_zero_byte_mask(self):
         from acan.core.concepts import Encoder
@@ -541,5 +599,6 @@ class OnlineGrowthTest(unittest.TestCase):
             self.assertEqual(n, 4)
             self.assertEqual(os.environ.get('OPENBLAS_NUM_THREADS'), '4')
             self.assertEqual(os.environ.get('OMP_NUM_THREADS'), '4')
+
 
 

@@ -253,7 +253,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
                                   speed=speed, live_nll=shown_live, seconds=elapsed,
                                   concepts=event.get('concepts'), levels=levels,
-                                  cond_concepts=event.get('cond_concepts'), label=names.get(phase, phase))
+                                  cond_concepts=event.get('cond_concepts'),
+                                  label=event.get('label') or names.get(phase, phase))
         if speed is not None:
             state['tokens_per_second'] = speed
         if phase in ('learn', 'head', 'done'):
