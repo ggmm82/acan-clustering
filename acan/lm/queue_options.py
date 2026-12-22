@@ -21,7 +21,7 @@ COMMON = dict(protocol='controlled-v1', routing_profile='concept-pairs-v1', arch
 TABULAR = dict(tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
                tabular_refine_rows=20_000,
-               tabular_decode_temperature=1.0, tabular_covariance=False, tabular_episodic=True)
+               tabular_decode_temperature=1.0, tabular_covariance=False, tabular_episodic=False)
 # The old concept model is read-only for saved checkpoints: these options stay accepted for projects created before
 # the switch, but the GUI and the profile of new projects never send them.
 LEGACY = dict(concept_memory_mb=0, concept_context=512, concept_network_growth=True,

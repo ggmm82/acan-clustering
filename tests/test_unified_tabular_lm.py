@@ -105,8 +105,15 @@ class UnifiedTabularLMTest(unittest.TestCase):
             chained = np.asarray(levels[i + 1]['parents'], np.float64).T @ (
                 (part['counts'] + weight*chained) / (part['mass'] + weight))
         weight = head['kappa'] * np.maximum(head['distinct'], 1.)
-        along = (head['counts'] + weight*chained) / (head['mass'] + weight)
-        flat = (head['counts'] + weight*prior) / (head['mass'] + weight)
+        def with_sem(base):
+            sw = float(head.get('semantic_weight', 0.))
+            if sw > 0 and head.get('target_sum') is not None and head.get('embeddings') is not None:
+                score = np.clip(sw * (head['target_sum'] / np.maximum(head['mass'], 1e-12)) @ np.asarray(head['embeddings'], np.float64).T, -30., 30.)
+                tilted = base * np.exp(score)
+                return tilted / np.maximum(tilted.sum(-1, keepdims=True), 1e-300)
+            return base
+        along = (head['counts'] + weight*with_sem(chained)) / (head['mass'] + weight)
+        flat = (head['counts'] + weight*with_sem(prior)) / (head['mass'] + weight)
         expected = along if head.get('graph', True) else flat   # the recalibration may prefer the plain prior
         np.testing.assert_allclose(head['probability'], expected, rtol=1e-9, atol=1e-12)
         np.testing.assert_allclose(head['probability'].sum(1), 1.0)
@@ -129,10 +136,10 @@ class CodecTest(unittest.TestCase):
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
         prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
-                    'log_prefix_length', 'position_', 'profile_', 'episodic_', 'id_')
+                    'log_prefix_length', 'position_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
-        self.assertEqual(list(model.model.encoder.categorical),
-                         list(model.causal_encoder.IDENTITY_NAMES))      # the identity of the standing token
+        self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
+        self.assertIsNotNone(model.model.projection)                       # target-aware routing subspace
         head = model.model.observed_targets['y']
         self.assertEqual(list(head['categories']), [f't{v}' for v in range(self.vocab)])
         self.assertFalse(hasattr(model.model, 'key_groups'))
@@ -150,15 +157,16 @@ class CodecTest(unittest.TestCase):
             self.model.save(path)
             loaded = UnifiedTabularLM.load(path)
         self.assertEqual(loaded._names, self.model._names)
+        self.assertIsNotNone(loaded.model.projection)
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
     def test_the_weight_of_the_identity_reading_survives_the_save(self):
-        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, identity=True)
         model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
         head = model.model.observed_targets['y']
-        self.assertIn('identity', head)                        # the standing token is read along its levels
-        head['identity']['weight'] = 0.5                       # a weight between the two readings
+        self.assertIn('identity', head)                        # optional categorical columns still serialize cleanly
+        head['identity']['weight'] = 0.5
         head['identity']['kappa'] = 4.0
         expected = model.distribution(self.ids[:12])
         with tempfile.TemporaryDirectory() as folder:
@@ -170,23 +178,22 @@ class CodecTest(unittest.TestCase):
         self.assertAlmostEqual(float(identity['kappa']), 4.0)
         np.testing.assert_allclose(loaded.distribution(self.ids[:12]), expected, atol=1e-6)
 
-    def test_the_episodic_slice_is_part_of_every_row_and_reads_only_the_past(self):
-        model = self.model
-        episodic_cols = [n for n in model._names if n.startswith('episodic_')]
-        width = model.causal_encoder.target_dim
+    def test_the_episodic_slice_is_optional_and_reads_only_the_past(self):
+        self.assertFalse(self.model.episodic)
+        self.assertNotIn('episodic_support', self.model._names)
+        opt = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=True)
+        opt.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
+        episodic_cols = [n for n in opt._names if n.startswith('episodic_')]
+        width = opt.causal_encoder.target_dim
         self.assertEqual(episodic_cols, [f'episodic_sem_{j}' for j in range(width)] + ['episodic_support'])
-        plain = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=False)
-        self.assertNotIn('episodic_support', plain._ensure_causal_encoder(self.docs[:18]).compact_feature_names)
-        # a pair of salient symbols seen again in the same document leaves a cue in the row
-        salience = model.causal_encoder.salience
+        salience = opt.causal_encoder.salience
         x, b, w = [int(v) for v in np.argsort(-salience)[:3]]
         f = int(self.ids[3])
         doc = np.array([1, x, b, w, f, x, b, w, f, 0], np.int64)
-        self.assertGreater(float(model._table(doc)['episodic_support'].to_numpy().max()), 0.0)
-        # the row of a position never looks at what follows: the table of a prefix has the same rows
+        self.assertGreater(float(opt._table(doc)['episodic_support'].to_numpy().max()), 0.0)
         for cut in (5, 6, len(doc) - 1):
-            full = model._table(doc).iloc[:cut - 1]
-            prefix = model._table(doc[:cut])
+            full = opt._table(doc).iloc[:cut - 1]
+            prefix = opt._table(doc[:cut])
             np.testing.assert_allclose(prefix.to_numpy(np.float64), full.to_numpy(np.float64), rtol=1e-6, atol=1e-6)
 
     def test_the_decode_draws_from_the_distribution_without_guards(self):
@@ -199,7 +206,7 @@ class CodecTest(unittest.TestCase):
 
 
 class SemanticHeadTest(unittest.TestCase):
-    """The head reads the target basis of the encoder as the base measure of its counts."""
+    """The target space is bounded-norm shifted-PMI vMF and drives both projection and conditional readout."""
 
     vocab, docs = make_corpus()
 
@@ -208,18 +215,16 @@ class SemanticHeadTest(unittest.TestCase):
         cls.model = UnifiedTabularLM(cls.vocab, embed_dim=12, max_concepts=24, seed=5)
         cls.model.fit(cls.docs[:18], calibration_sequences=cls.docs[18:22])
 
-    def test_the_profile_of_the_last_token_lives_in_the_basis_of_the_target(self):
+    def test_the_target_basis_is_bounded_and_matched_with_context_basis(self):
         enc = self.model.causal_encoder
-        self.assertTrue(enc.profile)
-        frame = self.model._table(self.docs[22])
-        columns = [name for name in frame.columns if name.startswith('profile_')]
-        self.assertEqual(len(columns), enc.target_dim)
-        row = 3
-        np.testing.assert_allclose(frame[columns].to_numpy()[row],
-                                   enc.profile_embeddings[self.docs[22][row]], rtol=1e-5, atol=1e-6)
-        # the context columns stay in the context basis: the two groups are both in the table
+        norms = np.linalg.norm(enc.target_embeddings, axis=1)
+        self.assertLessEqual(float(norms.max()), 2.0 + 1e-5)
         self.assertEqual(enc.context_embeddings.shape[1], enc.context_dim)
         self.assertGreater(enc.context_dim, 0)
+        cm = self.model.model
+        self.assertIsNotNone(cm.projection)
+        self.assertEqual(cm.projection['W'].shape[0], len(self.model._names))
+        self.assertIsNotNone(cm.outcome.get('cond'))
 
     def test_the_position_in_its_segment_is_a_column(self):
         names = self.model._names
@@ -242,9 +247,39 @@ class SemanticHeadTest(unittest.TestCase):
         zero = cm._head_read(dict(head, semantic_weight=1., target_sum=np.zeros_like(head['target_sum'])))
         np.testing.assert_allclose(zero, without, rtol=1e-6)     # a null profile is no profile
 
+    def test_conditional_operator_survives_save_and_load_with_exact_parity(self):
+        cm = self.model.model
+        cond_stats = cm.outcome.get('cond')
+        self.assertIsNotNone(cond_stats)
+        solved = cm._solve_conditional(cond_stats, 10.0)
+        self.assertIsNotNone(solved)
+        solved['beta'] = 2.0
+        head = cm.observed_targets['y']
+        saved_cond = head.get('conditional')
+        head['conditional'] = solved
+        try:
+            ids = self.docs[22]
+            expected_lp = self.model.logp(ids)
+            expected_dist = self.model.distribution(ids[:12])
+            expected_cur = self.model.cursor(ids[:12]).distribution()
+            np.testing.assert_allclose(expected_cur, expected_dist, rtol=1e-5, atol=1e-6)
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'model.pkl'
+                self.model.save(path)
+                loaded = UnifiedTabularLM.load(path)
+            self.assertIsNotNone(loaded.model.observed_targets['y'].get('conditional'))
+            self.assertAlmostEqual(float(loaded.model.observed_targets['y']['conditional']['beta']), 2.0)
+            np.testing.assert_allclose(loaded.logp(ids), expected_lp, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(loaded.distribution(ids[:12]), expected_dist, atol=1e-6)
+        finally:
+            if saved_cond is None:
+                head.pop('conditional', None)
+            else:
+                head['conditional'] = saved_cond
+
 
 class ResumableFitTest(unittest.TestCase):
-    """The chunked fit of the text table can stop after a pass and go on from its state."""
+    """The chunked fit of the text table can stop after a pass or mid-pass and go on from its state."""
 
     vocab, docs = make_corpus()
 
@@ -262,6 +297,22 @@ class ResumableFitTest(unittest.TestCase):
             nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))
             self.assertEqual(again.concepts(), model.concepts())
             self.assertAlmostEqual(nll, fresh, places=6)
+
+    def test_mid_pass_checkpoint_rows_resumes_to_identical_model(self):
+        import copy
+        snapshots = []
+        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5,
+                                 refine_rows=200, chunk_rows=150)
+        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
+                  checkpoint=lambda phase, state: snapshots.append((phase, copy.deepcopy(state))),
+                  checkpoint_rows=250)
+        mid = [st for ph, st in snapshots if ph == 'learn' and 200 < int(st.get('rows') or 0) < int(model.model.rows)]
+        self.assertTrue(mid, 'Expected at least one mid-pass learn checkpoint')
+        resumed = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5,
+                                   refine_rows=200, chunk_rows=150)
+        resumed.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=mid[0])
+        self.assertEqual(int(resumed.model.rows), int(model.model.rows))
+        np.testing.assert_allclose(resumed.logp(self.docs[22]), model.logp(self.docs[22]), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == '__main__':
@@ -339,10 +390,92 @@ class CountingDuringReadTest(unittest.TestCase):
         self.assertTrue(all(np.isfinite(event['live_nll']) for event in live))
         self.assertIsNotNone(cm.outcome)                        # counted while reading, no second pass
         self.assertEqual(cm.outcome["categories"], self.vocab)
+        self.assertIsNotNone(cm.outcome.get("cond"))            # additive conditional cross-moments accumulated
         head = cm.observed_targets["y"]
-        self.assertIn("identity", head)
+        self.assertNotIn("identity", head)                      # zero fake bigram identity table by default
         self.assertAlmostEqual(float(head["counts"].sum()), float(cm.outcome["counts"][-1].sum()), places=6)
         self.assertGreater(float(head["counts"].sum()), 0.)
         probability = model.distribution(self.docs[22])
         self.assertAlmostEqual(float(probability.sum()), 1.0, places=6)
         self.assertTrue(np.isfinite(probability).all())
+
+
+class OnlineGrowthTest(unittest.TestCase):
+    """Unified online morphogenetic splitting grows the graph past bootstrap and preserves exact parity."""
+
+    def test_online_morphogenetic_growth_preserves_parents_and_fine_centered_cond(self):
+        rng = np.random.default_rng(7)
+        # 8 distinct predictive regimes in 4D with deterministic outcome per regime -> should split past initial K.
+        centres = np.array([
+            [-4., -4., -2., -2.], [-4., -4.,  2.,  2.],
+            [-4.,  4., -2.,  2.], [-4.,  4.,  2., -2.],
+            [ 4., -4., -2.,  2.], [ 4., -4.,  2., -2.],
+            [ 4.,  4., -2., -2.], [ 4.,  4.,  2.,  2.],
+        ], dtype=np.float64)
+        n_rows = 3200
+        reg = rng.integers(0, 8, n_rows)
+        x = centres[reg] + rng.normal(0., 0.35, (n_rows, 4))
+        y = np.where(rng.random(n_rows) < 0.96, reg, rng.integers(0, 8, n_rows))
+        cal_reg = rng.integers(0, 8, 400)
+        cal_x = centres[cal_reg] + rng.normal(0., 0.35, (400, 4))
+        cal_y = np.where(rng.random(400) < 0.96, cal_reg, rng.integers(0, 8, 400))
+
+        model = ConceptModel(max_concepts=32, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        basis = model._unit_simplex_basis(8)
+
+        def stream(skip=0):
+            start = max(int(skip or 0), 0)
+            for pos in range(start, n_rows, 400):
+                yield x[pos:pos + 400], y[pos:pos + 400]
+
+        seen_levels = []
+        model.fit_chunks(
+            stream, labels=(), calibration=cal_x, review_rows=400,
+            outcome=8, calibration_outcome=cal_y, embeddings=basis,
+            progress=lambda ev: seen_levels.append(tuple(ev['levels'])) if ev.get('levels') else None,
+        )
+        # Explicitly trigger an online split proposal & verify non-destructive parent preservation.
+        k_before = len(model.statistics['C'])
+        proposed = model._propose_online_split(model.encoder.transform(x[:800]), y[:800], model.train_weights)
+        self.assertTrue(proposed)
+        self.assertGreater(proposed[0]['k'], k_before)
+        np.testing.assert_allclose(proposed[0]['parents'].sum(0), 1.0, atol=1e-9)
+        self.assertTrue(proposed[0].get('online'))
+        # Every level in the hierarchy keeps normalized parent distributions.
+        for lv in model.levels[1:]:
+            if lv.get('parents') is not None:
+                np.testing.assert_allclose(np.asarray(lv['parents']).sum(0), 1.0, atol=1e-9)
+        head = model.finish_outcome('y', [f'c{i}' for i in range(8)], [(cal_x, cal_y)], embeddings=basis)
+        self.assertIsNotNone(head)
+        prob, _ = model.predict_proba(cal_x, 'y')
+        np.testing.assert_allclose(prob.sum(1), 1.0, atol=1e-6)
+        self.assertGreater(float((prob.argmax(1) == cal_y).mean()), 0.85)
+
+    def test_retiring_failed_candidate_clears_dependent_chain_cleanly(self):
+        rng = np.random.default_rng(11)
+        x = rng.normal(0., 1., (400, 3))
+        y = rng.integers(0, 4, 400)
+        cal_x = rng.normal(0., 1., (120, 3))
+        cal_y = rng.integers(0, 4, 120)
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=120, chunk_rows=100)
+        model.fit_chunks(lambda skip=0: iter([(x[i:i + 100], y[i:i + 100]) for i in range(int(skip or 0), 400, 100)]),
+                         labels=(), calibration=cal_x, review_rows=100, outcome=4, calibration_outcome=cal_y)
+        # Inject a 2-level synthetic candidate chain where cand0 fails twice -> whole chain must clear cleanly.
+        k0 = len(model.statistics['C'])
+        s1 = {k: np.concatenate([v, v[:1]], axis=0) for k, v in model.statistics.items()}
+        s2 = {k: np.concatenate([v, v[:1]], axis=0) for k, v in s1.items()}
+        p1 = np.zeros((k0, k0 + 1)); p1[np.arange(k0), np.arange(k0)] = 1.; p1[0, k0] = 1.
+        p2 = np.zeros((k0 + 1, k0 + 2)); p2[np.arange(k0 + 1), np.arange(k0 + 1)] = 1.; p2[0, k0 + 1] = 1.
+        t_zero = lambda kk: {k: np.zeros((kk,) + np.asarray(v).shape[1:]) for k, v in model.levels[-1]['table'].items()}
+        model.candidates = [
+            dict(k=k0 + 1, statistics=s1, parents=p1, parent=p1.argmax(0), table=t_zero(k0 + 1),
+                 counts=np.zeros((k0 + 1, 4), np.float32), total=100, checks=0),
+            dict(k=k0 + 2, statistics=s2, parents=p2, parent=p2.argmax(0), table=t_zero(k0 + 2),
+                 counts=np.zeros((k0 + 2, 4), np.float32), total=100, checks=0),
+        ]
+        held = model.encoder.transform(cal_x)
+        self.assertFalse(model._outcome_review(held, cal_y))
+        self.assertFalse(model._outcome_review(held, cal_y))
+        self.assertEqual(model.candidates, [])
+        # A subsequent review must not raise any shape mismatch.
+        self.assertFalse(model._outcome_review(held, cal_y))
