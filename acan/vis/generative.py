@@ -254,7 +254,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                     html.Li('Aspetta che lo stato diventi «running»: il modello legge il testo e si corregge passo dopo passo.'),
                     html.Li("Guarda il grafico: la linea dell'errore su testo mai visto deve scendere. Più basso è meglio."),
                     html.Li('Premi «Pausa e salva», aspetta «paused», scegli la copia salvata migliore e fagli continuare una frase.'),
-                    html.Li("Per sapere se i concetti funzionano avvia il controllo con l'attenzione normale («Confronti e serie a mano»): compare sullo stesso grafico."),
+                    html.Li('Apri il grafo ispezionabile e il percorso delle risposte («Come l\'ha scritta») per verificare come i concetti guidano la generazione.'),
                 ]),
             ]), className='my-3'),
     ], title='Avvio guidato su un testo pubblico (prova rapida di funzionamento)'),
@@ -262,7 +262,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Row([
                 dbc.Col([html.H5('1 · Il tuo testo (facoltativo)'), html.Small('Carica i tuoi documenti al passo 1 della pagina, «I tuoi documenti».', className='text-muted d-block'), html.P('Testo (.txt, .md, .py), .jsonl con un campo «text» per riga, documenti e archivi (.docx, .pdf, .epub, .zip), immagini (.png, .jpg, .webp, .bmp), suoni (.wav, .mp3, .ogg, .flac, .m4a) e video (.gif, .mp4, .webm, .mov): tutto diventa token da solo; per audio e video compressi il worker scarica ffmpeg la prima volta che serve. Le immagini diventano 32×32 a 256 colori, i suoni 8 kHz, le animazioni 16×16 a 4 fotogrammi al secondo.', className='small text-muted'), dcc.Dropdown(id='lm-corpus', placeholder='Scegli un testo già caricato')], md=6),
                 dbc.Col([html.H5('2 · Il progetto'),
-                         html.Small('Il modello tabellare puro: una riga per posizione, predice il vettore del prossimo token.', className='text-muted d-block mb-2'),
+                         html.Small('ACAN 13.1 unificato: lo stesso ConceptModel tabellare applicato alla tabella causale del testo.', className='text-muted d-block mb-2'),
                          dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello tabellare'),
                          html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
@@ -271,7 +271,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo è letto dal modello tabellare puro: ogni posizione diventa una riga contestuale multi-scala; la riga predice il vettore semantico del prossimo token e la decodifica sceglie il token più vicino fra gli embedding. Il contesto e la dimensione si scelgono nella pagina della coda.', className='small text-muted'),
+                html.P('Il testo diventa una tabella causale numerica PMI-vMF a doppio ruolo (lag locali, tracce esponenziali pesate per salienza e prefisso intero) letta direttamente dallo stesso ConceptModel tabellare: testa gerarchica CSR e operatore condizionale locale nel sottospazio predittivo, con capacità adattata automaticamente alla RAM.', className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -282,7 +282,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             html.P("Con l'apprendimento in pausa: misura la copia scelta sul testo di verifica, mai usato per imparare né per scegliere i pesi: errore, velocità di scrittura e memoria."),
             dbc.Label('Ampiezza della verifica'),
             dcc.Dropdown(id='lm-eval-profile',value='quick',clearable=False,options=[{'label':'Rapida (CPU): 4 pezzi di testo, contesti di 32 e 128 token','value':'quick'},{'label':'Contesto lungo (CPU, lenta): 1 pezzo, contesti di 128 e 1.024 token','value':'long'},{'label':'Memoria e velocità su testi lunghi (CPU, molto lenta): 512, 2.048 e 4.096 token','value':'memory'},{'label':'Ampia: richiede una GPU','value':'wide','disabled':True}]),
-            html.Small('«Testi lunghi» mostra da quale lunghezza i concetti fanno risparmiare memoria: sui testi brevi occupano più dell\'attenzione normale. Oltre la lunghezza del testo di verifica il testo viene ripetuto, perché lì si misurano solo velocità e memoria.', className='text-muted d-block mb-2'),
+            html.Small('«Testi lunghi» verifica che costo e memoria di generazione restino O(1) rispetto alla lunghezza del prefisso. Oltre la lunghezza del testo di verifica il testo viene ripetuto, perché lì si misurano solo velocità e memoria.', className='text-muted d-block mb-2'),
             dbc.Button('Avvia la verifica', id='lm-evaluate', className='m-1'),
             dbc.Button('Ferma la verifica',id='lm-eval-stop',outline=True,color='warning',className='m-1'),
             dbc.Button('Scarica i risultati della verifica', id='lm-eval-download', outline=True, color='primary', className='m-1'),dcc.Download(id='lm-eval-file'),
@@ -303,12 +303,12 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 
 
 def manual_config(corpus, name, steps, length, save_steps, validation):
-    """A project of the manual form: the pure tabular model."""
+    """A project of the manual form: the unified ACAN 13.1 tabular model."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=int(validation or 8), device='auto', chat_probes=True,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
-                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
+                tabular_max_concepts=0, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
                 tabular_decode_temperature=1.0, concept_piece=200_000)
 
 

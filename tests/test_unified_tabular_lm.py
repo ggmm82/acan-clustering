@@ -12,7 +12,7 @@ import numpy as np
 
 from acan.concept_algebra import categorical_reading
 from acan.core.concepts import ConceptModel
-from acan.lm.unified_tabular_lm import UnifiedTabularLM
+from acan.lm.tabular_lm import TabularNextTokenModel as UnifiedTabularLM
 
 
 def make_corpus(seed=3, docs=24, length=48):
@@ -135,8 +135,8 @@ class CodecTest(unittest.TestCase):
         model = self.model
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
-        prefixes = ('local_lag', 'local_mask', 'ema_', 'global_prefix', 'global_anchor',
-                    'log_prefix_length', 'position_')
+        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'ema_', 'global_prefix',
+                    'log_prefix_length', 'salience_0')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
         self.assertIsNotNone(model.model.projection)                       # target-aware routing subspace
@@ -159,42 +159,32 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(loaded._names, self.model._names)
         self.assertIsNotNone(loaded.model.projection)
         np.testing.assert_allclose(loaded.logp(self.ids), expected, rtol=1e-5, atol=1e-5)
-        np.testing.assert_allclose(loaded.distribution(self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
+        np.testing.assert_allclose(loaded.distribution(ids=self.ids[:12]), self.model.distribution(self.ids[:12]), atol=1e-6)
 
-    def test_the_weight_of_the_identity_reading_survives_the_save(self):
-        model = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, identity=True)
-        model.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
-        head = model.model.observed_targets['y']
-        self.assertIn('identity', head)                        # optional categorical columns still serialize cleanly
-        head['identity']['weight'] = 0.5
-        head['identity']['kappa'] = 4.0
-        expected = model.distribution(self.ids[:12])
+    def test_bounded_scale_warmup_avoids_full_corpus_scale_pass(self):
+        events = []
+        opt = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5,
+                               scale_rows=200, chunk_rows=100, refine_rows=200)
+        opt.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=events.append)
+        scale_rows = [int(ev['rows']) for ev in events if ev.get('phase') == 'scale']
+        self.assertTrue(scale_rows)
+        self.assertLess(max(scale_rows), int(opt.model.rows))
+
+    def test_sparse_csr_counts_for_large_vocab_preserve_exact_save_load_parity(self):
+        rng = np.random.default_rng(17)
+        big_v = 300
+        big_docs = [np.concatenate([rng.integers(1, big_v, size=36), [0]]).astype(np.int64) for _ in range(16)]
+        big = UnifiedTabularLM(big_v, embed_dim=16, max_concepts=24, seed=3, refine_rows=120, chunk_rows=120)
+        big.fit(big_docs[:12], calibration_sequences=big_docs[12:15])
+        head = big.model.observed_targets['y']
+        self.assertTrue(ConceptModel._is_sparse_counts(head['counts']))
+        expected = big.distribution(big_docs[15][:12])
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'model.pkl'
-            model.save(path)
+            path = Path(folder) / 'sparse_v4.safetensors'
+            big.save(path)
             loaded = UnifiedTabularLM.load(path)
-        identity = loaded.model.observed_targets['y']['identity']
-        self.assertAlmostEqual(float(identity['weight']), 0.5)
-        self.assertAlmostEqual(float(identity['kappa']), 4.0)
-        np.testing.assert_allclose(loaded.distribution(self.ids[:12]), expected, atol=1e-6)
-
-    def test_the_episodic_slice_is_optional_and_reads_only_the_past(self):
-        self.assertFalse(self.model.episodic)
-        self.assertNotIn('episodic_support', self.model._names)
-        opt = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5, episodic=True)
-        opt.fit(self.docs[:18], calibration_sequences=self.docs[18:22])
-        episodic_cols = [n for n in opt._names if n.startswith('episodic_')]
-        width = opt.causal_encoder.target_dim
-        self.assertEqual(episodic_cols, [f'episodic_sem_{j}' for j in range(width)] + ['episodic_support'])
-        salience = opt.causal_encoder.salience
-        x, b, w = [int(v) for v in np.argsort(-salience)[:3]]
-        f = int(self.ids[3])
-        doc = np.array([1, x, b, w, f, x, b, w, f, 0], np.int64)
-        self.assertGreater(float(opt._table(doc)['episodic_support'].to_numpy().max()), 0.0)
-        for cut in (5, 6, len(doc) - 1):
-            full = opt._table(doc).iloc[:cut - 1]
-            prefix = opt._table(doc[:cut])
-            np.testing.assert_allclose(prefix.to_numpy(np.float64), full.to_numpy(np.float64), rtol=1e-6, atol=1e-6)
+        self.assertTrue(ConceptModel._is_sparse_counts(loaded.model.observed_targets['y']['counts']))
+        np.testing.assert_allclose(loaded.distribution(big_docs[15][:12]), expected, rtol=1e-5, atol=1e-6)
 
     def test_the_decode_draws_from_the_distribution_without_guards(self):
         produced = self.model.generate(list(self.ids[:4]), 4, temperature=0.0, seed=0)
@@ -206,7 +196,7 @@ class CodecTest(unittest.TestCase):
 
 
 class SemanticHeadTest(unittest.TestCase):
-    """The target space is bounded-norm shifted-PMI vMF and drives both projection and conditional readout."""
+    """The target space is exact dual-role shifted-PMI vMF and drives both projection and conditional readout."""
 
     vocab, docs = make_corpus()
 
@@ -219,20 +209,24 @@ class SemanticHeadTest(unittest.TestCase):
         enc = self.model.causal_encoder
         norms = np.linalg.norm(enc.target_embeddings, axis=1)
         self.assertLessEqual(float(norms.max()), 2.0 + 1e-5)
-        self.assertEqual(enc.context_embeddings.shape[1], enc.context_dim)
+        self.assertEqual(enc.context_embeddings.shape, (self.vocab, enc.context_dim))
+        self.assertEqual(enc.far_embeddings.shape, (self.vocab, enc.context_dim))
         self.assertGreater(enc.context_dim, 0)
         cm = self.model.model
         self.assertIsNotNone(cm.projection)
         self.assertEqual(cm.projection['W'].shape[0], len(self.model._names))
         self.assertIsNotNone(cm.outcome.get('cond'))
 
-    def test_the_position_in_its_segment_is_a_column(self):
+    def test_dual_role_and_salience_columns_are_strictly_causal(self):
         names = self.model._names
-        self.assertIn('position_sin', names)
-        self.assertIn('position_cos', names)
-        frame = self.model._table(self.docs[22])
-        self.assertIn('position_sin', frame.columns)
-        self.assertTrue(np.isfinite(frame['position_cos'].to_numpy()).all())
+        self.assertIn('local_role0_0', names)
+        self.assertIn('salience_0', names)
+        doc = self.docs[22]
+        full = self.model._table(doc)
+        for cut in (6, 12, len(doc) - 1):
+            prefix = self.model._table(doc[:cut])
+            np.testing.assert_allclose(prefix.to_numpy(np.float64), full.iloc[:cut - 1].to_numpy(np.float64),
+                                       rtol=1e-6, atol=1e-6)
 
     def test_the_head_reads_the_semantic_profile_as_base_measure(self):
         cm = self.model.model
@@ -336,9 +330,9 @@ class LiveHeadTest(unittest.TestCase):
         model.chunk_rows = 200                         # frames of 200 rows: the count reports as it goes
         graph = model.model
         graph.observed_targets = {}
-        validation = next(model._frames(model._documents(self.docs[18:22]), with_targets=True))
+        validation = next(model._numeric_batches(model._documents(self.docs[18:22]), with_targets=True))
         graph.fit_observed_target('y', [f't{v}' for v in range(self.vocab)],
-                                  model._frames(model._documents(self.docs[:18]), with_targets=True),
+                                  model._numeric_batches(model._documents(self.docs[:18]), with_targets=True),
                                   [validation], hierarchical=True, progress=events.append, every_rows=200,
                                   embeddings=model.causal_encoder.target_embeddings)
         heads = [event for event in events if event.get("phase") == "head"]
@@ -479,3 +473,49 @@ class OnlineGrowthTest(unittest.TestCase):
         self.assertEqual(model.candidates, [])
         # A subsequent review must not raise any shape mismatch.
         self.assertFalse(model._outcome_review(held, cal_y))
+
+    def test_hardware_adaptive_capacity_scales_with_memory_budget(self):
+        small = ConceptModel(max_concepts=0, memory_budget=512 << 20)
+        large = ConceptModel(max_concepts=0, memory_budget=16 << 30)
+        small.outcome = dict(categories=32000)
+        large.outcome = dict(categories=32000)
+        self.assertGreater(large._online_max_concepts(), 4 * small._online_max_concepts())
+        self.assertGreater(large._cond_max_concepts(128, 128), 4 * small._cond_max_concepts(128, 128))
+        self.assertGreater(large._effective_max_levels(), small._effective_max_levels())
+        # Explicit positive cap is still respected.
+        capped = ConceptModel(max_concepts=128, memory_budget=16 << 30)
+        capped.outcome = dict(categories=32000)
+        self.assertEqual(capped._online_max_concepts(), 128)
+
+    def test_live_graph_follows_and_live_qa_during_streaming_learn(self):
+        rng = np.random.default_rng(19)
+        vocab = 64
+        docs = [np.concatenate([[0], rng.integers(1, vocab, size=80)]) for _ in range(28)]
+        qa_calls, graphs = [], []
+
+        def fake_decode(ids):
+            return ' '.join(f'tok{int(i)}' for i in ids)
+
+        def on_answers(m, rows, live_nll):
+            gen = m.generate(docs[0][:6], 4, temperature=0.0, seed=0)
+            walk = m.explain(docs[0][:6], gen, fake_decode)
+            qa_calls.append((rows, live_nll, gen, walk))
+
+        def on_progress(ev):
+            if ev.get('graph'):
+                graphs.append(ev['graph'])
+
+        model = UnifiedTabularLM(
+            vocab, embed_dim=16, max_concepts=0, seed=5,
+            refine_rows=150, chunk_rows=200, live_rows=300,
+            decode=fake_decode, answers=on_answers,
+        )
+        model.ANSWERS_ROWS = 300
+        model.fit(docs[:22], calibration_sequences=docs[22:], progress=on_progress)
+        self.assertIsNone(getattr(model.model, '_live_head', None))  # transient snapshot released
+        self.assertTrue(qa_calls, 'Live Q&A must fire during learn via _live_head')
+        self.assertTrue(all(len(gen) > 0 and walk and walk.get('steps') for _, _, gen, walk in qa_calls))
+        self.assertTrue(graphs, 'Live graph must be emitted during learn')
+        last_g = graphs[-1]
+        self.assertTrue(any(node.get('follows') for node in last_g['nodes']))
+

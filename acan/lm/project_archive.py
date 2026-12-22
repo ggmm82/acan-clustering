@@ -43,8 +43,8 @@ def export_project(store, owner, identifier):
     if job['status'] in ACTIVE or not job['checkpoint']:
         raise ValueError('Metti il progetto in pausa e attendi un checkpoint prima di esportare.')
     config = job['config']
-    if config.get('architecture') not in ('concepts', 'tabular-next') or config.get('routing_profile') != PROFILE:
-        raise ValueError('L’esportazione supporta i progetti a concetti o tabellari.')
+    if config.get('architecture') != 'tabular-next' or config.get('routing_profile') != PROFILE:
+        raise ValueError('L’esportazione supporta i progetti del modello tabellare unificato ACAN 13.')
     corpus = store.corpus(config['corpus_id'], owner, ready=True)
     root = store.directory('jobs', identifier)
     archive = tempfile.TemporaryFile(dir=store.root)
@@ -187,9 +187,9 @@ def _register(store, owner, folder, data):
 
     source_config = data['config']
     arch = source_config.get('architecture')
-    if source_config.get('routing_profile') != PROFILE or arch not in ('concepts', 'tabular-next'):
-        raise ValueError('Il progetto deve usare il modello tabellare o la rete a concetti.')
-    config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')}, legacy=True)
+    if source_config.get('routing_profile') != PROFILE or arch != 'tabular-next':
+        raise ValueError('Il progetto deve usare il modello tabellare unificato ACAN 13.')
+    config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')})
     root = folder/'job'
     base = json.loads((root/'base.json').read_text())
     tokens = json.loads((root/'document-tokens.json').read_text())
@@ -223,15 +223,9 @@ def _register(store, owner, folder, data):
         state = json.loads((directory/'state.json').read_text())
         if state['step'] != manifest['step'] or not 0 <= state['step'] <= config['total_steps']:
             raise ValueError('Passo del checkpoint non valido.')
-        if arch == 'tabular-next':
-            with safe_open(str(directory/'model.pkl'), framework='np') as model:
-                if not {'tabular_concept_model.meta', 'tabular_multiview.meta', 'meta'} & set(model.keys()):
-                    raise ValueError('Checkpoint del modello tabellare non valido.')
-        else:
-            with safe_open(str(directory/'trainables.safetensors'), framework='np') as model:
-                # the concept network of text, or the unified concept LM that took its place
-                if not {'net_text', 'unified_lm.config'} & set(model.keys()):
-                    raise ValueError('Checkpoint della rete a concetti non valido.')
+        with safe_open(str(directory/'model.pkl'), framework='np') as model:
+            if not {'tabular_concept_model.meta', 'meta'} & set(model.keys()):
+                raise ValueError('Checkpoint del modello tabellare non valido.')
         state['identity'] = new_identity
         state.pop('structure', None)
         atomic_json(directory/'state.json', state)

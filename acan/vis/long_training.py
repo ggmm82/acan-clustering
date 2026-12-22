@@ -41,7 +41,7 @@ def profile(cuda, size=None):
                 validation_batches=16, save_seconds=300, device='auto',
                 chat_probes=True, auto_resume=True, sequence_length=256,
                 tabular_context=1_048_576, tabular_start_dim=32, tabular_feature_segments=32,
-                tabular_max_concepts=4096, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
+                tabular_max_concepts=0, tabular_max_tokens=0, tabular_step_rows=200_000, tabular_max_rows=0,
                 tabular_decode_temperature=1.0, concept_piece=200_000)
 
 
@@ -104,6 +104,15 @@ def queue_table(items):
             elif phase in ('scale', 'levels', 'learn', 'head'):
                 names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
                          'head': 'conteggio della testa'}
+                frac = min(1.0, max(0.0, done / max(piece, 1))) if piece else 0.0
+                if phase == 'scale':
+                    share = 2.0 * frac
+                elif phase == 'levels':
+                    share = 2.0
+                elif phase == 'learn':
+                    share = 2.0 + 96.0 * frac
+                else:
+                    share = 98.0 + 1.5 * frac
                 if piece:
                     label = f"{names[phase]}: {done:,} di {piece:,} righe"
                 elif done:
@@ -133,7 +142,7 @@ def folded(title, children, key, class_name='mt-2'):
 
 def answers_view(entries, job=None):
     if not entries:
-        return html.P('Ancora nessuna risposta: compaiono al primo salvataggio (ogni 10 passi, ogni 5 minuti e alla fine).', className='small text-muted')
+        return html.P('Ancora nessuna risposta: compaiono dal primo rilevamento live e si aggiornano ogni 1M di token (oltre che al salvataggio finale).', className='small text-muted')
     first, last = entries[0], entries[-1]
     def when(entry, lead=''):
         return f"righe {entry['rows']:,}" if entry.get('rows') else f"{lead}passo {entry.get('step', 0):,}"
@@ -522,13 +531,13 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         piece_r = max(int(network_live.get('piece') or 0), 1)
         frac = min(1.0, max(0.0, float(done_r) / float(piece_r)))
         if phase_live == 'scale':
-            share = 25.0 * frac
-            rem_rows = max(0, piece_r - done_r) + piece_r
+            share = 2.0 * frac
+            rem_rows = max(0, piece_r - done_r) + int(config.get('total_steps') or 0) * piece
         elif phase_live == 'levels':
-            share = 25.0
+            share = 2.0
             rem_rows = piece_r
         elif phase_live == 'learn':
-            share = 25.0 + 73.0 * frac
+            share = 2.0 + 96.0 * frac
             rem_rows = max(0, piece_r - done_r)
         else:
             share = 98.0 + 1.5 * frac
@@ -596,7 +605,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     layers_note = (
         'concetti per livello: ' + ' → '.join(f'{c:,}' for c in c_levels)
         + (f" · copertura {' · '.join(f'{g:.2f}' for g in layer_gates)}" if layer_gates else '')
-    ) if c_levels else 'livello generale + livelli residui scoperti dai dati (paired 1-SE)'
+    ) if c_levels else 'livelli gerarchici crescenti scoperti dai dati (paired 1-SE)'
     used_val = (
         ' · '.join(f'{u:.0f}/{c}' for u, c in zip(c_used, c_levels))
         if c_used and len(c_used) == len(c_levels)
@@ -606,8 +615,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     live_concepts = (network_live.get('concepts') if network_live else None)
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
-    concepts_note = 'unione delle coppie ridondanti e nuovo apprendimento del grafo a ogni raddoppio delle righe'
-    col_note = f"spazio bersaglio PMI-vMF (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
+    col_note = f"spazio bersaglio PMI-vMF esatto (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
@@ -755,63 +764,78 @@ def _tabular_footprint_view(item):
     step, total = int(progress.get('step') or 0), int(config.get('total_steps') or 0)
     piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
     live = (progress.get('structure') or {}) if item.get('status') in ('running', 'pausing') else {}
-    speed = (live.get('speed') if live.get('phase') == 'network' and live.get('speed') else None) or progress.get('tokens_per_second')
-    sub_part = (min(1.0, max(0.0, float(live.get('done') or 0) / max(int(live.get('piece') or piece), 1)))
-                if live.get('phase') == 'network' and ('done' in live) else 0.0)
-    remaining = max(0.0, total - min(float(total), step + sub_part)) * piece / speed if speed and total else None
-    shape = (live.get('network') if live.get('phase') == 'network' and live.get('network') else None) or progress.get('network') or {}
+    phase_live = live.get('phase')
+    speed = (live.get('speed') if live.get('speed') else None) or progress.get('tokens_per_second')
+    if phase_live in ('scale', 'levels', 'learn', 'head') and int(live.get('piece') or 0) > 1:
+        done_r, piece_r = int(live.get('done') or 0), int(live.get('piece') or 1)
+        remaining = max(0, piece_r - done_r) / speed if speed else None
+    else:
+        sub_part = (min(1.0, max(0.0, float(live.get('done') or 0) / max(int(live.get('piece') or piece), 1)))
+                    if phase_live == 'network' and ('done' in live) else 0.0)
+        remaining = max(0.0, total - min(float(total), step + sub_part)) * piece / speed if speed and total else None
+    shape = (live.get('network') if phase_live == 'network' and live.get('network') else None) or progress.get('network') or {}
     horizons = shape.get('horizon_names') or progress.get('horizon_names') or []
     layer_gates = progress.get('layer_gates') or []
     c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
+    cond_concepts = live.get('cond_concepts') if live.get('cond_concepts') is not None else shape.get('cond_concepts')
     target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
     table_cols = shape.get('table_columns')
     size = shape.get('bytes') or progress.get('statistics_bytes')
+    budget_bytes = progress.get('budget_bytes')
+    req_cap = int(config.get('tabular_max_concepts') or 0)
+    cap_txt = f'automatico dalla RAM ({_bytes(budget_bytes)})' if req_cap <= 0 and budget_bytes else (
+        'automatico dalla RAM' if req_cap <= 0 else f'limite manuale {req_cap:,}')
     number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
 
-    horizons_txt = ', '.join(horizons) if horizons else 'lag locali, tracce esponenziali pesate per salienza, prefisso intero e indizi episodici'
+    horizons_txt = ', '.join(horizons) if horizons else 'lag locali (0..2), tracce esponenziali pesate per salienza (8, 64, 512) e prefisso intero'
     levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
     gates_txt = ' · '.join(f'{g:.2f}' for g in layer_gates) if layer_gates else '—'
+    phase_txt = (f"{live.get('label') or phase_live} ({int(live.get('done') or 0):,} di {int(live.get('piece') or 0):,} righe)"
+                 if phase_live in ('scale', 'levels', 'learn', 'head') and live.get('piece')
+                 else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.1)', className='mt-3 mb-1'),
         html.Ul([
-            html.Li([html.B('Codifica tabellare causale: '),
-                     f"una riga per ogni posizione del testo, con colonne predittive causali ({horizons_txt}) e ultime L = {target_dim} colonne "
-                     f"pari al vettore semantico ortonormale in L²(π) del prossimo token"
-                     + (f" ({table_cols:,} colonne complessive per riga)." if table_cols else '.')]),
-            html.Li([html.B('Grafo gerarchico multi-strato (DAG multi-genitore): '),
-                     'lo stesso motore tabellare scopre un primo livello di concetti generali e aggiunge incrementalmente livelli residui '
-                     'sullo scarto non spiegato dallo strato precedente, con divisioni conservative delle statistiche sufficienti e fusioni '
-                     'per ridondanza validate fuori campione (criterio paired 1-SE).']),
-            html.Li([html.B('Catena di lettura probabilistica unica: '),
-                     'ogni livello affina la distribuzione su gruppi lessicali, proiezione semantica target e token, seguita dalle tabelle '
-                     'additive condizionate dei predecessori discreti e dalla memoria episodica esatta del documento.']),
+            html.Li([html.B('Codifica tabellare causale senza collisioni: '),
+                     f"una riga numerica per posizione ({horizons_txt}) costruita nello spazio semantico PMI-vMF a doppio ruolo "
+                     f"(contesto, contesto remoto, salienza e target di dimensione L = {target_dim}"
+                     + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
+            html.Li([html.B('Unico motore tabellare con morfogenesi online: '),
+                     'lo stesso algoritmo tabellare di ACAN scopre la gerarchia multi-strato dei concetti e la espande online in '
+                     'concetti e strati (split bayesiano + unioni per ridondanza validate paired 1-SE fuori campione), scalando '
+                     'automaticamente con la RAM disponibile senza tetti fissi.']),
+            html.Li([html.B('Testa gerarchica CSR e operatore condizionale locale: '),
+                     'ogni livello accumula conteggi sparsi CSR lungo il DAG dei concetti; all\'interno dei concetti l\'operatore '
+                     'condizionale in forma chiusa nel sottospazio predittivo affina la distribuzione senza tabelle n-gram né memoria episodica.']),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'unificazione tabellare-generativa su grafo gerarchico a concetti con livelli residui incrementali'),
+            ('Architettura', 'ACAN 13.1 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
-            ('Colonne target semantiche (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
+            ('Colonne target PMI-vMF (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
             ('Concetti per livello', levels_txt),
+            ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
+            ('Capacità concetti e strati', cap_txt),
             ('Copertura entropica livelli', gates_txt),
             ('Concetti totali nel grafo', f'{sum(c_levels):,}' if c_levels else '—'),
             ('Dimensione checkpoint', _bytes(size) if size else '—'),
         ]),
         ('Avanzamento e velocità', [
             ('Dispositivo', (progress.get('device') or 'cpu').upper()),
-            ('Passo', f'{step:,} di {total:,}' if total else f'{step:,}'),
-            ('Token letti', f"{int(live.get('learned') if live.get('phase') == 'network' and live.get('learned') is not None else progress.get('tokens_trained', 0)):,}"),
+            ('Fase / passo', phase_txt),
+            ('Token letti', f"{int(live.get('learned') if live.get('learned') is not None else progress.get('tokens_trained', 0)):,}"),
             ('Velocità', f'{speed:,.0f} token al secondo' if speed else '—'),
             ('Tempo stimato rimanente', '—' if remaining is None else f'{remaining / 3600:,.1f} ore' if remaining > 3600 else f'{remaining / 60:,.0f} minuti'),
-            ('Token per passo', f'fino a {piece:,}, con accumulo estensivo additivo senza dimenticanza esponenziale'),
+            ('Revisione morfogenetica', f'ogni {piece:,} token, con accumulo additivo esatto in singolo passaggio'),
         ]),
         ('Qualità', [
             ('Errore sul brano successivo prima della lettura', number(progress.get('training_nll'))),
-            ('Errore su testo mai visto (ultimo passo)', number(progress.get('validation_nll'))),
-            *([('Errore su testo mai visto (live nel passo)', number(live.get('live_nll')))] if live.get('live_nll') is not None else []),
+            ('Errore su testo mai visto (ultimo rilevamento)', number(progress.get('validation_nll'))),
+            *([('Errore su testo mai visto (live)', number(live.get('live_nll')))] if live.get('live_nll') is not None else []),
             ('Migliore finora', number(progress.get('best_validation_nll'))),
             ('Prima di leggere il testo', number(progress.get('baseline_nll'))),
         ]),
@@ -819,6 +843,7 @@ def _tabular_footprint_view(item):
             (f"A {ev['tokens']:,} token", _adaptation_summary(ev)) for ev in (progress.get('network_races') or [])
         ])] if progress.get('network_races') else []),
         ('Memoria e disco', [
+            ('Budget adattivo RAM', _bytes(budget_bytes) if budget_bytes else '—'),
             ('Memoria del processo (picco)', _bytes(progress['memory_peak_bytes']) if progress.get('memory_peak_bytes') else '—'),
             ('Un checkpoint', _bytes(item.get('checkpoint_bytes') or 0)),
             *([('Checkpoint tenuti', ', '.join(f"{value['count']} {name}" for name, value in
@@ -940,7 +965,7 @@ def graph_section(item):
     if item['config'].get('architecture') == 'tabular-next':
         graph = network_graph_view(progress.get('network_graph'))
         if graph is None:
-            return html.Div([html.P('Il grafo dei concetti del tabellare compare al primo passo: mostra i concetti più pesanti e i loro legami, non tutti i 4.096.', className='small text-muted')])
+            return html.Div([html.P('Il grafo dei concetti compare appena il modello completa il bootstrap iniziale: mostra i concetti più pesanti per strato e i loro legami gerarchici, aggiornandosi durante la lettura.', className='small text-muted')])
         return graph
     graph = network_graph_view(progress.get('network_graph'))
     if graph is None:
@@ -1251,21 +1276,21 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='Tabellare unificato a grafo di concetti (codifica causale + livelli residui incrementali)', value='tabular-next')]),
-             html.Small("Ogni posizione del testo diventa una riga tabellare causale le cui ultime L colonne contengono il vettore semantico in L²(π) del prossimo token, "
-                        "appresa direttamente dallo stesso grafo gerarchico multi-strato di concetti generali e residui del motore tabellare.", className='text-muted d-block mb-2'),
+                          options=[dict(label='ACAN 13.1 · tabellare unificato a grafo di concetti (PMI-vMF + morfogenesi online)', value='tabular-next')]),
+             html.Small("Ogni posizione del testo diventa una riga numerica causale (lag locali, tracce esponenziali pesate per salienza e prefisso intero) nello spazio PMI-vMF a doppio ruolo, "
+                        "appresa direttamente dallo stesso ConceptModel tabellare con testa gerarchica CSR e operatore condizionale locale.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Un passo elabora un pezzo di testo suddiviso in sotto-blocchi sequenziali, accumulando statistiche sufficienti estensive additive e scoprendo concetti e livelli residui dai dati. "
-                        "Si salva ogni N passi, ogni 5 minuti e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
+             html.Small("Il corpus viene letto in un singolo passaggio additivo con warmup iniziale incrementale e revisione morfogenetica periodica di concetti e strati (validata paired 1-SE). "
+                        "Si salva periodicamente, a ogni pausa e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
-                 dict(label='Automatico (consigliato): livelli residui, concetti e rango semantico adattati dai dati e dalla RAM', value='auto'),
-                 dict(label='Prova rapida: 100k token in tutto, un passo, verifica immediata', value='quick'),
-                 dict(label='Corpus intero: tutti i token, passi da 200k', value='full'),
+                 dict(label='Automatico (consigliato): strati, concetti e operatore condizionale scalati automaticamente dalla RAM', value='auto'),
+                 dict(label='Prova rapida: 100k token in tutto, verifica immediata', value='quick'),
+                 dict(label='Corpus intero: tutti i token, capacità automatica dalla RAM', value='full'),
                  dict(label='Personalizzato: mostra i parametri avanzati', value='custom')]),
-             html.Small('In modalità Automatico il numero di livelli residui, i concetti per strato e la larghezza semantica L emergono dinamicamente dal testo.', className='text-muted d-block mb-2'),
+             html.Small('In modalità Automatico concetti, strati e operatore condizionale si adattano dinamicamente ai dati e alla RAM della macchina, senza tetti fissi.', className='text-muted d-block mb-2'),
              html.Div([
                  dbc.Row([
                      dbc.Col([dbc.Label('Contesto documento (token)'),
@@ -1273,31 +1298,31 @@ layout = html.Div([
                               html.Small('Massima lunghezza di un singolo documento tra due EOS; le colonne di prefisso leggono l’intero documento in O(1).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Base rango semantico L'),
                               dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
-                              html.Small('Numero delle ultime L colonne semantiche target in L²(π).', className='text-muted d-block')], md=4),
-                     dbc.Col([dbc.Label('Risoluzione ausiliaria'),
+                              html.Small('Larghezza base dello spazio target PMI-vMF (si espande fino a L=128 su vocabolari grandi).', className='text-muted d-block')], md=4),
+                     dbc.Col([dbc.Label('Orizzonte compatibilità'),
                               dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
-                              html.Small('Parametro mantenuto per compatibilità con le tabelle a finestra esplicita.', className='text-muted d-block')], md=4),
+                              html.Small('Mantenuto per compatibilità con le configurazioni salvate precedenti.', className='text-muted d-block')], md=4),
                  ], className='mb-2'),
                  dbc.Row([
-                     dbc.Col([dbc.Label('Capacità concetti del grafo'),
-                              dbc.Input(id='lm-long-tabular-concepts', type='number', value=4096, min=2),
-                              html.Small('Tetto complessivo per la crescita e fusione incrementale dei concetti nei livelli del grafo.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Limite concetti (0 = automatico dalla RAM)'),
+                              dbc.Input(id='lm-long-tabular-concepts', type='number', value=0, min=0),
+                              html.Small('0 = nessun tetto fisso, scala automaticamente con la RAM disponibile (concetti, strati e K_cond); imposta >= 2 per limitare manualmente.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Token massimi (0 = tutti)'),
                               dbc.Input(id='lm-long-tabular-max-tokens', type='number', value=0, min=0),
-                              html.Small('Token usati in totale; 0 = intero corpus letto passo dopo passo.', className='text-muted d-block')], md=3),
-                     dbc.Col([dbc.Label('Token per passo'),
+                              html.Small('Token usati in totale; 0 = intero corpus letto in streaming.', className='text-muted d-block')], md=3),
+                     dbc.Col([dbc.Label('Intervallo revisione (token)'),
                               dbc.Input(id='lm-long-tabular-step-rows', type='number', value=200000, min=1),
-                              html.Small('Dimensione di ciascun passo di streaming additivo.', className='text-muted d-block')], md=3),
+                              html.Small('Frequenza dei checkpoint e della scala di avanzamento.', className='text-muted d-block')], md=3),
                      dbc.Col([dbc.Label('Temperatura di decodifica'),
                               dbc.Input(id='lm-long-tabular-temperature', type='number', value=1.0, min=0.01, step=0.05),
                               html.Small('Più bassa = più deterministico; più alta = più vario.', className='text-muted d-block')], md=3),
                  ], className='mb-2'),
                   dbc.Row([
-                     dbc.Col([dbc.Label('Righe su cui il grafo impara crescendo'),
+                     dbc.Col([dbc.Label('Righe di bootstrap iniziale del grafo'),
                                dbc.Input(id='lm-long-tabular-refine', type='number', value=20000, min=2),
-                               html.Small('Il grafo si ri-impara su tutte le righe lette a ogni raddoppio finché stanno dentro questo numero; oltre, le statistiche si sommano e ogni 200k righe si può unire una coppia di concetti.', className='text-muted d-block')], md=5),
+                               html.Small('Prefisso su cui il grafo scopre i primi strati; oltre questo numero le statistiche si sommano in un solo passaggio e il grafo cresce online in strati e concetti con split bayesiani e fusioni paired 1-SE.', className='text-muted d-block')], md=6),
                   ], className='mb-2'),
-            ], id='lm-long-tabular-advanced', style={'display': 'none'}),
+             ], id='lm-long-tabular-advanced', style={'display': 'none'}),
          ], title='Impostazioni (facoltative: i valori proposti vanno bene)')], start_collapsed=True, className='my-2'),
          dbc.Button('Crea la coda e avvia', id='lm-long-start', color='primary', className='mt-2'),
          html.Div(id='lm-long-start-status', role='status', className='small mt-1'), folding=True),
@@ -1515,12 +1540,11 @@ def register(app):
     def tabular_profile(choice, state):
         capabilities = (state or {}).get('capabilities') or {}
         memory = int(capabilities.get('memory_mb') or 0) or 4096
-        auto_step = max(50_000, memory * 64)             # about 4 kB per row, a quarter of the memory
-        auto_concepts = max(512, auto_step // 128)      # roughly one concept every 128 rows
+        auto_step = max(50_000, memory * 64)             # scales with machine RAM
         presets = {
-            'auto': (max(auto_step, auto_step * 8), 32, 32, auto_concepts, 0, auto_step, 1.0),
-            'full': (1_048_576, 32, 32, 4096, 0, 200000, 1.0),
-            'quick': (1024, 16, 16, 1024, 100000, 100000, 1.0),
+            'auto': (1_048_576, 32, 32, 0, 0, auto_step, 1.0),
+            'full': (1_048_576, 32, 32, 0, 0, 200000, 1.0),
+            'quick': (1024, 16, 16, 0, 100000, 100000, 1.0),
         }
         if choice == 'custom' or choice not in presets:
             return {'display': 'block'}, *(dash.no_update,) * 7
@@ -1537,15 +1561,16 @@ def register(app):
                   State('lm-long-tabular-temperature', 'value'), State('lm-long-tabular-refine', 'value'),
                   State('lm-long-architecture', 'value'), prevent_initial_call=True)
     def start(clicks, workspace, corpora, save, milestone, questions, state, context=1_048_576, start_dim=32, segments=32,
-              max_concepts=4096, max_tokens=0, step_rows=200000, temperature=1.0, refine=20000, architecture='tabular-next'):
+              max_concepts=0, max_tokens=0, step_rows=200000, temperature=1.0, refine=20000, architecture='tabular-next'):
         try:
             if not corpora:
                 raise ValueError('Scegli almeno un testo da imparare.')
             cuda = ((state or {}).get('capabilities') or {}).get('cuda', False)
+            req_concepts = 0 if max_concepts in (None, '') else int(max_concepts)
             base = dict(profile(cuda), name=QUEUE_NAME, passes=1., save_steps=int(save or 10),
                         architecture=architecture or 'tabular-next', milestone_steps=int(milestone or 0),
                         tabular_context=int(context or 1_048_576), tabular_start_dim=int(start_dim or 32),
-                        tabular_feature_segments=int(segments or 32), tabular_max_concepts=int(max_concepts or 4096),
+                        tabular_feature_segments=int(segments or 32), tabular_max_concepts=req_concepts,
                         tabular_max_tokens=int(max_tokens or 0), tabular_step_rows=int(step_rows or 200000),
                         tabular_decode_temperature=float(temperature or 1.0),
                         tabular_refine_rows=int(refine or 20000),
@@ -1630,16 +1655,18 @@ def register(app):
                   Input('lm-state', 'data'), Input('lm-long-queue', 'value'),
                   State('lm-workspace', 'data'), State('lm-long-graph-key', 'data'))
     def network_graph(state, queue, workspace, shown):
-        # The graph of concepts weighs megabytes: drawn again only when the model it describes changes.
+        # The graph of concepts weighs megabytes: drawn again when the hierarchy grows or every 500k tokens.
         items = [job for job in queues((state or {}).get('jobs', [])).get(queue) or [] if job['status'] != 'created']
         if not items:
             return None, None
         current = current_item(items)
         progress = current['progress'] or {}
         live_shape = ((progress.get('structure') or {}).get('network') or progress.get('network') or {}).get('groups')
+        c_levels = progress.get('concepts_per_level') or (progress.get('structure') or {}).get('levels') or []
+        graph_bucket = int(progress.get('tokens_trained') or (progress.get('structure') or {}).get('done') or 0) // 500_000
         has_graph = bool(progress.get('has_graph') or (progress.get('network_graph') or {}).get('nodes'))
         key = [current['id'], current['status'], current.get('checkpoint'), progress.get('step'),
-               bool(reading(progress)), has_graph, live_shape]
+               bool(reading(progress)), has_graph, live_shape, c_levels, graph_bucket]
         if key == shown:
             return dash.no_update, dash.no_update
         try:

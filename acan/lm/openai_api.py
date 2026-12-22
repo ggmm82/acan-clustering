@@ -13,7 +13,7 @@ installation never leaves the server.
 
 A model is a project: its id is the project id (``<32 hex>``), optionally ``<id>:<checkpoint>``; without a
 checkpoint the last saved one is read. The checkpoint is read from disk, so a project can answer while it keeps
-learning. The model is the concept network of text (acan/lm/net_text.py), read with numpy: no GPU and no worker
+learning. The model is the unified tabular concept model of text (acan/lm/tabular_lm.py), read with numpy: no GPU and no worker
 process; the last two models read are kept in memory.
 
 Sampling: ``temperature`` (0 = the most probable token), ``top_p`` (the smallest set of tokens holding that
@@ -116,10 +116,8 @@ class Models:
             job = self.store.job(identifier, owner)
         except KeyError:
             raise APIError(404, f'Modello «{name}» non trovato.', code='model_not_found', param='model') from None
-        if job['config'].get('architecture') not in ('concepts', 'tabular-next'):
-            raise APIError(400, "Solo i modelli a concetti o tabellari rispondono dall'API.", param='model')
-        if job['config'].get('routing_profile') != 'concept-pairs-v1':
-            raise APIError(400, 'Questo progetto usa un modello generativo che non fa più parte del prodotto: riaddestralo.', param='model')
+        if job['config'].get('architecture') != 'tabular-next' or job['config'].get('routing_profile') != 'concept-pairs-v1':
+            raise APIError(400, 'Questo progetto usa un modello generativo precedente che non fa più parte di ACAN 13: riaddestralo.', param='model')
         checkpoint = checkpoint or job['checkpoint']
         if not checkpoint or not re.fullmatch('[a-z0-9-]{1,128}', checkpoint):
             raise APIError(404, 'Il modello non ha ancora un checkpoint salvato.', code='model_not_found', param='model')
@@ -136,12 +134,8 @@ class Models:
                 self.cache.move_to_end(key)
                 return job, self.cache[key]
         from transformers import AutoTokenizer
-        if job['config'].get('architecture') == 'tabular-next':
-            from .tabular_trainer import load_tabular_checkpoint
-            model, _ = load_tabular_checkpoint(path)
-        else:
-            from .concept_lm import load
-            model, _ = load(path)
+        from .tabular_trainer import load_tabular_checkpoint
+        model, _ = load_tabular_checkpoint(path)
         tokenizer = AutoTokenizer.from_pretrained(str(self.store.directory('jobs', job['id'])/'tokenizer'),
                                                   local_files_only=True, trust_remote_code=False)
         with self.lock:
