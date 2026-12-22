@@ -330,11 +330,45 @@ class TabularNextTokenModel:
         self.model = model
         graph_shown = {'levels': None, 'rows': -10**12}
 
+        def _live_footprint():
+            enc_b = (int(enc.target_embeddings.nbytes) + int(enc.context_embeddings.nbytes)
+                     + int(enc.far_embeddings.nbytes) + int(enc.salience.nbytes))
+            enc_p = (int(enc.target_embeddings.size) + int(enc.context_embeddings.size)
+                     + int(enc.far_embeddings.size))
+            lv_b, lv_p = 0, 0
+            for lv in (getattr(model, 'levels', None) or ()):
+                st = lv.get('statistics') or {}
+                if 'U' in st:
+                    lv_p += int(st['U'].size) * 2
+                    lv_b += int(st['U'].nbytes) * 2
+            out_m = getattr(model, 'outcome', None) or {}
+            for c_lv in (out_m.get('counts') or ()):
+                if ConceptModel._is_sparse_counts(c_lv):
+                    nnz = int(c_lv.nnz)
+                    lv_p += nnz
+                    lv_b += nnz * 8 + int(c_lv.indptr.nbytes)
+                else:
+                    lv_p += int(np.asarray(c_lv).size)
+                    lv_b += int(np.asarray(c_lv).nbytes)
+            cond_m = out_m.get('cond')
+            if cond_m is not None:
+                c_p = int(cond_m['k']) * int(cond_m['d']) * int(cond_m['L'])
+                lv_p += c_p
+                lv_b += c_p * 4
+            return enc_b + lv_b, enc_p + lv_p
+
         def learn_progress(event):
             if progress is None:
                 return
             lv_key = tuple(event.get('levels') or ())
             ev_rows = int(event.get('rows', 0) or 0)
+            if lv_key:
+                try:
+                    m_bytes, m_params = _live_footprint()
+                    event['model_bytes'] = m_bytes
+                    event['parameters'] = m_params
+                except Exception:
+                    pass
             if (lv_key and self.decode is not None
                     and (lv_key != graph_shown['levels'] or ev_rows - graph_shown['rows'] >= 500_000)):
                 graph_shown['levels'] = lv_key
@@ -343,14 +377,18 @@ class TabularNextTokenModel:
                     event['graph'] = self.graph(top=64, decode=self.decode)
                 except Exception:
                     pass
-            if (event.get('live_nll') is not None and self.answers is not None
-                    and ev_rows - answered['rows'] >= self.ANSWERS_ROWS):
+            need_answers = (event.get('live_nll') is not None and self.answers is not None
+                            and ev_rows - answered['rows'] >= self.ANSWERS_ROWS)
+            progress(event)
+            if need_answers:
                 answered['rows'] = ev_rows
+                status_ev = {k: v for k, v in event.items() if k not in ('live_nll', 'graph')}
+                status_ev['label'] = 'risposte di prova'
+                progress(status_ev)
                 try:
                     self.answers(self, ev_rows, event.get('live_nll'))
                 except Exception:
                     pass
-            progress(event)
 
         model.report = learn_progress
         try:
@@ -359,7 +397,8 @@ class TabularNextTokenModel:
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
                              calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
                              calibration_outcome=held[1], embeddings=enc.target_embeddings,
-                             scale_rows=self.scale_rows)
+                             scale_rows=self.scale_rows,
+                             live_head_rows=(self.ANSWERS_ROWS if self.answers is not None else 0))
             if len(model.encoder.numeric) == len(self._names):
                 model.encoder.numeric = list(self._names)
             categories = [f't{v}' for v in range(self.vocabulary)]
@@ -1069,10 +1108,14 @@ class TabularNextTokenModel:
 
 
 def save_fit_state(path, state):
-    """Persist chunked fit state so a paused training run resumes cleanly."""
+    """Persist chunked fit state atomically so an interrupted training run resumes cleanly."""
     import pickle
-    with open(path, 'wb') as stream:
+    from pathlib import Path
+    target = Path(path)
+    tmp = target.with_name(f'{target.name}.tmp')
+    with open(tmp, 'wb') as stream:
         pickle.dump(state, stream, protocol=4)
+    tmp.replace(target)
 
 
 def load_fit_state(path):

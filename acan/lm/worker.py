@@ -3,6 +3,41 @@ import argparse
 import os
 import signal
 import threading
+from pathlib import Path
+
+
+def _effective_cpu_quota():
+    """Return container cgroup v2/v1 CPU quota if bounded, else host os.cpu_count()."""
+    try:
+        raw = Path('/sys/fs/cgroup/cpu.max').read_text().strip().split()
+        if len(raw) >= 2 and raw[0] != 'max':
+            quota, period = int(raw[0]), max(int(raw[1]), 1)
+            if quota > 0:
+                return max(1, int(round(quota / period)))
+    except OSError:
+        pass
+    try:
+        quota = int(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read_text().strip())
+        period = max(int(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read_text().strip()), 1)
+        if quota > 0:
+            return max(1, int(round(quota / period)))
+    except OSError:
+        pass
+    return max(1, int(os.cpu_count() or 1))
+
+
+def _configure_blas_threads():
+    """Set BLAS/OpenMP threads from ACAN_LM_THREADS or cgroup CPU quota (capped at 8) before NumPy loads."""
+    explicit = os.environ.get('ACAN_LM_THREADS', '').strip()
+    if explicit.isdigit() and int(explicit) > 0:
+        threads = str(min(int(explicit), 32))
+        for var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+            os.environ[var] = threads
+        return int(threads)
+    threads = str(max(1, min(_effective_cpu_quota(), 8)))
+    for var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+        os.environ.setdefault(var, threads)
+    return int(threads)
 
 
 def training_architecture(architecture):
@@ -11,6 +46,7 @@ def training_architecture(architecture):
 
 
 def main():
+    _configure_blas_threads()
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
     parser.add_argument('--job', required=True)

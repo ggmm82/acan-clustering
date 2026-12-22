@@ -157,6 +157,15 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
+    if isinstance(resume, dict):
+        res_rows = resume.get('rows')
+        if res_rows is None and isinstance(resume.get('model'), dict):
+            res_rows = resume['model'].get('rows')
+        if res_rows is not None and total:
+            max_at = float(steps) * min(1.0, float(int(res_rows)) / max(float(total), 1.0))
+            cleaned = _clean_saved_trace(state.get('network_trace'), max(int(total // max(steps, 1)), 1), max_step=max_at)
+            if cleaned:
+                state['network_trace'] = cleaned
     limit = int(config.get('tabular_max_rows') or 0) or None
     spans = [(int(a), int(b)) for a, b in (bundles or [(0, total)])]
     counted = {'rows': 0}
@@ -223,6 +232,14 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             network = dict(state.get('network') or {})
             network['cond_concepts'] = int(event['cond_concepts'])
             state['network'] = network
+        if event.get('model_bytes') or event.get('parameters'):
+            network = dict(state.get('network') or {})
+            if event.get('model_bytes'):
+                network['bytes'] = int(event['model_bytes'])
+                state['statistics_bytes'] = int(event['model_bytes'])
+            if event.get('parameters'):
+                network['parameters'] = int(event['parameters'])
+            state['network'] = network
         graph = event.get('graph')
         if graph and graph.get('nodes'):
             state['network_graph'] = graph
@@ -245,7 +262,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
                                   speed=speed, live_nll=shown_live, seconds=elapsed,
                                   concepts=event.get('concepts'), levels=levels,
-                                  cond_concepts=event.get('cond_concepts'), label=names.get(phase, phase))
+                                  cond_concepts=event.get('cond_concepts'),
+                                  label=event.get('label') or names.get(phase, phase))
         if speed is not None:
             state['tokens_per_second'] = speed
         if phase in ('learn', 'head', 'done'):
@@ -396,6 +414,18 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         if model is not None:
             state.update(model.describe(decode=tokenizer.decode))
             _measure_nll(model, evaluation, kinds=kinds, state=state)
+        elif (Path(directory) / 'fit_state.pkl').is_file() and isinstance(job.get('progress'), dict):
+            prev_prog = job['progress']
+            saved_trace = _clean_saved_trace(prev_prog.get('network_trace'), step_tokens)
+            if saved_trace:
+                state['network_trace'] = saved_trace
+            for key in ('baseline_nll', 'validation_nll', 'validation_perplexity', 'best_validation_nll',
+                        'tokens_trained', 'concepts_per_level', 'network', 'network_graph', 'has_graph',
+                        'statistics_bytes'):
+                if prev_prog.get(key) not in (None, [], {}):
+                    state[key] = prev_prog[key]
+            state['memory_peak_bytes'] = max(int(state['memory_peak_bytes']), int(prev_prog.get('memory_peak_bytes') or 0))
+            state['process_peak_rss_kib'] = max(int(state['process_peak_rss_kib']), int(prev_prog.get('process_peak_rss_kib') or 0))
 
     state.update(
         tabular_next=True,
@@ -403,7 +433,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         reading=dict(profile=config['routing_profile'], vocabulary=vocab_size),
     )
     store.update(identifier, status='running', progress=state, error=None)
-    if start == 0:
+    if start == 0 and not (Path(directory) / 'fit_state.pkl').is_file():
         store.record(identifier, 0, {k: v for k, v in state.items() if k not in ('structure', 'network_graph')}, progress=state)
 
     milestone_steps = int(config.get('milestone_steps') or 0)
