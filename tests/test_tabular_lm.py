@@ -191,6 +191,7 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertEqual(imported['config']['architecture'], 'tabular-next')
             self.assertEqual(imported['status'], 'completed')
 
+    @unittest.skipUnless(__import__('importlib.util').util.find_spec('dash') is not None, 'Requires the ui extra')
     def test_tabular_summary_tracks_whole_corpus_scale_and_learn_phases(self):
         from acan.vis.long_training import _tabular_summary
         cfg = dict(total_steps=225, tabular_step_rows=200_000, tabular_start_dim=32)
