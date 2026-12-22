@@ -27,14 +27,14 @@ class OpenAICompatibleTests(unittest.TestCase):
         words = 'il gatto dorme sul tetto e la luna guarda la città mentre il cane abbaia piano'.split()
         rng = np.random.default_rng(0)
         lines = [json.dumps(dict(text=f'<|im_start|>user\nCiao {i}<|im_end|>\n<|im_start|>assistant\n'
-                                      f"{' '.join(rng.choice(words, 30))}<|im_end|>")) for i in range(800)]
+                                      f"{' '.join(rng.choice(words, 30))}<|im_end|>")) for i in range(160)]
         raw = ('\n'.join(lines)+'\n').encode()
         corpus = store.create_corpus(owner, 'chat.jsonl', len(raw))
         store.append_corpus(corpus['id'], owner, 0, raw); store.finish_corpus(corpus['id'], owner)
-        config = validate_options(dict(protocol='controlled-v1', architecture='concepts', routing_profile='concept-pairs-v1',
+        config = validate_options(dict(protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1',
                                        vocabulary=4000, sequence_length=64, validation_batches=4, save_steps=2,
-                                       concept_piece=10_000, concept_context=8, device='cpu', concept_network_growth=False,
-                                       corpus_id=corpus['id'], name='Prova API'), legacy=True)
+                                       concept_piece=10_000, tabular_max_concepts=24, tabular_start_dim=12,
+                                       tabular_refine_rows=512, device='cpu', corpus_id=corpus['id'], name='Prova API'))
         job = store.create_job(owner, config)
         store.update(job['id'], status='queued')
         run_training(root, job['id'])
