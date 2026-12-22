@@ -795,7 +795,7 @@ def _tabular_footprint_view(item):
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.1)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.2)', className='mt-3 mb-1'),
         html.Ul([
             html.Li([html.B('Codifica tabellare causale senza collisioni: '),
                      f"una riga numerica per posizione ({horizons_txt}) costruita nello spazio semantico PMI-vMF a doppio ruolo "
@@ -813,7 +813,7 @@ def _tabular_footprint_view(item):
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 13.1 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 13.2 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne target PMI-vMF (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
@@ -1276,7 +1276,7 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 13.1 · tabellare unificato a grafo di concetti (PMI-vMF + morfogenesi online)', value='tabular-next')]),
+                          options=[dict(label='ACAN 13.2 · tabellare unificato a grafo di concetti (PMI-vMF + morfogenesi online)', value='tabular-next')]),
              html.Small("Ogni posizione del testo diventa una riga numerica causale (lag locali, tracce esponenziali pesate per salienza e prefisso intero) nello spazio PMI-vMF a doppio ruolo, "
                         "appresa direttamente dallo stesso ConceptModel tabellare con testa gerarchica CSR e operatore condizionale locale.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),

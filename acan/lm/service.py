@@ -33,11 +33,13 @@ def resume_after_restart(store):
                 # after three restarts without progress the project waits for the user.
                 marker = store.directory('jobs', job['id'])/'auto-resume.json'
                 seen = json.loads(marker.read_text()) if marker.exists() else {}
-                step = job['progress'].get('step', 0)
-                count = seen.get('count', 0)+1 if seen.get('step') == step else 1
+                step = int(job['progress'].get('step', 0) or 0)
+                tokens = int(job['progress'].get('tokens_trained', 0) or 0)
+                same_point = (seen.get('step') == step and int(seen.get('tokens', 0) or 0) == tokens)
+                count = seen.get('count', 0) + 1 if same_point else 1
                 if count > 3:
                     continue
-                marker.write_text(json.dumps(dict(step=step, count=count)))
+                marker.write_text(json.dumps(dict(step=step, tokens=tokens, count=count)))
                 launch(store, job)
                 return
         if build is not None:
