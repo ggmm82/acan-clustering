@@ -414,14 +414,15 @@ class TabularNextTokenModel:
                 progress(event)
 
         self.model = model                                      # the graph of the levels is drawn while reading
-        graph_shown = {'done': False}
+        graph_shown = {'levels': None}
 
         def learn_progress(event):
-            # the graph as soon as the levels exist, the curve as the outcome is counted, the answers
+            # the graph as soon as the levels exist or grow, the curve as the outcome is counted, the answers
             if progress is None:
                 return
-            if not graph_shown['done'] and event.get('levels') and self.decode is not None:
-                graph_shown['done'] = True
+            lv_key = tuple(event.get('levels') or ())
+            if lv_key and lv_key != graph_shown['levels'] and self.decode is not None:
+                graph_shown['levels'] = lv_key
                 try:
                     event['graph'] = self.graph(top=64, decode=self.decode)
                 except Exception:                      # the graph is a view: never stop a fit for it
@@ -866,6 +867,8 @@ class TabularNextTokenModel:
             tensors['head.cond.mu_x'] = np.ascontiguousarray(cond['mu_x'], np.float32)
             if cond.get('b') is not None:
                 tensors['head.cond.b'] = np.ascontiguousarray(cond['b'], np.float32)
+            if cond.get('mu_work') is not None:
+                tensors['head.cond.mu_work'] = np.ascontiguousarray(cond['mu_work'], np.float32)
         identity = head.get('identity')
         if identity is not None:                             # the nested levels of the categorical columns
             meta['identity'] = dict(columns=list(identity['columns']), kappa=float(identity['kappa']),
@@ -1042,6 +1045,8 @@ class TabularNextTokenModel:
             head['conditional'] = dict(
                 level=int(cond_meta['level']), label=None,
                 W=w_arr, mu_x=mu_arr, b=b_arr,
+                mu_work=(tensors['head.cond.mu_work'].astype(np.float32)
+                         if 'head.cond.mu_work' in tensors else None),
                 basis=np.asarray(enc.target_embeddings, np.float32),
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
             )

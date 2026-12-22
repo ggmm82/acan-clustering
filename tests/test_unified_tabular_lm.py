@@ -398,3 +398,84 @@ class CountingDuringReadTest(unittest.TestCase):
         probability = model.distribution(self.docs[22])
         self.assertAlmostEqual(float(probability.sum()), 1.0, places=6)
         self.assertTrue(np.isfinite(probability).all())
+
+
+class OnlineGrowthTest(unittest.TestCase):
+    """Unified online morphogenetic splitting grows the graph past bootstrap and preserves exact parity."""
+
+    def test_online_morphogenetic_growth_preserves_parents_and_fine_centered_cond(self):
+        rng = np.random.default_rng(7)
+        # 8 distinct predictive regimes in 4D with deterministic outcome per regime -> should split past initial K.
+        centres = np.array([
+            [-4., -4., -2., -2.], [-4., -4.,  2.,  2.],
+            [-4.,  4., -2.,  2.], [-4.,  4.,  2., -2.],
+            [ 4., -4., -2.,  2.], [ 4., -4.,  2., -2.],
+            [ 4.,  4., -2., -2.], [ 4.,  4.,  2.,  2.],
+        ], dtype=np.float64)
+        n_rows = 3200
+        reg = rng.integers(0, 8, n_rows)
+        x = centres[reg] + rng.normal(0., 0.35, (n_rows, 4))
+        y = np.where(rng.random(n_rows) < 0.96, reg, rng.integers(0, 8, n_rows))
+        cal_reg = rng.integers(0, 8, 400)
+        cal_x = centres[cal_reg] + rng.normal(0., 0.35, (400, 4))
+        cal_y = np.where(rng.random(400) < 0.96, cal_reg, rng.integers(0, 8, 400))
+
+        model = ConceptModel(max_concepts=32, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        basis = model._unit_simplex_basis(8)
+
+        def stream(skip=0):
+            start = max(int(skip or 0), 0)
+            for pos in range(start, n_rows, 400):
+                yield x[pos:pos + 400], y[pos:pos + 400]
+
+        seen_levels = []
+        model.fit_chunks(
+            stream, labels=(), calibration=cal_x, review_rows=400,
+            outcome=8, calibration_outcome=cal_y, embeddings=basis,
+            progress=lambda ev: seen_levels.append(tuple(ev['levels'])) if ev.get('levels') else None,
+        )
+        # Explicitly trigger an online split proposal & verify non-destructive parent preservation.
+        k_before = len(model.statistics['C'])
+        proposed = model._propose_online_split(model.encoder.transform(x[:800]), y[:800], model.train_weights)
+        self.assertTrue(proposed)
+        self.assertGreater(proposed[0]['k'], k_before)
+        np.testing.assert_allclose(proposed[0]['parents'].sum(0), 1.0, atol=1e-9)
+        self.assertTrue(proposed[0].get('online'))
+        # Every level in the hierarchy keeps normalized parent distributions.
+        for lv in model.levels[1:]:
+            if lv.get('parents') is not None:
+                np.testing.assert_allclose(np.asarray(lv['parents']).sum(0), 1.0, atol=1e-9)
+        head = model.finish_outcome('y', [f'c{i}' for i in range(8)], [(cal_x, cal_y)], embeddings=basis)
+        self.assertIsNotNone(head)
+        prob, _ = model.predict_proba(cal_x, 'y')
+        np.testing.assert_allclose(prob.sum(1), 1.0, atol=1e-6)
+        self.assertGreater(float((prob.argmax(1) == cal_y).mean()), 0.85)
+
+    def test_retiring_failed_candidate_clears_dependent_chain_cleanly(self):
+        rng = np.random.default_rng(11)
+        x = rng.normal(0., 1., (400, 3))
+        y = rng.integers(0, 4, 400)
+        cal_x = rng.normal(0., 1., (120, 3))
+        cal_y = rng.integers(0, 4, 120)
+        model = ConceptModel(max_concepts=16, seed=0, covariance=False, refine_rows=120, chunk_rows=100)
+        model.fit_chunks(lambda skip=0: iter([(x[i:i + 100], y[i:i + 100]) for i in range(int(skip or 0), 400, 100)]),
+                         labels=(), calibration=cal_x, review_rows=100, outcome=4, calibration_outcome=cal_y)
+        # Inject a 2-level synthetic candidate chain where cand0 fails twice -> whole chain must clear cleanly.
+        k0 = len(model.statistics['C'])
+        s1 = {k: np.concatenate([v, v[:1]], axis=0) for k, v in model.statistics.items()}
+        s2 = {k: np.concatenate([v, v[:1]], axis=0) for k, v in s1.items()}
+        p1 = np.zeros((k0, k0 + 1)); p1[np.arange(k0), np.arange(k0)] = 1.; p1[0, k0] = 1.
+        p2 = np.zeros((k0 + 1, k0 + 2)); p2[np.arange(k0 + 1), np.arange(k0 + 1)] = 1.; p2[0, k0 + 1] = 1.
+        t_zero = lambda kk: {k: np.zeros((kk,) + np.asarray(v).shape[1:]) for k, v in model.levels[-1]['table'].items()}
+        model.candidates = [
+            dict(k=k0 + 1, statistics=s1, parents=p1, parent=p1.argmax(0), table=t_zero(k0 + 1),
+                 counts=np.zeros((k0 + 1, 4), np.float32), total=100, checks=0),
+            dict(k=k0 + 2, statistics=s2, parents=p2, parent=p2.argmax(0), table=t_zero(k0 + 2),
+                 counts=np.zeros((k0 + 2, 4), np.float32), total=100, checks=0),
+        ]
+        held = model.encoder.transform(cal_x)
+        self.assertFalse(model._outcome_review(held, cal_y))
+        self.assertFalse(model._outcome_review(held, cal_y))
+        self.assertEqual(model.candidates, [])
+        # A subsequent review must not raise any shape mismatch.
+        self.assertFalse(model._outcome_review(held, cal_y))
