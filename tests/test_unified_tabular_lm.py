@@ -501,9 +501,16 @@ class OnlineGrowthTest(unittest.TestCase):
             walk = m.explain(docs[0][:6], gen, fake_decode)
             qa_calls.append((rows, live_nll, gen, walk))
 
+        qa_labels = []
+        live_rows_seen = []
+
         def on_progress(ev):
             if ev.get('graph'):
                 graphs.append(ev['graph'])
+            if ev.get('live_nll') is not None:
+                live_rows_seen.append(ev.get('rows'))
+            if ev.get('label') == 'risposte di prova':
+                qa_labels.append(ev)
 
         model = UnifiedTabularLM(
             vocab, embed_dim=16, max_concepts=0, seed=5,
@@ -514,8 +521,127 @@ class OnlineGrowthTest(unittest.TestCase):
         model.fit(docs[:22], calibration_sequences=docs[22:], progress=on_progress)
         self.assertIsNone(getattr(model.model, '_live_head', None))  # transient snapshot released
         self.assertTrue(qa_calls, 'Live Q&A must fire during learn via _live_head')
+        self.assertEqual(len(qa_labels), len(qa_calls))
+        self.assertTrue(all('live_nll' not in ev and 'graph' not in ev for ev in qa_labels))
+        self.assertEqual(len(live_rows_seen), len(set(live_rows_seen)), 'Live NLL points must not duplicate on Q&A')
         self.assertTrue(all(len(gen) > 0 and walk and walk.get('steps') for _, _, gen, walk in qa_calls))
         self.assertTrue(graphs, 'Live graph must be emitted during learn')
         last_g = graphs[-1]
         self.assertTrue(any(node.get('follows') for node in last_g['nodes']))
+
+    def test_online_split_bounds_logdet_shift_and_prevents_high_dim_hijack(self):
+        rng = np.random.default_rng(29)
+        dim = 32
+        centres = rng.normal(0.0, 2.5, (8, dim))
+        n_rows = 2400
+        reg = rng.integers(0, 8, n_rows)
+        x = centres[reg] + rng.normal(0.0, 0.7, (n_rows, dim))
+        y = np.where(rng.random(n_rows) < 0.92, reg, rng.integers(0, 8, n_rows))
+        cal_reg = rng.integers(0, 8, 300)
+        cal_x = centres[cal_reg] + rng.normal(0.0, 0.7, (300, dim))
+        cal_y = np.where(rng.random(300) < 0.92, cal_reg, rng.integers(0, 8, 300))
+
+        model = ConceptModel(max_concepts=64, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        basis = model._unit_simplex_basis(8)
+        model.fit_chunks(
+            lambda skip=0: iter([(x[i:i + 400], y[i:i + 400]) for i in range(int(skip or 0), n_rows, 400)]),
+            labels=(), calibration=cal_x, review_rows=400, outcome=8, calibration_outcome=cal_y, embeddings=basis,
+        )
+        proposed = model._propose_online_split(model.encoder.transform(x[:1200]), y[:1200], model.train_weights)
+        self.assertTrue(proposed)
+        cand = proposed[0]
+        ps, cs = model.statistics, cand['statistics']
+        par_map = cand['parent']
+        p_cm = np.maximum(ps['Cm'], 1e-12)
+        p_mu = ps['U'] / p_cm
+        p_var = np.maximum(ps['Q'] / p_cm - p_mu * p_mu, model.resolution)
+        c_cm = np.maximum(cs['Cm'], 1e-12)
+        c_mu = cs['U'] / c_cm
+        c_var = np.maximum(cs['Q'] / c_cm - c_mu * c_mu, model.resolution)
+        # Law of Total Variance conservation + dimension-independent peak-density bound.
+        self.assertTrue(np.all(c_var >= 0.85 * p_var[par_map] - 1e-9))
+        ld_shift = -0.5 * np.sum(np.log(c_var / p_var[par_map]), axis=1)
+        self.assertLessEqual(float(ld_shift.max()), float(np.log(2.0)) + 1e-6)
+        # Cooldown after repeated online rejections must stay capped at <= 400_000 rows.
+        model._growth_stalled = 10
+        model.rows = 1_000_000
+        model.chunk_rows = 200_000
+        k0 = len(ps['C'])
+        p_id = np.eye(k0)
+        t_zero = {k: np.zeros_like(v) for k, v in model.levels[-1]['table'].items()}
+        model.candidates = [dict(
+            k=k0, statistics={k: v.copy() for k, v in ps.items()}, parents=p_id, parent=np.arange(k0),
+            table=t_zero, counts=np.zeros((k0, 8), np.float32), total=100, checks=4, online=True,
+        )]
+        self.assertFalse(model._outcome_review(model.encoder.transform(cal_x), cal_y))
+        self.assertEqual(model.candidates, [])
+        self.assertLessEqual(model._growth_next_row - model.rows, 400_000)
+
+    def test_encoder_float32_fast_path_preserves_values_and_uses_zero_byte_mask(self):
+        from acan.core.concepts import Encoder
+        rng = np.random.default_rng(7)
+        arr32 = rng.standard_normal((256, 16)).astype(np.float32)
+        enc = Encoder().fit_chunks([arr32])
+        x32, m32, oh32 = enc.transform(arr32)
+        x64, m64, oh64 = enc.transform(arr32.astype(np.float64))
+        self.assertEqual(x32.dtype, np.float32)
+        self.assertEqual(m32.strides, (0, 0))
+        self.assertEqual(oh32.shape, (256, 0))
+        np.testing.assert_allclose(x32, x64, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(m32, m64, rtol=0, atol=0)
+
+    def test_worker_configure_blas_threads_respects_override_and_bounds(self):
+        import os
+        from unittest import mock
+        from acan.lm.worker import _configure_blas_threads
+        with mock.patch.dict(os.environ, {'ACAN_LM_THREADS': '4'}, clear=False):
+            n = _configure_blas_threads()
+            self.assertEqual(n, 4)
+            self.assertEqual(os.environ.get('OPENBLAS_NUM_THREADS'), '4')
+            self.assertEqual(os.environ.get('OMP_NUM_THREADS'), '4')
+
+    def test_tiled_route_and_lazy_live_head_parity_and_atomic_fit_state(self):
+        import tempfile
+        from pathlib import Path
+        from acan.core.concepts import _softmax
+        from acan.lm.tabular_lm import load_fit_state, save_fit_state
+
+        rng = np.random.default_rng(41)
+        x = rng.standard_normal((2400, 8)).astype(np.float32)
+        y = rng.integers(0, 12, 2400)
+        cal_x = rng.standard_normal((200, 8)).astype(np.float32)
+        cal_y = rng.integers(0, 12, 200)
+        model = ConceptModel(max_concepts=24, seed=0, covariance=False, refine_rows=120, chunk_rows=400)
+        model.fit_chunks(
+            lambda skip=0: iter([(x[i:i + 400], y[i:i + 400]) for i in range(int(skip or 0), 2400, 400)]),
+            labels=(), calibration=cal_x, review_rows=400, outcome=12, calibration_outcome=cal_y,
+        )
+        # Verify tiled _route matches exact untiled softmax.
+        big_x = np.repeat(x[:300], 10, axis=0)  # 3000 rows > 2048 tile size
+        data_big = model._seen(model.encoder.transform(big_x))[0]
+        w0 = model._weights(0.)
+        t_tiled, lse_tiled = model._route(model.statistics, data_big, w0)
+        prior = np.log(np.maximum(model.statistics['C'], 1e-300) / model.statistics['C'].sum())
+        t_ref, lse_ref = _softmax(model._log_density(model.statistics, data_big, w0) + prior)
+        np.testing.assert_allclose(t_tiled, t_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(lse_tiled, lse_ref, rtol=1e-12, atol=1e-12)
+        # Verify lazy _live_head produces normalized probabilities without dense (K, V) matrix.
+        nll = model._outcome_live_nll(model.encoder.transform(cal_x), cal_y, build_head=True)
+        self.assertIsNotNone(nll)
+        self.assertTrue(model._live_head.get('lazy'))
+        self.assertNotIn('probability', model._live_head)
+        prob, cats = model.predict_proba(cal_x[:5], 'y')
+        self.assertEqual(prob.shape, (5, 12))
+        self.assertEqual(len(cats), 12)
+        np.testing.assert_allclose(prob.sum(1), 1.0, atol=1e-5)
+        model._live_head = None
+        # Verify atomic save_fit_state leaves no .tmp artifact.
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / 'fit_state.pkl'
+            save_fit_state(fp, {'rows': 12345})
+            self.assertEqual(load_fit_state(fp)['rows'], 12345)
+            self.assertFalse(fp.with_name('fit_state.pkl.tmp').exists())
+
+
+
 

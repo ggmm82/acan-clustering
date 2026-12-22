@@ -1,15 +1,15 @@
-# ACAN clustering (ACAN 13.1)
+# ACAN clustering (ACAN 13.2)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
 la modellazione linguistica generativa attraverso una sola codifica causale
 testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
-e senza memorie associative esterne. Backend NumPy/SciPy, PyTorch opzionale.
-Richiede Python 3.12 o successivo.
+e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
+OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 13.1)
+## Il modello unico (ACAN 13.2)
 
-Nel dominio tabulare e nel dominio generativo ACAN 13.1 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 13.2 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -17,7 +17,9 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.1 esegue **un solo algorit
   forma estensiva senza dimenticanza);
 - grafo gerarchico aciclico diretto (DAG) multi-strato e multi-genitore, con
   crescita morfogenetica online validata dal criterio dell'errore standard
-  accoppiato 1-SE, conteggi sparsi compressi (CSR) per vocabolari estesi e
+  accoppiato 1-SE, archiviazione geometrica degli strati (~1,75× per livello),
+  instradamento a blocchi in singola precisione con propagazione d'albero
+  $\mathcal{O}(N)$, conteggi sparsi compressi (CSR) per vocabolari estesi e
   capacità di concetti, strati e operatori condizionali derivata automaticamente
   dalla RAM disponibile (`tabular_max_concepts=0`, nessun tetto fisso);
 - lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
@@ -36,9 +38,26 @@ ruolo, tracce esponenziali multi-scala pesate per salienza, intero prefisso
 illimitato e lunghezza logaritmica), e passa la tabella direttamente allo stesso
 `ConceptModel` usato sui dataset tabulari.
 
-La documentazione matematica e informatica completa è in un solo documento:
-[acan/MODEL.md](acan/MODEL.md) (visualizzato anche nelle schede Matematica e
-Informatica dell'interfaccia).
+La documentazione matematica, informatica (incluse le modalità ottimali di
+esecuzione e dimensionamento hardware) e le verifiche sperimentali aggiornate ad
+ACAN 13.2 sono raccolte in un solo documento: [acan/MODEL.md](acan/MODEL.md)
+(visualizzato anche nelle schede Matematica e Informatica dell'interfaccia).
+
+## Requisiti hardware e modalità di esecuzione consigliate
+
+ACAN 13.2 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+sparsa OpenBLAS/NumPy/SciPy, senza backpropagation né grafo autodiff): **una GPU
+non accelera il motore unificato**; le prestazioni e la capacità del modello
+dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM disponibile**.
+Il worker adatta automaticamente thread BLAS (`OPENBLAS_NUM_THREADS`, fino a 8
+thread per processo in base alla quota cgroup CPU o a `ACAN_LM_THREADS`) e
+capacità concettuale al budget di memoria (`ACAN_LM_MEMORY`).
+
+| Profilo macchina | Risorse consigliate | Corpus consigliato | Configurazione Docker |
+|---|---|---|---|
+| **VPS leggero / prototipi** | 2–4 vCPU, 4–8 GB RAM | 1–10M token | `ACAN_LM_CPUS=2..4`, `ACAN_LM_MEMORY=4g..6g` |
+| **Workstation / server medio (consigliato)** | 8–16 core CPU, 16–32 GB RAM | 10–100M token | `ACAN_LM_CPUS=8`, `ACAN_LM_MEMORY=16g..24g` |
+| **Server dedicato** | 16–32 core CPU, 64+ GB RAM | 100M+ token | `ACAN_LM_CPUS=8..16`, `ACAN_LM_MEMORY=48g+` |
 
 ## Installazione per lo sviluppo
 
@@ -73,12 +92,13 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU il modello unificato ACAN 13.1 (`tabular-next`)
-   su code di corpus testuali con warmup incrementale della scala, crescita
-   morfogenetica multi-strato adattiva alla RAM, aggiornamento live di grafo e
-   domande/risposte, checkpoint atomici `.safetensors` (formato v4 con conteggi
-   sparsi CSR), pausa/ripresa e generazione tramite cursore causale in memoria
-   costante.
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 13.2
+   (`tabular-next`) su code di corpus testuali con warmup incrementale della
+   scala, crescita morfogenetica multi-strato adattiva alla RAM, telemetria e
+   aggiornamento live di grafo e domande/risposte, checkpoint atomici
+   `.safetensors` (formato v4 con conteggi sparsi CSR), pausa/ripresa continua
+   con conservazione della curva NLL e generazione tramite cursore causale in
+   memoria costante.
 
 Per avviarla senza il debugger di Dash:
 
@@ -90,8 +110,8 @@ python -c "from acan.vis.render import app; app.run(debug=False, port=4000)"
 
 Docker, CI e rilasci: [docs/RELEASING.md](docs/RELEASING.md) e
 [CONTRIBUTING.md](CONTRIBUTING.md). Per il VPS si usa il file
-`compose.hostinger.yaml` allegato a un rilascio verificato:
-[docs/HOSTINGER.md](docs/HOSTINGER.md).
+`compose.generative.hostinger.yaml` (o `compose.hostinger.yaml` per il solo
+tabulare) allegato a un rilascio verificato: [docs/HOSTINGER.md](docs/HOSTINGER.md).
 
 ## Contenuto del repository
 
