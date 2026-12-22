@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acan-clustering"
-version = "12.4.0"
-description = "Algebraic Concept Attention Network (ACAN): White-Box Differentiable Concept Discovery and Universal Tabular Autocompletion"
+version = "13.0.0"
+description = "Algebraic Concept Attention Network (ACAN 13): Unified Tabular and Generative Concept Discovery"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"

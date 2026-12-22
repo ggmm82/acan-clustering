@@ -1,8 +1,8 @@
-"""Mandatory offline gate of the generative model, the concept network: its tests run with PyTorch, none skipped.
+"""Mandatory offline gate of the unified ACAN 13 generative tabular ConceptModel: none skipped.
 
-It certifies the mechanics (torch and numpy read alike, token by token as in bulk, growth that reads as before,
-checkpoints that resume, the queue, the service and its API), not the quality of a model learned on billions of
-tokens.
+Certifies the unified text-to-table codec, ConceptModel hierarchy growth (layers and concepts),
+within-concept conditional operator, save/load parity, streaming cursor parity, checkpoint resume,
+queue/archive/export, OpenAI-compatible API, and dialogue preparation inside the worker image.
 """
 import argparse
 import io
@@ -13,26 +13,37 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = 'acan-concept-network-v1'
+PROFILE = 'acan-unified-tabular-v13'
 PROTOCOL = 'controlled-v1'
-SUITES = ('test_concept_net.py', 'test_unified_learning.py', 'test_concept_lm.py', 'test_long_training.py', 'test_service.py',
-          'test_history_navigation.py', 'test_openai_api.py', 'test_dialogue_data.py')
-# The checks without which the generative model is not verified (each must be present and pass).
+SUITES = (
+    'test_tabular_text.py',
+    'test_unified_tabular_lm.py',
+    'test_tabular_lm.py',
+    'test_concept_lm.py',
+    'test_long_training.py',
+    'test_service.py',
+    'test_history_navigation.py',
+    'test_openai_api.py',
+    'test_dialogue_data.py',
+)
 REQUIRED_TESTS = {
-    'test_numpy_reads_as_torch_and_the_cursor_as_the_whole_document',
-    'test_saved_and_restored_network_reads_the_same_and_goes_on_learning',
-    'test_more_concepts_or_one_more_layer_read_as_before_and_go_on_learning',
-    'test_splits_past_32_concepts_keep_the_memory_and_read_exactly_as_before',
-    'test_a_network_saved_without_contents_and_families_reads_as_it_did',
-    'test_wider_more_groups_and_a_longer_window_read_as_before',
+    'test_it_is_the_tabular_concept_model_with_no_second_engine',
+    'test_a_distribution_is_a_probability_vector_and_the_cursor_agrees_with_logp',
+    'test_conditional_operator_survives_save_and_load_with_exact_parity',
+    'test_online_morphogenetic_growth_preserves_parents_and_fine_centered_cond',
+    'test_mid_pass_checkpoint_rows_resumes_to_identical_model',
+    'test_tabular_trainer_archive_round_trip_and_standalone_export',
     'test_the_checkpoint_contract_is_the_one_of_every_saved_project',
     'test_interrupted_long_training_resumes_by_itself_but_not_forever',
 }
-MIN_TESTS = 60
-# The tests the image of the worker cannot run, by the reason they give: a GPU (gpu_verified is false), the page and the
-# official client (not installed in the worker: those tests run in the Python jobs, with PyTorch too) and a large disk.
-NOT_IN_WORKER = ('requires a CUDA GPU', 'Requires the ui extra', 'The site is not installed', 'The official client is not installed',
-                 'Requires 2 GB of free disk')
+MIN_TESTS = 55
+NOT_IN_WORKER = (
+    'requires a CUDA GPU',
+    'Requires the ui extra',
+    'The site is not installed',
+    'The official client is not installed',
+    'Requires 2 GB of free disk',
+)
 
 
 def cases(suite):
@@ -49,10 +60,10 @@ def main():
     args = parser.parse_args()
     import torch, transformers
     from acan.lm.checkpoints import contract
-    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))     # the cores of the CI runner: the tests compare with a tolerance
+    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
     suite = unittest.TestSuite()
     for pattern in SUITES:
-        suite.addTests(unittest.defaultTestLoader.discover(str(ROOT/'tests'), pattern=pattern))
+        suite.addTests(unittest.defaultTestLoader.discover(str(ROOT / 'tests'), pattern=pattern))
     present = set(cases(suite))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
@@ -71,7 +82,7 @@ def main():
                   log=stream.getvalue())
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2)+'\n')
+    path.write_text(json.dumps(report, indent=2) + '\n')
     print(stream.getvalue())
     print(json.dumps({key: report[key] for key in ('status', 'profile', 'tests_run', 'skipped', 'skipped_tests', 'missing_controls', 'gpu_verified')}))
     if not passed:

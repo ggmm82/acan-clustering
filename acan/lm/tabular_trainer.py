@@ -23,7 +23,28 @@ from . import checkpoints
 from .retention import protect, retain_with_milestones
 from .store import atomic_json, digest_file, sync_directory
 from .tabular_lm import TabularNextTokenModel, load_fit_state, save_fit_state, train_tabular_next_token
-from .unified_concept_lm import _split_documents
+
+
+def _split_documents(ids, eos, longest=None):
+    """Split a flat token stream on ``eos``, prepending ``eos`` to every document."""
+    ids = np.asarray(ids, np.int64)
+    if not len(ids):
+        return []
+    cuts = np.flatnonzero(ids == eos) + 1
+    raw = np.split(ids, cuts)
+    docs = [np.r_[eos, doc] for doc in raw if len(doc) >= 1]
+    if longest is not None and longest > 2:
+        chunked = []
+        for doc in docs:
+            if len(doc) <= longest:
+                chunked.append(doc)
+            else:
+                for start in range(0, len(doc) - 1, longest - 1):
+                    seg = doc[start:start + longest]
+                    if len(seg) >= 2:
+                        chunked.append(seg)
+        return chunked
+    return docs
 
 
 def _documents(train, eos, max_context, limit=None):
@@ -228,12 +249,11 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         model = train_tabular_next_token(
             documents, vocab_size,
             embed_dim=int(config.get('tabular_start_dim', config.get('concept_start_dim', 32)) or 32),
-            semantic=True, eos=eos,
+            eos=eos,
             max_concepts=int(config.get('tabular_max_concepts', config.get('concept_max_concepts', 4096)) or 4096),
             seed=int(config.get('seed', 42)),
             decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
             covariance=bool(config.get('tabular_covariance', False)),
-            episodic=bool(config.get('tabular_episodic', False)),
             refine_rows=int(config.get('tabular_refine_rows', 20_000) or 20_000),
             progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
             checkpoint_rows=checkpoint_rows,

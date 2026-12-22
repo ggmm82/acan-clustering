@@ -201,7 +201,7 @@ class TabularNextTokenTest(unittest.TestCase):
                            live_nll=10.373, label='scala'),
         )
         out_scale = _tabular_summary(prog_scale, cfg, status='running')
-        self.assertAlmostEqual(float(out_scale.children[0].value), 12.5, places=1)
+        self.assertAlmostEqual(float(out_scale.children[0].value), 1.0, places=1)
         prog_learn = dict(
             step=0, tokens_trained=22_500_000, baseline_nll=10.373, validation_nll=6.25,
             reading=dict(vocabulary=32000),
@@ -209,7 +209,7 @@ class TabularNextTokenTest(unittest.TestCase):
                            live_nll=6.25, label='lettura e statistiche'),
         )
         out_learn = _tabular_summary(prog_learn, cfg, status='running')
-        self.assertAlmostEqual(float(out_learn.children[0].value), 61.5, places=1)
+        self.assertAlmostEqual(float(out_learn.children[0].value), 50.0, places=1)
 
 
 if __name__ == '__main__':

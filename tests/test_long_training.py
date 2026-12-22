@@ -257,7 +257,7 @@ class WorkerArchitectureTest(unittest.TestCase):
     def test_worker_trains_tabular_and_saved_concept_projects(self):
         from acan.lm.worker import training_architecture
         self.assertTrue(training_architecture('tabular-next'))
-        self.assertTrue(training_architecture('concepts'))
+        self.assertFalse(training_architecture('concepts'))
         self.assertFalse(training_architecture('native'))
 
 

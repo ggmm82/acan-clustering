@@ -6,8 +6,8 @@ import threading
 
 
 def training_architecture(architecture):
-    """The architectures the training worker knows: the tabular model and the saved concept model."""
-    return architecture in ('concepts', 'tabular-next')
+    """The unified ACAN 13 architecture supported by the training worker."""
+    return architecture == 'tabular-next'
 
 
 def main():

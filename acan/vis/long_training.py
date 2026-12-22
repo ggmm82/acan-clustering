@@ -522,13 +522,13 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         piece_r = max(int(network_live.get('piece') or 0), 1)
         frac = min(1.0, max(0.0, float(done_r) / float(piece_r)))
         if phase_live == 'scale':
-            share = 25.0 * frac
-            rem_rows = max(0, piece_r - done_r) + piece_r
+            share = 2.0 * frac
+            rem_rows = max(0, piece_r - done_r) + int(config.get('total_steps') or 0) * piece
         elif phase_live == 'levels':
-            share = 25.0
+            share = 2.0
             rem_rows = piece_r
         elif phase_live == 'learn':
-            share = 25.0 + 73.0 * frac
+            share = 2.0 + 96.0 * frac
             rem_rows = max(0, piece_r - done_r)
         else:
             share = 98.0 + 1.5 * frac
@@ -596,7 +596,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     layers_note = (
         'concetti per livello: ' + ' → '.join(f'{c:,}' for c in c_levels)
         + (f" · copertura {' · '.join(f'{g:.2f}' for g in layer_gates)}" if layer_gates else '')
-    ) if c_levels else 'livello generale + livelli residui scoperti dai dati (paired 1-SE)'
+    ) if c_levels else 'livelli gerarchici crescenti scoperti dai dati (paired 1-SE)'
     used_val = (
         ' · '.join(f'{u:.0f}/{c}' for u, c in zip(c_used, c_levels))
         if c_used and len(c_used) == len(c_levels)
@@ -606,8 +606,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     live_concepts = (network_live.get('concepts') if network_live else None)
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
-    concepts_note = 'unione delle coppie ridondanti e nuovo apprendimento del grafo a ogni raddoppio delle righe'
-    col_note = f"spazio bersaglio PMI-vMF (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
+    col_note = f"spazio bersaglio PMI-vMF esatto (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
