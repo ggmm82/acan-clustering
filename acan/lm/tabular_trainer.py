@@ -156,6 +156,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                 counted['rows'] += len(doc) - 1
                 yield doc
     started = time.perf_counter()
+    phase_clock = {'phase': None, 'started': started, 'rows': 0}
     names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
              'head': 'conteggio della testa'}
 
@@ -171,7 +172,16 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
         if not piece and phase in ('scale', 'learn'):
             piece = int(total or 0)                # the rows of the table are the tokens read
-        elapsed = max(time.perf_counter() - started, 1e-3)
+        now = time.perf_counter()
+        if phase != phase_clock['phase']:
+            phase_clock['phase'] = phase
+            phase_clock['started'] = now
+            phase_clock['rows'] = rows
+        elapsed = max(now - started, 1e-3)
+        phase_elapsed = max(now - phase_clock['started'], 1e-3)
+        phase_rows = max(rows - phase_clock['rows'], 0)
+        speed = (phase_rows / phase_elapsed) if phase_rows > 0 else (
+            (rows / elapsed) if rows > 0 else state.get('tokens_per_second'))
         if any(key in event for key in ('columns', 'dim', 'horizons')):
             network = dict(state.get('network') or {})
             network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
@@ -185,17 +195,25 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         if graph and graph.get('nodes'):
             state['network_graph'] = graph
             state['has_graph'] = True
-        state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
-                                  speed=(rows / elapsed) if rows else state.get('tokens_per_second'),
-                                  live_nll=event.get('live_nll', state.get('validation_nll')), seconds=elapsed,
-                                  concepts=event.get('concepts'), levels=levels, label=names.get(phase, phase))
-        state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
         live = event.get('live_nll')
-        if live is not None:                       # a point of the curve while the head counts its targets
+        if live is not None:
+            live_val = float(live)
+            state['validation_nll'] = live_val
+            state['validation_perplexity'] = float(math.exp(min(live_val, 700.0)))
+            best_prev = state.get('best_validation_nll')
+            state['best_validation_nll'] = live_val if best_prev is None else min(live_val, float(best_prev))
             trace = list(state.get('network_trace') or [])
             at = float(steps) * min(1.0, float(rows) / max(float(total), 1.0)) if total else float(steps)
-            trace.append([round(at, 4), round(float(live), 4)])
+            trace.append([round(at, 4), round(live_val, 4)])
             state['network_trace'] = trace[-512:]
+        shown_live = float(live) if live is not None else state.get('validation_nll')
+        state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
+                                  speed=speed, live_nll=shown_live, seconds=elapsed,
+                                  concepts=event.get('concepts'), levels=levels, label=names.get(phase, phase))
+        if speed is not None:
+            state['tokens_per_second'] = speed
+        if phase in ('learn', 'head', 'done'):
+            state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
         store.update(identifier, progress=state)
         if pause_requested():
             raise _Paused()
@@ -205,6 +223,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             save_fit_state(fit_path, snapshot)
         state['fit_phases'] = phase
 
+    checkpoint_rows = min(2_000_000, max(int(config.get('tabular_step_rows') or 200_000) * 5, 500_000))
     try:
         model = train_tabular_next_token(
             documents, vocab_size,
@@ -214,9 +233,10 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             seed=int(config.get('seed', 42)),
             decode_temperature=float(config.get('tabular_decode_temperature', 1.0) or 1.0),
             covariance=bool(config.get('tabular_covariance', False)),
-            episodic=bool(config.get('tabular_episodic', True)),
+            episodic=bool(config.get('tabular_episodic', False)),
             refine_rows=int(config.get('tabular_refine_rows', 20_000) or 20_000),
             progress=report, calibration_sequences=calibration, resume=resume, checkpoint=checkpoint,
+            checkpoint_rows=checkpoint_rows,
             decode=tokenizer.decode, answers=answers if config.get('chat_probes') else None,
         )
     except _Paused:

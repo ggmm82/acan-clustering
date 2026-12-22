@@ -513,9 +513,31 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     sub_part = (min(1.0, max(0.0, float(network_live.get('done') or 0) / max(int(network_live.get('piece') or piece), 1)))
                 if network_live and ('done' in network_live) else 0.0)
     eff_step = min(float(total), step + sub_part) if total else float(step)
-    share = (100.0 if status == 'completed' else (100.0 * eff_step / max(total, 1) if total and ready else 0.0))
-    remaining = (max(0.0, total - eff_step) * piece / live_speed
-                 if live_speed and total and status not in ('completed',) else None)
+    phase_live = network_live.get('phase') if network_live else None
+    if status == 'completed':
+        share = 100.0
+        remaining = 0.0
+    elif phase_live in ('scale', 'levels', 'learn', 'head'):
+        done_r = int(network_live.get('done') or 0)
+        piece_r = max(int(network_live.get('piece') or 0), 1)
+        frac = min(1.0, max(0.0, float(done_r) / float(piece_r)))
+        if phase_live == 'scale':
+            share = 25.0 * frac
+            rem_rows = max(0, piece_r - done_r) + piece_r
+        elif phase_live == 'levels':
+            share = 25.0
+            rem_rows = piece_r
+        elif phase_live == 'learn':
+            share = 25.0 + 73.0 * frac
+            rem_rows = max(0, piece_r - done_r)
+        else:
+            share = 98.0 + 1.5 * frac
+            rem_rows = max(0, piece_r - done_r)
+        remaining = (rem_rows / live_speed) if (live_speed and piece_r > 1) else None
+    else:
+        share = 100.0 * eff_step / max(total, 1) if total and ready else 0.0
+        remaining = (max(0.0, total - eff_step) * piece / live_speed
+                     if live_speed and total else None)
     when = lambda s: '—' if s is None else f'{s / 3600:,.1f} ore' if s > 3600 else f'{max(s, 0) / 60:,.0f} minuti'
 
     nll = progress.get('validation_nll')
@@ -585,7 +607,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
     concepts_note = 'unione delle coppie ridondanti e nuovo apprendimento del grafo a ogni raddoppio delle righe'
-    col_note = f"ultime L={target_dim} colonne semantiche L²(π)" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    col_note = f"spazio bersaglio PMI-vMF (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([

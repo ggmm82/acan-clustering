@@ -191,6 +191,26 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertEqual(imported['config']['architecture'], 'tabular-next')
             self.assertEqual(imported['status'], 'completed')
 
+    def test_tabular_summary_tracks_whole_corpus_scale_and_learn_phases(self):
+        from acan.vis.long_training import _tabular_summary
+        cfg = dict(total_steps=225, tabular_step_rows=200_000, tabular_start_dim=32)
+        prog_scale = dict(
+            step=0, tokens_trained=0, baseline_nll=10.373, validation_nll=10.373,
+            reading=dict(vocabulary=32000),
+            structure=dict(phase='scale', done=22_500_000, piece=45_000_000, speed=20_000.0,
+                           live_nll=10.373, label='scala'),
+        )
+        out_scale = _tabular_summary(prog_scale, cfg, status='running')
+        self.assertAlmostEqual(float(out_scale.children[0].value), 12.5, places=1)
+        prog_learn = dict(
+            step=0, tokens_trained=22_500_000, baseline_nll=10.373, validation_nll=6.25,
+            reading=dict(vocabulary=32000),
+            structure=dict(phase='learn', done=22_500_000, piece=45_000_000, speed=18_000.0,
+                           live_nll=6.25, label='lettura e statistiche'),
+        )
+        out_learn = _tabular_summary(prog_learn, cfg, status='running')
+        self.assertAlmostEqual(float(out_learn.children[0].value), 61.5, places=1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -13,7 +13,12 @@ import numpy as np
 import pandas as pd
 
 from acan.core.concepts import ConceptModel, Encoder
-from .tabular_text import CausalTabularTextEncoder, build_canonical_semantic_space, token_salience_gates
+from .tabular_text import (
+    CausalTabularTextEncoder,
+    build_canonical_semantic_space,
+    build_pmi_semantic_space,
+    token_salience_gates,
+)
 
 STAT_KEYS = ('C', 'Cm', 'U', 'Q', 'PV', 'PP', 'PG')
 
@@ -78,14 +83,14 @@ class TabularNextTokenModel:
     EMA_HORIZONS = (8, 64, 512)
     REVIEW_ROWS = 200_000                 # rows between two proposals of union of the graph
     HEAD_ROWS = 200_000                   # rows between two live readings of the target's head
-    ANSWERS_ROWS = 5_000_000               # rows between two live answers to the probe questions
+    ANSWERS_ROWS = 5_000_000              # rows between two live answers to the probe questions
 
     def __init__(self, vocabulary, groups=None, token_vocab=None, ngram_vocab=None,
                  segments=32, window=1_048_576, eos=0, factorized=False,
                  max_concepts=512, seed=0, semantic=False, embeddings=None,
                  decode_temperature=1.0, embed_dim=32, multiview=None, auto_dim=True,
-                 covariance=False, chunk_rows=8192, growth_every=200_000, episodic=True,
-                 decode=None, answers=None, **concept_options):
+                 covariance=False, chunk_rows=16384, growth_every=200_000, episodic=False,
+                 identity=False, decode=None, answers=None, **concept_options):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.semantic = bool(semantic)
@@ -97,10 +102,11 @@ class TabularNextTokenModel:
         self.embed_dim = int(embed_dim)
         self.auto_dim = bool(auto_dim)
         self.covariance = bool(covariance)
-        self.episodic = bool(episodic)                 # the document's own memory: a slice of every row
+        self.episodic = bool(episodic)
+        self.identity = bool(identity)
         self.decode = decode                           # token ids -> text, for the graph while it learns
         self.answers = answers                         # called with (model, rows, live_nll) to record answers live
-        self.segments = max(1, int(segments))           # phase of the position inside a segment
+        self.segments = max(1, int(segments))          # phase of the position inside a segment
         self.chunk_rows = max(int(chunk_rows), 128)
         self.growth_every = max(0, int(growth_every))
         self.concept_options = dict(concept_options, growth_every=self.growth_every)
@@ -121,9 +127,10 @@ class TabularNextTokenModel:
             return max(1, min(int(self.embeddings.shape[1]), max(self.vocabulary - 1, 1)))
         req = max(4, int(self.embed_dim))
         if self.auto_dim:
-            # the rank asked for is honoured up to a quarter of a thousand: the semantic space has
-            # to separate the vocabulary, and thirty-two directions for thirty-two thousand tokens
-            # cannot (a token's identity went lost and the graph could not read the last one).
+            if req >= 32 and self.vocabulary >= 16000:
+                req = max(req, 128)
+            elif req >= 32 and self.vocabulary >= 4096:
+                req = max(req, 64)
             return max(4, min(self.vocabulary - 1, max(16, min(req, 256))))
         return max(4, min(req, max(self.vocabulary - 1, 4)))
 
@@ -185,36 +192,28 @@ class TabularNextTokenModel:
             sample = sample[:2_000_000]
         sample = sample[(sample >= 0) & (sample < self.vocabulary)]
         L = self._target_width()
-        d_ctx = min(L, max(8, min(64, L // 2 if L >= 24 else L)))
+        d_ctx = min(L, max(8, min(48, L // 2 if L >= 24 else L)))
         if self.embeddings is not None:
             counts = np.bincount(sample, minlength=self.vocabulary).astype(np.float64) if len(sample) else np.zeros(self.vocabulary)
             pi = (counts + 0.5) / max(float(counts.sum()) + 0.5 * self.vocabulary, 1.0)
             raw = np.asarray(self.embeddings[:, :L], dtype=np.float64)
-            raw = raw - (pi[:, None] * raw).sum(0, keepdims=True)
-            q_mat, _ = np.linalg.qr(np.sqrt(pi)[:, None] * raw)
-            e_y = (q_mat[:, :L] / np.sqrt(pi)[:, None]).astype(np.float32)
+            norms = np.linalg.norm(raw, axis=1, keepdims=True)
+            unit = np.where(norms > 1e-8, raw / np.maximum(norms, 1e-8), 0.0)
+            e_y = (unit - (pi[:, None] * unit).sum(0, keepdims=True)).astype(np.float32)
             sal = token_salience_gates(pi, eos=self.eos)
             e_x = None
         else:
-            space = build_canonical_semantic_space(
+            space = build_pmi_semantic_space(
                 sample, self.vocabulary, embed_dim=L, context_dim=d_ctx, eos=self.eos, seed=self.seed,
             )
             e_y = space['target_embeddings']
             e_x = space['context_embeddings']
-            counts = space['counts']
             sal = space['salience']
-        norms = np.maximum(np.linalg.norm(e_y.astype(np.float64), axis=1, keepdims=True), 1e-8)
-        seen_norms = norms[counts > 2]
-        med_norm = max(float(np.median(seen_norms)) if len(seen_norms) else float(np.median(norms)), 1e-6)
-        e_y_table = (e_y.astype(np.float64) / norms * (2.5 * med_norm * np.tanh(norms / (2.5 * med_norm)))).astype(np.float32)
-        # The context aggregates stay in the context basis E_x (it tells which token came before, the
-        # geometry partitions by it); the follower profile of the last token E_y[w_t] is a group of
-        # columns of its own, in the target basis: the direction the head must read.
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
-            target_embeddings=e_y_table,
+            target_embeddings=e_y,
             context_embeddings=e_x,
-            profile_embeddings=e_y_table,
+            profile_embeddings=None,
             salience=sal,
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=3,
@@ -222,12 +221,24 @@ class TabularNextTokenModel:
             eos=self.eos,
             segments=self.segments,
             episodic=self.episodic,
+            identity=self.identity,
         )
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.compact_feature_names)
         return self.causal_encoder
 
     # ---- text -> causal table ------------------------------------------------------
+    def _numeric_rows(self, ids, positions=None):
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        if len(ids) < 2 or self.causal_encoder is None:
+            return np.zeros((0, len(self._names)), dtype=np.float32)
+        views = self.causal_encoder.extract_views(ids)
+        pos = np.arange(len(ids) - 1, dtype=np.int64) if positions is None else np.asarray(positions, np.int64)
+        pos = pos[(pos >= 0) & (pos < len(ids))]
+        if not len(pos):
+            return np.zeros((0, len(self._names)), dtype=np.float32)
+        return self.causal_encoder.compact_features_from_views(views, pos)
+
     def _table(self, ids, positions=None):
         ids = np.asarray(ids, np.int64).reshape(-1)
         if len(ids) < 2 or self.causal_encoder is None:
@@ -239,16 +250,17 @@ class TabularNextTokenModel:
             return pd.DataFrame(columns=self._names)
         numeric = self.causal_encoder.compact_features_from_views(views, pos)
         frame = pd.DataFrame(numeric, columns=self._names[:numeric.shape[1]])
-        buckets = self.causal_encoder.identity_values(ids[pos])
-        for j, name in enumerate(self.causal_encoder.IDENTITY_NAMES):
-            frame[name] = buckets[:, j].astype(str)
+        if self.causal_encoder.identity:
+            buckets = self.causal_encoder.identity_values(ids[pos])
+            for j, name in enumerate(self.causal_encoder.IDENTITY_NAMES):
+                frame[name] = buckets[:, j].astype(str)
         return frame
 
     def _row_frame(self, row, token=None):
-        """One row as the table gives it: the numeric columns and the identity of the standing token."""
+        """One row as the table gives it: numeric causal columns (plus identity columns only if enabled)."""
         row = np.asarray(row, np.float32).reshape(1, -1)
         frame = pd.DataFrame(row, columns=self._names[:row.shape[1]])
-        if token is not None and self.causal_encoder is not None:
+        if token is not None and self.causal_encoder is not None and self.causal_encoder.identity:
             values = self.causal_encoder.identity_values([int(token)])[0]
             for j, name in enumerate(self.causal_encoder.IDENTITY_NAMES):
                 frame[name] = str(values[j])
@@ -266,17 +278,67 @@ class TabularNextTokenModel:
             if seen + rows <= skip:                             # a pass that goes on from where it stopped
                 seen += rows
                 continue
-            table = self._table(ids)
+            offset = max(int(skip) - seen, 0)
+            seen += rows
+            pos = np.arange(offset, rows, dtype=np.int64)
+            table = self._table(ids, positions=pos)
             if not len(table):
                 continue
             frames.append(table)
-            targets.append(np.asarray(ids, np.int64)[1:])
+            targets.append(np.asarray(ids, np.int64)[pos + 1])
             pending += len(table)
             if pending >= self.chunk_rows:
                 yield self._pack(frames, targets, with_targets)
                 frames, targets, pending = [], [], 0
         if frames:
             yield self._pack(frames, targets, with_targets)
+
+    def _numeric_batches(self, documents, with_targets=False, skip=0):
+        """Zero-overhead numeric array streaming for pure-numeric causal tables (falls back to DataFrames if identity)."""
+        if self.causal_encoder is not None and self.causal_encoder.identity:
+            yield from self._frames(documents, with_targets=with_targets, skip=skip)
+            return
+        mats, targets, pending, seen = [], [], 0, 0
+        for ids in documents:
+            rows = max(len(ids) - 1, 0)
+            if seen + rows <= skip:
+                seen += rows
+                continue
+            offset = max(int(skip) - seen, 0)
+            seen += rows
+            pos = np.arange(offset, rows, dtype=np.int64)
+            mat = self._numeric_rows(ids, positions=pos)
+            if not len(mat):
+                continue
+            mats.append(mat)
+            targets.append(np.asarray(ids, np.int64)[pos + 1])
+            pending += len(mat)
+            if pending >= self.chunk_rows:
+                block = np.vstack(mats)
+                yield (block, np.concatenate(targets)) if with_targets else block
+                mats, targets, pending = [], [], 0
+        if mats:
+            block = np.vstack(mats)
+            yield (block, np.concatenate(targets)) if with_targets else block
+
+    def _collect_calibration(self, validation, limit=4096):
+        """Collect up to ``limit`` held-out causal rows for structure review and head calibration."""
+        parts_x, parts_y, total = [], [], 0
+        for bx, by in self._numeric_batches(validation, with_targets=True):
+            room = int(limit) - total
+            if room <= 0:
+                break
+            if len(by) > room:
+                bx = bx.iloc[:room] if hasattr(bx, 'iloc') else bx[:room]
+                by = by[:room]
+            parts_x.append(bx)
+            parts_y.append(by)
+            total += len(by)
+        if not parts_x:
+            return next(self._numeric_batches(validation, with_targets=True))
+        x_all = (pd.concat(parts_x, ignore_index=True) if hasattr(parts_x[0], 'iloc')
+                 else np.vstack(parts_x))
+        return x_all, np.concatenate(parts_y)
 
     @staticmethod
     def _trim_causal_sequences(sequences, max_rows):
@@ -329,7 +391,7 @@ class TabularNextTokenModel:
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
-        held = next(self._frames(validation, with_targets=True))
+        held = self._collect_calibration(validation, limit=4096)
         answered = {'rows': -10**12}
 
         def head_progress(event):
@@ -375,11 +437,13 @@ class TabularNextTokenModel:
 
         model.report = learn_progress                           # every event passes from here
         try:
-            model.fit_chunks(lambda skip=0: self._frames(source(), with_targets=True, skip=skip), labels=(),
+            model.fit_chunks(lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip), labels=(),
                              progress=learn_progress,
                              resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
                              calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
-                             calibration_outcome=held[1])
+                             calibration_outcome=held[1], embeddings=enc.target_embeddings)
+            if not enc.identity and len(model.encoder.numeric) == len(self._names):
+                model.encoder.numeric = list(self._names)
             categories = [f't{v}' for v in range(self.vocabulary)]
             self.model = model
             if 'y' not in getattr(model, 'observed_targets', {}):
@@ -390,12 +454,13 @@ class TabularNextTokenModel:
                     model.finish_outcome('y', categories, [held],
                                          embeddings=self.causal_encoder.target_embeddings)
                 else:
-                    model.fit_observed_target('y', categories, self._frames(source(), with_targets=True),
+                    model.fit_observed_target('y', categories, self._numeric_batches(source(), with_targets=True),
                                               [held], hierarchical=True,
                                               embeddings=self.causal_encoder.target_embeddings,
                                               progress=head_progress, every_rows=self.HEAD_ROWS,
                                               total=int(getattr(model, 'rows', 0) or 0))
-            model.select_target_kappa('y', [held])
+            else:
+                model.select_target_kappa('y', [held])
         finally:
             model.report = None
         self.model = model
@@ -407,6 +472,10 @@ class TabularNextTokenModel:
 
     # ---- reading -------------------------------------------------------------------
     def distribution_row(self, row, token=None):
+        if self.causal_encoder is not None and not self.causal_encoder.identity:
+            arr = np.asarray(row, np.float32).reshape(1, -1)
+            probability, _ = self.model.predict_proba(arr, 'y')
+            return np.asarray(probability[0], np.float64)
         probability, _ = self.model.predict_proba(self._row_frame(row, token), 'y')
         return np.asarray(probability[0], np.float64)
 
@@ -414,6 +483,12 @@ class TabularNextTokenModel:
         ids = np.asarray(ids, np.int64).reshape(-1)
         if self.model is None or len(ids) < 1:
             return np.full(self.vocabulary, 1.0 / max(self.vocabulary, 1))
+        if self.causal_encoder is not None and not self.causal_encoder.identity:
+            arr = self._numeric_rows(ids, positions=np.array([len(ids) - 1], np.int64))
+            if not len(arr):
+                return np.full(self.vocabulary, 1.0 / max(self.vocabulary, 1))
+            probability, _ = self.model.predict_proba(arr, 'y')
+            return np.asarray(probability[0], np.float64)
         frame = self._table(ids, positions=np.array([len(ids) - 1], np.int64))
         if not len(frame):
             return np.full(self.vocabulary, 1.0 / max(self.vocabulary, 1))
@@ -437,12 +512,16 @@ class TabularNextTokenModel:
         out = np.empty(len(pos), np.float64)
         if self.model is None:
             return np.full(len(pos), -math.log(max(self.vocabulary, 2)))
-        for start in range(0, len(pos), 64):
-            block = pos[start:start + 64]
-            frame = self._table(ids, positions=block - 1)
-            probability, _ = self.model.predict_proba(frame, 'y')
+        fast = self.causal_encoder is not None and not self.causal_encoder.identity
+        views = self.causal_encoder.extract_views(ids) if fast else None
+        step = 256 if fast else 64
+        for start in range(0, len(pos), step):
+            block = pos[start:start + step]
+            rows = (self.causal_encoder.compact_features_from_views(views, block - 1) if fast
+                    else self._table(ids, positions=block - 1))
+            probability, _ = self.model.predict_proba(rows, 'y')
             chosen = probability[np.arange(len(block)), ids[block]]
-            out[start:start + 64] = np.log(np.maximum(chosen, 1e-300))
+            out[start:start + step] = np.log(np.maximum(chosen, 1e-300))
         return out
 
     def prepare_eval_batch(self, sequences, limit=2048):
@@ -451,23 +530,29 @@ class TabularNextTokenModel:
             return None
         counts = [len(doc) - 1 for doc in documents]
         total = max(sum(counts), 1)
+        fast = self.causal_encoder is not None and not self.causal_encoder.identity
         frames, targets = [], []
         for doc, count in zip(documents, counts):
             take = max(1, int(round(int(limit) * count / total)))
             positions = np.unique(np.linspace(1, len(doc) - 1, min(take, count)).round().astype(np.int64))
-            frames.append(self._table(doc, positions=positions - 1))
+            frames.append(self._numeric_rows(doc, positions=positions - 1) if fast
+                          else self._table(doc, positions=positions - 1))
             targets.append(doc[positions])
-        return dict(frame=pd.concat(frames, ignore_index=True), y=np.concatenate(targets))
+        packed = np.vstack(frames) if fast else pd.concat(frames, ignore_index=True)
+        return dict(frame=packed, y=np.concatenate(targets))
 
     def eval_batch_nll(self, batch, kinds=None, state=None):
         if self.model is None or not batch or not len(batch.get('y', [])):
             return float(math.log(max(self.vocabulary, 2)))
         frame, targets = batch['frame'], batch['y']
         losses = np.empty(len(targets), np.float64)
-        for start in range(0, len(targets), 64):
-            probability, _ = self.model.predict_proba(frame.iloc[start:start + 64], 'y')
-            chosen = probability[np.arange(len(probability)), targets[start:start + 64]]
-            losses[start:start + 64] = np.log(np.maximum(chosen, 1e-300))
+        is_df = hasattr(frame, 'iloc')
+        step = 64 if is_df else 256
+        for start in range(0, len(targets), step):
+            part = frame.iloc[start:start + step] if is_df else frame[start:start + step]
+            probability, _ = self.model.predict_proba(part, 'y')
+            chosen = probability[np.arange(len(probability)), targets[start:start + step]]
+            losses[start:start + step] = np.log(np.maximum(chosen, 1e-300))
         if kinds is not None and state is not None:
             from .media import error_by_kind
             state['nll_by_kind'] = error_by_kind(losses, targets, kinds)
@@ -534,6 +619,9 @@ class TabularNextTokenModel:
         space = int(self.vocabulary * ((target_dim + enc.context_dim) if enc else 0))
         head = (self.model.observed_targets.get('y') if self.model is not None else None) or {}
         head_params = int(np.asarray(head.get('probability')).size) if head else 0
+        cond = head.get('conditional') if head else None
+        if cond is not None and cond.get('W') is not None:
+            head_params += int(np.asarray(cond['W']).size)
         concept_params = int(sum(c_list) * 2 * pred_cols)
         return dict(
             concepts_per_level=c_list,
@@ -574,25 +662,38 @@ class TabularNextTokenModel:
     def _concept_token_labels(self, level_idx, concept_idx, decode, k_words=3):
         enc = self.causal_encoder
         levels = getattr(self.model, 'levels', None) or []
-        statistics = (levels[level_idx]['statistics'] if 0 <= level_idx < len(levels)
-                      else self.model.statistics)
-        c_val = max(float(statistics['C'][concept_idx]), 1e-12)
         d_ctx = enc.context_dim
-        mean, std = self.model.encoder.mean, self.model.encoder.std
-        mu_x0 = (statistics['U'][concept_idx, :d_ctx] / c_val) * std[:d_ctx] + mean[:d_ctx]
-        ctx_scores = enc.context_embeddings @ mu_x0.astype(np.float32)
-        if 0 <= self.eos < len(ctx_scores):
-            ctx_scores = ctx_scores.copy()
-            ctx_scores[self.eos] = -np.inf
-        enters = [self._decode_token_label(int(i), decode) for i in np.argsort(-ctx_scores)[:k_words]]
-        head = self.model.observed_targets.get('y')
-        if head is not None:
-            row = np.asarray(head['probability'][concept_idx], np.float64).copy()
-            if 0 <= self.eos < len(row):
-                row[self.eos] = -1.0
-            fol_ids = np.argsort(-row)[:k_words]
+        if 0 <= level_idx < len(levels):
+            lv = levels[level_idx]
+            table = lv.get('table')
+            statistics = table if (table is not None and table['U'].shape[1] >= d_ctx) else lv['statistics']
         else:
-            fol_ids = np.zeros(0, np.int64)
+            statistics = self.model.statistics
+        c_val = max(float(statistics['C'][concept_idx]), 1e-12)
+        if statistics['U'].shape[1] >= d_ctx:
+            mean, std = self.model.encoder.mean, self.model.encoder.std
+            mu_x0 = (statistics['U'][concept_idx, :d_ctx] / c_val) * std[:d_ctx] + mean[:d_ctx]
+            ctx_scores = enc.context_embeddings @ mu_x0.astype(np.float32)
+            if 0 <= self.eos < len(ctx_scores):
+                ctx_scores = ctx_scores.copy()
+                ctx_scores[self.eos] = -np.inf
+            enters = [self._decode_token_label(int(i), decode) for i in np.argsort(-ctx_scores)[:k_words]]
+        else:
+            enters = []
+        head = self.model.observed_targets.get('y')
+        fol_ids = np.zeros(0, np.int64)
+        if head is not None:
+            shallow = head.get('shallow') or []
+            if 0 <= level_idx < len(shallow) and concept_idx < len(shallow[level_idx]['counts']):
+                row = np.asarray(shallow[level_idx]['counts'][concept_idx], np.float64).copy()
+            elif concept_idx < len(head['probability']):
+                row = np.asarray(head['probability'][concept_idx], np.float64).copy()
+            else:
+                row = None
+            if row is not None:
+                if 0 <= self.eos < len(row):
+                    row[self.eos] = -1.0
+                fol_ids = np.argsort(-row)[:k_words]
         follows = [self._decode_token_label(int(i), decode) for i in fol_ids]
         return enters, follows
 
@@ -718,7 +819,7 @@ class TabularNextTokenModel:
             rows=int(getattr(cm, 'rows', 0) or 0),
             feature_names=self._names, ema_horizons=list(enc.ema_horizons),
             max_local_order=int(enc.max_local_order), anchor_dim=int(enc.anchor_dim),
-            episodic=bool(enc.episodic), doc_p90=float(self._doc_p90),
+            episodic=bool(enc.episodic), identity_columns=bool(enc.identity), doc_p90=float(self._doc_p90),
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             segments=self.segments, semantic_weight=float(head.get('semantic_weight', 1.)),
@@ -732,7 +833,6 @@ class TabularNextTokenModel:
         meta['shallow'] = len(shallow)
         meta['graph_head'] = bool(head.get('graph', True))
         tensors = {
-            'tabular_concept_model.meta': np.frombuffer(json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy(),
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
             'enc.context_embeddings': np.ascontiguousarray(enc.context_embeddings, np.float32),
             'enc.salience': np.ascontiguousarray(enc.salience, np.float32),
@@ -743,6 +843,14 @@ class TabularNextTokenModel:
             'cm.resolution': np.ascontiguousarray(cm.resolution, np.float64),
             'head.probability': np.ascontiguousarray(head['probability'], np.float32),
         }
+        proj = getattr(cm, 'projection', None)
+        if proj is not None:
+            meta['projection'] = True
+            tensors['cm.proj.W'] = np.ascontiguousarray(proj['W'], np.float64)
+            tensors['cm.proj.mean'] = np.ascontiguousarray(proj['mean'], np.float64)
+            tensors['cm.proj.std'] = np.ascontiguousarray(proj['std'], np.float64)
+            if proj.get('W0') is not None:
+                tensors['cm.proj.W0'] = np.ascontiguousarray(proj['W0'], np.float32)
         if 'counts' in head:
             tensors['head.counts'] = np.ascontiguousarray(head['counts'], np.float32)
             tensors['head.prior'] = np.ascontiguousarray(np.asarray(head['prior']).reshape(-1), np.float64)
@@ -750,6 +858,14 @@ class TabularNextTokenModel:
             tensors['head.target_sum'] = np.ascontiguousarray(head['target_sum'], np.float32)
         for i, part in enumerate(shallow):
             tensors[f'head.shallow.{i}.counts'] = np.ascontiguousarray(part['counts'], np.float32)
+        cond = head.get('conditional')
+        if cond is not None and float(cond.get('beta', 0.)) > 0.:
+            meta['conditional'] = dict(level=int(cond['level']), lam=float(cond.get('lam', 0.)),
+                                       beta=float(cond['beta']))
+            tensors['head.cond.W'] = np.ascontiguousarray(cond['W'], np.float32)
+            tensors['head.cond.mu_x'] = np.ascontiguousarray(cond['mu_x'], np.float32)
+            if cond.get('b') is not None:
+                tensors['head.cond.b'] = np.ascontiguousarray(cond['b'], np.float32)
         identity = head.get('identity')
         if identity is not None:                             # the nested levels of the categorical columns
             meta['identity'] = dict(columns=list(identity['columns']), kappa=float(identity['kappa']),
@@ -762,13 +878,12 @@ class TabularNextTokenModel:
                 tensors[f'head.id.{i}.mass'] = np.ascontiguousarray(level['mass'], np.float64)
                 tensors[f'head.id.{i}.dis'] = np.ascontiguousarray(level['dis'], np.float64)
                 tensors[f'head.id.{i}.buckets'] = np.array([int(level['buckets'])], np.int64)
-            tensors['tabular_concept_model.meta'] = np.frombuffer(
-                json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy()
         for key in STAT_KEYS + ('N',):
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
             if cm.above is not None and key in cm.above:
                 tensors[f'ab.{key}'] = np.ascontiguousarray(cm.above[key], np.float64)
+        d_ctx = int(enc.context_dim)
         for i, lv in enumerate(levels):
             stats = lv.get('statistics', {})
             for key in STAT_KEYS + ('N',):
@@ -778,6 +893,11 @@ class TabularNextTokenModel:
                 tensors[f'lv.{i}.mass'] = np.ascontiguousarray(lv['mass'], np.float64)
             if lv.get('parents') is not None:
                 tensors[f'lv.{i}.parents'] = np.ascontiguousarray(lv['parents'], np.float64)
+            if proj is not None and lv.get('table') is not None and lv['table']['U'].shape[1] >= d_ctx:
+                tensors[f'lv.{i}.table_C'] = np.ascontiguousarray(lv['table']['C'], np.float64)
+                tensors[f'lv.{i}.table_U'] = np.ascontiguousarray(lv['table']['U'][:, :d_ctx], np.float32)
+        tensors['tabular_concept_model.meta'] = np.frombuffer(
+            json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy()
         return tensors
 
     def nbytes(self):
@@ -801,11 +921,13 @@ class TabularNextTokenModel:
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         if meta.get('format') != 'acan-unified-tabular-concept-model/v3':
             raise ValueError('Checkpoint di un formato ritirato: riaddestrare con il modello unico (v3).')
+        id_cols = bool(meta.get('identity_columns', bool(meta.get('key_categories'))))
         obj = cls(
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 512),
             decode_temperature=meta.get('decode_temperature', 1.0), covariance=meta.get('covariance', False),
-            auto_dim=meta.get('auto_dim', True), episodic=bool(meta.get('episodic', True)),
+            auto_dim=meta.get('auto_dim', True), episodic=bool(meta.get('episodic', False)),
+            identity=id_cols,
             **(meta.get('concept_options') or {}),
         )
         enc = CausalTabularTextEncoder(
@@ -816,10 +938,10 @@ class TabularNextTokenModel:
             ema_horizons=tuple(meta.get('ema_horizons') or cls.EMA_HORIZONS),
             max_local_order=int(meta.get('max_local_order', 3)),
             anchor_dim=int(meta.get('anchor_dim', 16)),
-            eos=obj.eos, segments=int(meta.get('segments', 32)), episodic=bool(meta.get('episodic', True)),
+            eos=obj.eos, segments=int(meta.get('segments', 32)), episodic=bool(meta.get('episodic', False)),
             profile_embeddings=(np.asarray(tensors['enc.target_embeddings'], np.float32)
                                 if meta.get('profile') else None),
-            phase=bool(meta.get('segments')),
+            phase=bool(meta.get('segments')), identity=id_cols,
         )
         obj.causal_encoder = enc
         obj.encoder = enc
@@ -845,6 +967,13 @@ class TabularNextTokenModel:
         cm.labels = []
         cm.category_regions = {}
         cm.levels = []
+        if meta.get('projection') and 'cm.proj.W' in tensors:
+            cm.projection = dict(
+                W=tensors['cm.proj.W'].astype(np.float64),
+                mean=tensors['cm.proj.mean'].astype(np.float64),
+                std=tensors['cm.proj.std'].astype(np.float64),
+                W0=tensors['cm.proj.W0'].astype(np.float64) if 'cm.proj.W0' in tensors else None,
+            )
         cm.weights = cm.train_weights = cm._weights(0.)
         cm.kappa = float(meta['kappa'])
         cm.distinct = True
@@ -904,6 +1033,18 @@ class TabularNextTokenModel:
                 head['shallow'] = parts
                 head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
+        cond_meta = meta.get('conditional')
+        if cond_meta and 'head.cond.W' in tensors:
+            w_arr = tensors['head.cond.W'].astype(np.float32)
+            mu_arr = tensors['head.cond.mu_x'].astype(np.float32)
+            b_arr = (tensors['head.cond.b'].astype(np.float32) if 'head.cond.b' in tensors
+                     else np.einsum('kd,kdl->kl', mu_arr, w_arr))
+            head['conditional'] = dict(
+                level=int(cond_meta['level']), label=None,
+                W=w_arr, mu_x=mu_arr, b=b_arr,
+                basis=np.asarray(enc.target_embeddings, np.float32),
+                lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
+            )
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
@@ -915,10 +1056,14 @@ class TabularNextTokenModel:
             concepts = int(info.get('concepts', len(stats_lv['C'])))
             mass = (tensors[f'lv.{i}.mass'] if f'lv.{i}.mass' in tensors
                     else stats_lv['C'] / max(float(stats_lv['C'].sum()), 1e-12))
+            table_lv = stats_lv
+            if f'lv.{i}.table_C' in tensors and f'lv.{i}.table_U' in tensors:
+                table_lv = dict(C=tensors[f'lv.{i}.table_C'].astype(np.float64),
+                                U=tensors[f'lv.{i}.table_U'].astype(np.float64))
             cm.levels.append(dict(
                 depth=int(info.get('depth', i + 1)), concepts=concepts, pair_criterion=0.0, score=0.0,
                 mass=np.asarray(mass, np.float64), parents=tensors.get(f'lv.{i}.parents'),
-                statistics=stats_lv, table=stats_lv,
+                statistics=stats_lv, table=table_lv,
             ))
         if shallow and head.get('shallow') and cm._graph_levels():
             head['probability'] = cm._head_read(head)
