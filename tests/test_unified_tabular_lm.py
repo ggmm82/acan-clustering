@@ -248,6 +248,7 @@ class SemanticHeadTest(unittest.TestCase):
         solved = cm._solve_conditional(cond_stats, 10.0)
         self.assertIsNotNone(solved)
         solved['beta'] = 2.0
+        solved['transport'] = True
         head = cm.observed_targets['y']
         saved_cond = head.get('conditional')
         head['conditional'] = solved
@@ -263,6 +264,7 @@ class SemanticHeadTest(unittest.TestCase):
                 loaded = UnifiedTabularLM.load(path)
             self.assertIsNotNone(loaded.model.observed_targets['y'].get('conditional'))
             self.assertAlmostEqual(float(loaded.model.observed_targets['y']['conditional']['beta']), 2.0)
+            self.assertTrue(loaded.model.observed_targets['y']['conditional']['transport'])
             np.testing.assert_allclose(loaded.logp(ids), expected_lp, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(loaded.distribution(ids[:12]), expected_dist, atol=1e-6)
         finally:

@@ -36,9 +36,15 @@ pesate del prefisso. Il prossimo simbolo è il bersaglio della riga.
 
 Lo stesso `ConceptModel` può proporre la divisione di una singola regione
 informativa. La accetta se migliora la lettura sulle righe di calibrazione.
-Per le fusioni online valuta tutte le coppie a blocchi, mantenendo il minimo.
-Sulle tabelle proiettate calibra quanto far contribuire i concetti vicini alla
-previsione. La NLL live confronta le alternative sulle stesse posizioni.
+Quando il livello è pieno può unire due concetti fratelli e usare lo spazio
+liberato per dividere un altro concetto. L'intero scambio deve migliorare la
+previsione sulle righe di calibrazione. La fusione ordinaria continua a
+esaminare tutte le coppie a blocchi.
+
+In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
+agli operatori che leggono il contesto. La calibrazione finale confronta
+le correzioni su tutte le righe riservate, a blocchi di 256. La NLL live
+usa un campione più piccolo, uguale per tutte le alternative.
 
 **Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
 originaria per mantenere coerenti le statistiche già apprese. Per utilizzare

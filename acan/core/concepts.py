@@ -994,7 +994,8 @@ class ConceptModel:
         return dict(kappa=head.get('kappa'), graph=head.get('graph'), semantic_weight=head.get('semantic_weight'),
                     routing_power=head.get('routing_power', 1.),
                     identity_kappa=identity.get('kappa'), identity_weight=identity.get('weight'),
-                    cond_lam=cond.get('lam'), cond_beta=float(cond.get('beta', 0.)))
+                    cond_lam=cond.get('lam'), cond_beta=float(cond.get('beta', 0.)),
+                    transport=cond.get('transport', False))
 
     # ---- unified within-concept additive conditional operator ------------------
     @staticmethod
@@ -1251,6 +1252,24 @@ class ConceptModel:
                     mu_x=mu_x.astype(np.float32), W=W.astype(np.float32), b=b.astype(np.float32),
                     mu_work=mw, basis=cond['basis'].astype(np.float32), lam=lam_f, beta=0.)
 
+    def _ancestor_weights(self, weights, level, cache=None):
+        """Transport the predictive leaf posterior along the actual graph edges."""
+        from scipy import sparse
+        for depth in range(len(self.levels) - 1, level, -1):
+            edges = self.levels[depth].get('parents')
+            if edges is None or edges.shape[1] != weights.shape[1]:
+                return None
+            # Usually one edge per child. Keep fractional parents fractional.
+            # Cache the compact maps on the fitted reading for token-by-token
+            # inference. A new reading gets its own cache, including on resume.
+            matrix = cache.get(depth) if cache is not None else None
+            if matrix is None:
+                matrix = sparse.csr_matrix(edges) if np.count_nonzero(edges) < edges.size // 4 else edges
+                if cache is not None:
+                    cache[depth] = matrix
+            weights = (matrix @ weights.T).T
+        return weights
+
     def _conditional_theta(self, conditional, data, t_cond, t_work=None, chunk=1024):
         """Compute per-row natural parameter theta(x) = sum_c T_c(x) W_c^T (x - mu_center(x)).
 
@@ -1352,45 +1371,45 @@ class ConceptModel:
             out[start:end] = e / np.maximum(e.sum(axis=1, keepdims=True), 1e-300)
         return out
 
+    def _calibrate_conditional(self, weights, probability, directions, y, basis, betas, tol):
+        """Compare every ridge and tilt on all held events with one tiled normalization."""
+        base = np.empty(len(y))
+        scores = {(lam, beta): np.empty(len(y)) for lam in directions for beta in betas}
+        prob = np.asarray(probability, dtype=np.float32)
+        basis_t = np.ascontiguousarray(basis.T, dtype=np.float32)
+        for start in range(0, len(y), 256):
+            sl = slice(start, start + 256)
+            w = np.array(weights[sl], dtype=np.float32, copy=True)
+            # Avoid subnormal products beneath the log floor.
+            w[w < 1e-30] = 0.
+            p = w @ prob
+            np.maximum(p, 1e-30, out=p)
+            np.log(p, out=p)
+            base[sl] = p[np.arange(len(p)), y[sl]]
+            for lam, theta in directions.items():
+                values = self._conditional_grid_ll(p, theta[sl], y[sl], basis_t, betas)
+                for beta in betas:
+                    scores[lam, beta][sl] = values[beta]
+        winner = max(scores, key=lambda pair: scores[pair].mean())
+        return winner if self._paired_accepts(scores[winner] - base, tolerance=tol) else None
+
     @staticmethod
-    def _conditional_grid_ll(t_work, prob_work, theta, targets, basis, betas, chunk=256, log_p_chunks=None):
-        """Evaluate exact per-row log-likelihood across all candidate betas in one chunked pass."""
+    def _conditional_grid_ll(log_p, theta, targets, basis_t, betas, chunk=256):
+        """Normalized log scores for all tilts on the identical base and rows."""
         n = len(targets)
-        basis_t = np.ascontiguousarray(np.asarray(basis, dtype=np.float32).T)
-        prob32 = None if log_p_chunks is not None else np.asarray(prob_work, dtype=np.float32)
-        t32 = None if log_p_chunks is not None else np.asarray(t_work, dtype=np.float32)
-        out = {float(b): np.empty(n, dtype=np.float64) for b in betas}
-        for ci, start in enumerate(range(0, n, chunk)):
-            end = min(start + chunk, n)
-            if log_p_chunks is not None:
-                log_p = log_p_chunks[ci]
-            else:
-                t_ch = t32[start:end]
-                if t_ch.shape[1] >= 32:
-                    active = np.flatnonzero(t_ch.max(axis=0) > 1e-7)
-                    p_base = np.maximum(t_ch[:, active] @ prob32[active], 1e-30) if len(active) else np.maximum(t_ch @ prob32, 1e-30)
-                else:
-                    p_base = np.maximum(t_ch @ prob32, 1e-30)
-                log_p = np.log(p_base)
-            raw_s = theta[start:end] @ basis_t
-            yb = targets[start:end]
-            rows = np.arange(end - start)
+        out = {b: np.empty(n, dtype=np.float64) for b in betas}
+        for start in range(0, n, chunk):
+            sl = slice(start, start + chunk)
+            raw = theta[sl] @ basis_t
+            rows = np.arange(len(raw))
             for b in betas:
-                bf = float(b)
-                if bf == 0.:
-                    tot = log_p.copy()
-                else:
-                    tot = np.multiply(raw_s, np.float32(bf))
-                    tot += log_p
-                target_logit = tot[rows, yb].astype(np.float64)
-                top = tot.max(axis=1, keepdims=True)
-                tot -= top
-                np.exp(tot, out=tot)
-                lse = top[:, 0].astype(np.float64) + np.log(tot.sum(axis=1, dtype=np.float64))
-                out[bf][start:end] = target_logit - lse
+                logits = np.multiply(raw, np.float32(b))
+                logits += log_p[sl]
+                logits -= logits.max(axis=1, keepdims=True)
+                target = logits[rows, targets[sl]].astype(np.float64)
+                np.exp(logits, out=logits)
+                out[b][sl] = target - np.log(logits.sum(axis=1, dtype=np.float64))
         return out
-
-
 
     def _set_statistics(self, statistics):
         """Install the working-level statistics and keep the last level's description in step."""
@@ -2062,7 +2081,7 @@ class ConceptModel:
                 # (r <= 32 cols -> <= 8 MB) and propose a local Bayesian-shrunk split.
                 if (review_rows and held is not None and getattr(self, 'outcome', None) is not None
                         and not self.candidates
-                        and len(self.statistics['C']) < self._online_max_concepts()
+                        and len(self.statistics['C']) <= self._online_max_concepts()
                         and rows >= int(getattr(self, '_growth_next_row', 0) or 0)):
                     k_now = int(len(self.statistics['C']))
                     buf_target = min(65536, max(16384, 128 * k_now), max(4096, int(review_rows) // 2))
@@ -2361,9 +2380,10 @@ class ConceptModel:
         candidate (from the initial path or from online morphogenetic splitting) when the held-out
         rows read the outcome better by more than their paired standard error.
         """
+        online = any(item.get('online') for item in self.candidates or ())
         if self._outcome_review(data, values):
             return True
-        if self.candidates and any(item.get('online') for item in self.candidates):
+        if online:
             return False
         k = len(self.statistics['C'])
         if k < 3:
@@ -2435,6 +2455,69 @@ class ConceptModel:
             return req
         return max(1024, int(budget // 131_072))
 
+    def _exchange_pairs(self, protected, limit):
+        """Find disjoint, low-cost sibling unions without a K x K search.
+
+        For each numeric coordinate, adjacent means within a family give a
+        shortlist. Score them with the same reader cost as ordinary merges.
+        Never orphan a parent or mix different parent distributions.
+        """
+        stats = self.statistics
+        k = len(stats['C'])
+        free = np.ones(k, dtype=bool)
+        free[protected] = False
+        ids = np.flatnonzero(free)
+        if limit <= 0 or len(ids) < 2:
+            return []
+        edges = self.levels[-1].get('parents')
+        family = np.zeros(k, dtype=int) if edges is None else edges.argmax(0)
+        mu = stats['U'] / np.maximum(stats['Cm'], 1e-12)
+        radius = self._radius(stats)
+        # Keep only the best neighbour of each leaf, even for wide tables.
+        costs = np.full(k, np.inf)
+        neighbours = np.full(k, -1, dtype=int)
+        for column in mu.T:
+            order = ids[np.lexsort((column[ids], family[ids]))]
+            same = family[order[:-1]] == family[order[1:]]
+            left, right = order[:-1][same], order[1:][same]
+            if not len(left):
+                break
+            loss = self._pair_costs(stats, left, right, radius)
+            for i, j in ((left, right), (right, left)):
+                better = loss < costs[i]
+                costs[i[better]] = loss[better]
+                neighbours[i[better]] = j[better]
+        # A geometric neighbour may predict a completely different outcome.
+        # Rank the shortlist by the extra empirical log loss of pooling its
+        # two distributions (mass-weighted Jensen-Shannon divergence).
+        counts = self.outcome['counts'][-1]
+        sparse = self._is_sparse_counts(counts)
+
+        def burden(row):
+            a = np.asarray(row.data if sparse else row, dtype=np.float64)
+            a = a[a > 0.]
+            return float(a @ np.log(a.sum() / a)) if len(a) else 0.
+
+        shortlist = []
+        for i in np.flatnonzero(neighbours >= 0):
+            j = neighbours[i]
+            if j < i and neighbours[j] == i:
+                continue
+            if edges is not None and not np.array_equal(edges[:, i], edges[:, j]):
+                continue
+            a, b = counts[i], counts[j]
+            loss = max(0., burden(a + b) - burden(a) - burden(b))
+            shortlist.append((loss, costs[i], i, j))
+        pairs = []
+        for _, _, i, j in sorted(shortlist):
+            if not free[i] or not free[j]:
+                continue
+            pairs.append((int(i), int(j)))
+            free[i] = free[j] = False
+            if len(pairs) == limit:
+                break
+        return pairs
+
     def _propose_online_split(self, buf_data, buf_values, weights, is_view=False):
         """Propose a nested finer candidate level by splitting the highest-burden working concepts.
 
@@ -2453,7 +2536,7 @@ class ConceptModel:
         k_cur = int(len(self.statistics['C']))
         k_cap = self._online_max_concepts()
         is_large_vocab = int(out.get('categories', 0)) > 256
-        if k_cap <= k_cur or not len(buf_data[0]):
+        if k_cap < k_cur or not len(buf_data[0]):
             return []
         view = buf_data if is_view else self._seen(buf_data)[0]
         if view[0].shape[1] < 1:
@@ -2494,15 +2577,30 @@ class ConceptModel:
             var = np.maximum(self.statistics['Q'] / cm - mu * mu, 0.)
             burdens[eligible] = c_stream[eligible] * var[eligible].sum(1)
         order = np.argsort(burdens)[::-1]
-        max_add = min(int(eligible.sum()), max(4, int(round(0.45 * k_cur))), k_cap - k_cur)
+        # At saturation propose a local exchange, not a second copy of
+        # almost the entire working level. Reserve two donors per exchange.
+        room = k_cap - k_cur
+        swaps = min(int(np.sqrt(k_cur)), (k_cur - 1) // 2)
+        max_add = min(int(eligible.sum()), max(4, int(round(0.45 * k_cur))), room + swaps)
         chosen = [int(c_id) for c_id in order[:max_add] if burdens[c_id] > 0.]
         # Evidence is local. Requiring a fraction of *all* leaves here makes a
         # split impossible as K grows with a fixed-size buffer. The held-out
         # paired comparison below still has to justify every new level.
         if not chosen:
             return []
+        pairs = []
         cond = out.get('cond')
-        basis = cond['basis'] if (cond is not None and cond.get('basis') is not None) else None
+        if len(chosen) > room:
+            chosen = chosen[:room + (k_cur - room) // 3]
+            # Do not replace the only level holding the moments if the
+            # proposed width exceeds their separate memory allowance.
+            if (cond is None or int(cond['level']) != len(self.levels) - 1
+                    or k_cap <= self._cond_max_concepts(cond['d'], cond['L'])):
+                pairs = self._exchange_pairs(chosen, len(chosen) - room)
+            chosen = chosen[:room + len(pairs)]
+            if not chosen:
+                return []
+        basis = cond.get('basis') if cond is not None else None
         vals = None if buf_values is None else np.asarray(buf_values, dtype=np.int64)
         n_cats = int(out['categories'])
 
@@ -2513,7 +2611,7 @@ class ConceptModel:
                              self.resolution)
 
         keys = list(self.statistics.keys())
-        new_parts = {key: [np.asarray(self.statistics[key], dtype=np.float64).copy()] for key in keys}
+        new_parts = {key: np.asarray(self.statistics[key], dtype=np.float64).copy() for key in keys}
         extra_parts = {key: [] for key in keys}
         parent_extra = []
         split_ids = set()
@@ -2605,53 +2703,75 @@ class ConceptModel:
             scale_f = float(c_stream[c_id]) / c_tot2
             for key in keys:
                 scaled = s2_reg[key] * scale_f
-                new_parts[key][0][c_id] = scaled[0]
+                new_parts[key][c_id] = scaled[0]
                 extra_parts[key].append(scaled[1:2])
             parent_extra.append(c_id)
             split_ids.add(c_id)
         if not parent_extra:
             return []
-        new_stats = {key: np.concatenate(new_parts[key] + extra_parts[key], axis=0) for key in keys}
-        k_new = int(len(new_stats['C']))
-        parent_map = np.concatenate([np.arange(k_cur, dtype=np.int64), np.asarray(parent_extra, dtype=np.int64)])
-        nest = np.zeros((k_cur, k_new), dtype=np.float64)
-        nest[parent_map, np.arange(k_new)] = 1.0
-        # Preserve exact full-stream table sums and outcome counts for unsplit concepts.
-        cand_table = {}
-        for key, val in self.levels[-1]['table'].items():
-            arr = np.zeros((k_new,) + np.asarray(val).shape[1:], dtype=np.float64)
-            arr[:k_cur] = np.asarray(val, dtype=np.float64)
-            for c_id in split_ids:
-                arr[c_id] = 0.0
-            cand_table[key] = arr
-        if counts_last is not None and counts_last.shape[0] == k_cur and self._is_sparse_counts(counts_last):
+        # Fill free slots first. For each additional successful split, pool
+        # two siblings in one slot and give the other to the second child.
+        pairs = pairs[:max(0, len(parent_extra) - room)]
+        replace = bool(pairs)
+        k_new = k_cur + len(parent_extra) - len(pairs)
+        slots = list(range(k_cur, k_new)) + [j for i, j in pairs]
+        parent_map = np.arange(k_new, dtype=np.int64)
+        parent_map[slots] = parent_extra
+        new_stats = {}
+        for key in keys:
+            arr = np.empty((k_new,) + self.statistics[key].shape[1:], dtype=np.float64)
+            arr[:k_cur] = new_parts[key]
+            for i, j in pairs:
+                arr[i] += arr[j]
+            arr[slots] = np.concatenate(extra_parts[key], axis=0)
+            new_stats[key] = arr
+        if replace:
+            previous = self.levels[-1].get('parents')
+            nest = None if previous is None else previous[:, parent_map]
+        else:
+            nest = np.zeros((k_cur, k_new), dtype=np.float64)
+            nest[parent_map, np.arange(k_new)] = 1.0
+
+        def inherit(old, dest):
+            # Neither child has observations assigned before the split.
+            dest[:k_cur] = old
+            dest[list(split_ids)] = 0.
+            for i, j in pairs:
+                dest[i] += dest[j]
+                dest[j] = 0.
+            return dest
+
+        cand_table = {key: inherit(val, np.zeros((k_new,) + val.shape[1:]))
+                      for key, val in self.levels[-1]['table'].items()}
+        if counts_last is not None and self._is_sparse_counts(counts_last):
             from scipy import sparse
-            keep_mask = np.ones(k_cur, dtype=np.float32)
-            for c_id in split_ids:
-                keep_mask[c_id] = 0.0
-            kept = sparse.diags(keep_mask, format='csr') @ counts_last
-            kept.eliminate_zeros()
-            extra = sparse.csr_matrix((k_new - k_cur, n_cats), dtype=np.float32)
-            cand_counts = sparse.vstack([kept, extra], format='csr')
+            dest = np.arange(k_cur)
+            for i, j in pairs:
+                dest[j] = i
+            kept = np.ones(k_cur, dtype=np.float32)
+            kept[list(split_ids)] = 0.
+            pool = sparse.csr_matrix((kept, (dest, np.arange(k_cur))), shape=(k_new, k_cur))
+            pool.eliminate_zeros()
+            cand_counts = pool @ counts_last
+            cand_counts.sort_indices()
         else:
             cand_counts = self._empty_counts(k_new, n_cats)
-            if counts_last is not None and counts_last.shape[0] == k_cur and not self._is_sparse_counts(cand_counts):
-                cand_counts[:k_cur] = np.asarray(counts_last, dtype=cand_counts.dtype)
-                for c_id in split_ids:
-                    cand_counts[c_id] = 0.0
+            if counts_last is not None:
+                inherit(counts_last, cand_counts)
         cand_cond = None
-        if cond is not None and k_new <= self._cond_max_concepts(cond['d'], cond['L']) and k_new > int(cond['k']):
+        replacing_cond = replace and cond is not None and int(cond['level']) == len(self.levels) - 1
+        if cond is not None and (replacing_cond or (
+                k_new <= self._cond_max_concepts(cond['d'], cond['L']) and k_new > int(cond['k']))):
             cand_cond = self._init_cond_stats(cond['basis'], label=cond.get('label'),
-                                              level=len(self.levels), k=k_new)
+                                              level=len(self.levels) - int(replace), k=k_new)
             if (cand_cond is not None and int(cond['level']) == len(self.levels) - 1
                     and int(cond['k']) == k_cur and int(cand_cond['d']) == int(cond['d'])):
-                # Preserve exact full-stream conditional cross-moments for every unsplit concept.
                 for key in ('C', 'Ux', 'Uy', 'Mxx', 'Mxy'):
-                    cand_cond[key][:k_cur] = cond[key]
-                    for c_id in split_ids:
-                        cand_cond[key][c_id] = 0.0
+                    inherit(cond[key], cand_cond[key])
+            elif replacing_cond:
+                return []
         return [dict(k=k_new, statistics=new_stats, parents=nest, parent=parent_map,
-                     table=cand_table, counts=cand_counts,
+                     table=cand_table, counts=cand_counts, replace=replace, unions=pairs,
                      total=0, checks=0, online=True, cond=cand_cond)]
 
     TARGET_CANDIDATES = 5                                       # finer levels of the path kept for the review
@@ -2926,23 +3046,25 @@ class ConceptModel:
             mu_work = self._working_mu_x(cond.get('label'), basis_proj=cond.get('B')) if use_fine else None
             lam_grid = ((150.0,) if cond.get('B') is not None else (400.0, 1200.0)) if is_large else (10.0,)
             betas = (8.0, 12.0, 16.0) if is_large else (1.0, 2.0)
-            m_cond = memberships[cond['level']]
-            m_work = memberships[-1]
+            m_cond = self._ancestor_weights(m_work_sub, cond['level'])
+            transport = m_cond is not None
+            m_work = m_work_sub if transport else memberships[-1]
+            if not transport:
+                m_cond = memberships[cond['level']]
             np.maximum(eval_p, 1e-30, out=eval_p)
             np.log(eval_p, out=eval_p)
-            log_p_chunks = [eval_p[start:start + 256] for start in range(0, len(y), 256)]
+            basis_t = np.ascontiguousarray(cond['basis'].T, dtype=np.float32)
             for lam in lam_grid:
                 solved = self._solve_conditional(cond, lam, mu_work=mu_work)
                 if solved is None:
                     continue
                 theta = self._conditional_theta(solved, data, m_cond, t_work=m_work)
-                lls = self._conditional_grid_ll(None, None, theta, y, cond['basis'], betas,
-                                                log_p_chunks=log_p_chunks)
+                lls = self._conditional_grid_ll(eval_p, theta, y, basis_t, betas)
                 for b in betas:
                     cand_nll = float(-lls[float(b)].mean())
                     if cand_nll < best:
                         best = cand_nll
-                        best_cond = dict(solved, beta=float(b))
+                        best_cond = dict(solved, beta=float(b), transport=transport)
         if build_head and counts:
             self._live_head = dict(
                 categories=[f't{v}' for v in range(out['categories'])],
@@ -2983,7 +3105,8 @@ class ConceptModel:
         weights = self._weights(0.)
         view = self._seen(self._rows_at(data, known))[0]
         t_work = self._route(self.statistics, view, weights)[0]
-        if np.asarray(cand['parents']).shape[0] != t_work.shape[1]:
+        replace = bool(cand.get('replace'))
+        if not replace and np.asarray(cand['parents']).shape[0] != t_work.shape[1]:
             self.candidates = []
             return False
         t_cand = self._route(cand['statistics'], view, weights)[0]
@@ -3009,6 +3132,12 @@ class ConceptModel:
         for kappa in (0.5, 2., 8., 16., 32.):
             p = None
             for l, (c_s, mass, distinct) in enumerate(lv_sub):
+                # An exchange competes against the old leaves with exactly
+                # the same ancestor prior, never through the old leaves.
+                if replace and l == len(lv_sub) - 2:
+                    ancestor = p
+                if replace and l == len(lv_sub) - 1:
+                    p = ancestor
                 w = kappa * distinct
                 base = prior_sub
                 if l and parents[l] is not None:
@@ -3033,7 +3162,7 @@ class ConceptModel:
                     self._growth_next_row = int(getattr(self, 'rows', 0) or 0) + cooldown
             return False
 
-        # Accepted! Preserve the previous working level as an exact parent level in the hierarchy.
+        # Install the winning chain only after the paired comparison.
         self._growth_stalled = 0
         self._growth_next_row = 0
         old_cond = out.get('cond')
@@ -3050,10 +3179,19 @@ class ConceptModel:
                 lam_p = (150.0 if old_cond.get('B') is not None else 400.0) if int(out['categories']) > 256 else 10.0
                 solved_old = self._solve_conditional(old_cond, lam_p)
                 if solved_old is not None:
-                    cand_cond['prior_W'] = solved_old['W']
+                    prior = solved_old['W']
+                    if replace and int(old_cond['level']) == len(self.levels) - 1:
+                        for i, j in cand['unions']:
+                            a, b = old_cond['C'][[i, j]]
+                            if a + b > 0.:
+                                prior[i] = (a * prior[i] + b * prior[j]) / (a + b)
+                    cand_cond['prior_W'] = prior
                     cand_cond['prior_map'] = anc
 
-        if len(self.levels) >= self._effective_max_levels() and len(self.levels) > 2:
+        if replace:
+            self.levels.pop()
+            out['counts'].pop()
+        elif len(self.levels) >= self._effective_max_levels() and len(self.levels) > 2:
             protected = {0, len(self.levels) - 1}
             if old_cond is not None and cand_cond is None:
                 protected.add(int(old_cond['level']))
@@ -3071,7 +3209,7 @@ class ConceptModel:
                 if old_cond is not None and cand_cond is None and drop_idx < int(old_cond['level']):
                     old_cond['level'] = int(old_cond['level']) - 1
 
-        if getattr(self, 'projection', None) is not None and self.levels:
+        if not replace and getattr(self, 'projection', None) is not None and self.levels:
             # Archived projected ancestor layers only need C and U (float32) for inspection/export.
             prev_tbl = self.levels[-1].get('table')
             if isinstance(prev_tbl, dict) and 'C' in prev_tbl and 'U' in prev_tbl:
@@ -3087,7 +3225,7 @@ class ConceptModel:
             pair_criterion=0.0,
             score=0.0,
             mass=mass_vec / max(float(mass_vec.sum()), 1e-12),
-            parents=np.asarray(cand['parents'], dtype=np.float64),
+            parents=None if cand['parents'] is None else np.asarray(cand['parents'], dtype=np.float64),
             statistics=self.statistics,
             table=cand['table'],
         )
@@ -3098,7 +3236,7 @@ class ConceptModel:
             out['cond'] = cand_cond
         # Delayed geometric compaction: keep the immediate parent intact for freshly split leaves,
         # and compact an older intermediate ancestor once its established child is well-populated.
-        if bool(cand.get('online')) and len(self.levels) >= 5:
+        if not replace and bool(cand.get('online')) and len(self.levels) >= 5:
             gp_idx = len(self.levels) - 3
             cond_now = out.get('cond')
             cond_lv = int(cond_now['level']) if cond_now is not None else -1
@@ -3472,54 +3610,36 @@ class ConceptModel:
                     solved = self._solve_conditional(cond, float(c_lam), mu_work=mu_work)
                     if solved is not None:
                         solved['beta'] = c_beta
+                        solved['transport'] = chosen.get('transport', False)
                         head['conditional'] = solved
             elif held and cond['level'] < len(held[0][0]) and held[0][0][cond['level']].shape[1] == cond['k']:
                 t_work = np.concatenate([shares[-1] for shares, _, _ in held], axis=0)
                 t_cond = np.concatenate([shares[cond['level']] for shares, _, _ in held], axis=0)
                 y_all = np.concatenate([targets for _, targets, _ in held], axis=0)
                 x_all = tuple(np.concatenate([rd[idx] for _, _, rd in held], axis=0) for idx in range(3))
-                # Base per-row log-likelihood at beta = 0
-                base_p = np.einsum('ij,ji->i', self._reading_weights(t_work, power), head['probability'][:, y_all])
-                ll_base = np.log(np.maximum(base_p, 1e-300))
                 is_large = len(categories) > 256
-                if is_large and len(y_all) > 1024:
-                    sel = np.linspace(0, len(y_all) - 1, 1024, dtype=np.int64)
-                    t_work = t_work[sel]
-                    t_cond = t_cond[sel]
-                    y_all = y_all[sel]
-                    x_all = tuple(part[sel] for part in x_all)
-                    ll_base = ll_base[sel]
                 lam_grid = ((50., 150., 400., 1200.) if cond.get('B') is not None else (100., 400., 1600., 4000.)) if is_large else (1., 5., 20., 100.)
                 beta_grid = (4., 8., 12., 16., 20., 24.) if is_large else (0.5, 1., 2., 4., 8.)
                 tol = 1.0 if is_large else 1.2
-                # Precompute chunked log(t_work @ head['probability']) once across all lambdas.
-                prob32 = np.asarray(head['probability'], dtype=np.float32)
-                tw32 = np.asarray(self._reading_weights(t_work, power), dtype=np.float32)
-                log_p_chunks = []
-                for start in range(0, len(y_all), 256):
-                    t_ch = tw32[start:start + 256]
-                    if t_ch.shape[1] >= 32:
-                        active = np.flatnonzero(t_ch.max(axis=0) > 1e-7)
-                        p_b = np.maximum(t_ch[:, active] @ prob32[active], 1e-30) if len(active) else np.maximum(t_ch @ prob32, 1e-30)
-                    else:
-                        p_b = np.maximum(t_ch @ prob32, 1e-30)
-                    log_p_chunks.append(np.log(p_b))
-                best_cond = None
+                predictive = self._reading_weights(t_work, power)
+                ancestor = self._ancestor_weights(predictive, cond['level'])
+                if ancestor is not None:
+                    t_cond, t_work = ancestor, predictive
+                # Keep the low-dimensional predictions, never all rows x V
+                # logits or a stack of fitted operators. Re-solve only the winner.
+                directions = {}
                 for lam in lam_grid:
                     solved = self._solve_conditional(cond, lam, mu_work=mu_work)
-                    if solved is None:
-                        continue
-                    theta = self._conditional_theta(solved, x_all, t_cond, t_work=t_work)
-                    lls = self._conditional_grid_ll(t_work, head['probability'], theta, y_all, cond['basis'],
-                                                    beta_grid, log_p_chunks=log_p_chunks)
-                    for beta in beta_grid:
-                        ll_vec = lls[float(beta)]
-                        mean_ll = float(ll_vec.mean())
-                        if best_cond is None or mean_ll > best_cond[0]:
-                            best_cond = (mean_ll, float(beta), solved, ll_vec)
-                if best_cond is not None and self._paired_accepts(best_cond[3] - ll_base, tolerance=tol):
-                    best_solved = dict(best_cond[2], beta=best_cond[1])
-                    head['conditional'] = best_solved
+                    if solved is not None:
+                        directions[lam] = self._conditional_theta(solved, x_all, t_cond, t_work=t_work)
+                    del solved
+                if directions:
+                    winner = self._calibrate_conditional(predictive, head['probability'], directions,
+                                                         y_all, cond['basis'], beta_grid, tol)
+                    if winner is not None:
+                        lam, beta = winner
+                        solved = self._solve_conditional(cond, lam, mu_work=mu_work)
+                        head['conditional'] = dict(solved, beta=beta, transport=ancestor is not None)
         if columns:
             against = [np.einsum('ij,ji->i', self._reading_weights(shares[-1], power), self._head_read(head, targets))
                        for shares, targets, _ in held]
@@ -3753,19 +3873,29 @@ class ConceptModel:
         data = self.encoder.transform(observed)
         cond = head.get('conditional') if head is not None else None
         def _mix_head_prob(t_mat, head_obj):
-            t_mat = self._reading_weights(t_mat, head_obj.get('routing_power', 1.))
             if head_obj.get('lazy'):
                 w = self._live_weights(t_mat)
                 return self._live_mixture(w, head_obj).astype(np.float64, copy=False)
             return t_mat @ head_obj['probability']
 
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
-            memberships = self._memberships_data(data)
-            t = memberships[-1]
             identity = head.get('identity')
-            probability = _mix_head_prob(t, head)
-            if cond['level'] < len(memberships):
-                theta = self._conditional_theta(cond, data, memberships[cond['level']], t_work=t)
+            if cond.get('transport'):
+                # One recognition of the context. The same posterior drives
+                # the counts, the local centring and the ancestor operators.
+                t = self._route(self.statistics, self._seen(data)[0], self._weights(0.))[0]
+                predictive = self._reading_weights(t, head.get('routing_power', 1.))
+                t_cond = self._ancestor_weights(predictive, cond['level'], cond.setdefault('_edges', {}))
+                t_work = predictive
+            else:
+                # Earlier checkpoints calibrated independently routed levels.
+                memberships = self._memberships_data(data)
+                t_work = memberships[-1]
+                predictive = self._reading_weights(t_work, head.get('routing_power', 1.))
+                t_cond = memberships[cond['level']] if cond['level'] < len(memberships) else None
+            probability = _mix_head_prob(predictive, head)
+            if t_cond is not None:
+                theta = self._conditional_theta(cond, data, t_cond, t_work=t_work)
                 probability = self._apply_conditional(probability, theta, cond)
             categories = head['categories']
         else:
@@ -3777,7 +3907,7 @@ class ConceptModel:
                 identity = getattr(self, 'identity_targets', {}).get(label)
             else:
                 identity = head.get('identity')
-                probability = _mix_head_prob(t, head)
+                probability = _mix_head_prob(self._reading_weights(t, head.get('routing_power', 1.)), head)
                 categories = head['categories']
         if identity is not None:                                # the same reading along the identity levels, for every table
             cells = self._identity_cells(observed, identity['columns'])

@@ -104,6 +104,80 @@ class StreamingReviewTests(unittest.TestCase):
         np.testing.assert_array_equal(proposal[0]['counts'][1:k].toarray(), counts[1:].toarray())
         self.assertEqual(model.concepts, k)  # proposal, not automatic promotion
 
+    def test_saturated_level_can_exchange_redundant_siblings_for_a_predictive_split(self):
+        rng = np.random.default_rng(42)
+        k = 12
+
+        def sample(n):
+            group = np.repeat(np.arange(k), n)
+            x = (20 * group + rng.normal(size=len(group)))[:, None]
+            y = np.minimum(group + 2, k)  # only the final two predict the same outcome
+            y[:n] = x[:n, 0] > 0
+            return group, x, y
+
+        group, x, y = sample(600)
+        m = ConceptModel(max_concepts=k, covariance=False)
+        m.encoder = Encoder().fit_chunks([x])
+        m.labels, m.above = [], None
+        data = m.encoder.transform(x)
+        m._roots(data)
+        m.statistics = m._hard_statistics(group, k, data)
+        m.levels = [dict(table=m.statistics.copy(), statistics=m.statistics, mass=np.full(k, 1/k))]
+        counts = sparse.csr_matrix((np.ones(len(y), np.float32), (group, y)), (k, 300))
+        m.outcome = dict(counts=[counts], categories=300)
+        m.candidates = m._propose_online_split(data, y, m._weights(0.), is_view=True)
+        cand, = m.candidates
+        self.assertTrue(cand['replace'])
+        self.assertEqual(cand['k'], k)
+        self.assertIn(np.flatnonzero(cand['parent'][1:] == 0).item() + 1, (k - 2, k - 1))
+        np.testing.assert_allclose(cand['statistics']['C'].sum(), len(y))
+        np.testing.assert_array_equal(cand['counts'].sum(axis=0), counts[1:].sum(axis=0))
+        _, xn, yn = sample(1600)
+        m._add_outcome(m.encoder.transform(xn), yn, identity=False)
+        _, xc, yc = sample(300)
+        # Reversed held-out evidence must not install even the donor merge.
+        wrong = yc.copy()
+        wrong[:300] = 1 - wrong[:300]
+        self.assertFalse(m._outcome_review(m.encoder.transform(xc), wrong))
+        self.assertEqual(len(m.levels), 1)
+        self.assertIsNot(m.statistics, cand['statistics'])
+        self.assertTrue(m._outcome_review(m.encoder.transform(xc), yc))
+        self.assertIs(m.statistics, cand['statistics'])
+        self.assertEqual(len(m.levels), 1)
+        self.assertEqual(m.concepts, k)
+        self.assertIsNone(m.levels[0]['parents'])
+        self.assertEqual(m.outcome['counts'][0].sum(), len(y) - 600 + len(yn))
+
+    def test_fractional_ancestry_preserves_the_calibrated_posterior(self):
+        m = ConceptModel()
+        a = np.array([[.25, 0., 1.], [.75, 1., 0.]])
+        b = np.eye(3)[:, [0, 1, 2, 1, 2]]
+        m.levels = [dict(), dict(parents=a), dict(parents=b)]
+        weights = m._reading_weights(np.array([[.64, .16, .04, .16, 0.]]), .5)
+        cache = {}
+        for _ in range(2):
+            ancestor = m._ancestor_weights(weights, 0, cache)
+            np.testing.assert_allclose(ancestor, weights @ b.T @ a.T)
+            np.testing.assert_allclose(ancestor.sum(1), 1.)
+        self.assertIs(m._ancestor_weights(weights, 2), weights)
+        m.levels[1]['parents'] = None
+        self.assertIsNone(m._ancestor_weights(weights, 0))
+
+    def test_all_held_events_decide_the_final_tilt_in_bounded_tiles(self):
+        # The old 1024-row subsample favours the wrong sign on this stream.
+        n = 4096
+        targets = np.ones(n, dtype=int)
+        targets[np.linspace(0, n - 1, 1024, dtype=int)] = 0
+        directions = {1.: np.ones((n, 1)), 2.: -np.ones((n, 1))}
+        basis = np.array([[-1.], [1.]])
+        m = ConceptModel()
+        with patch.object(m, '_conditional_grid_ll', wraps=m._conditional_grid_ll) as scores:
+            winner = m._calibrate_conditional(np.ones((n, 1)), np.array([[.5, .5]]),
+                                              directions, targets, basis, (.5, 2.), 1.)
+        self.assertEqual(winner, (1., .5))
+        self.assertEqual(sum(len(call.args[0]) for call in scores.call_args_list), 2 * n)
+        self.assertLessEqual(max(len(call.args[0]) for call in scores.call_args_list), 256)
+
     def test_positive_deviance_support_and_evidence_scaling(self):
         from acan.lm.tabular_text import _positive_deviance
         observed = np.array([1., 2., 4.])

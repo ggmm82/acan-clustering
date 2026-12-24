@@ -867,7 +867,7 @@ class TabularNextTokenModel:
         cond = head.get('conditional')
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             meta['conditional'] = dict(level=int(cond['level']), lam=float(cond.get('lam', 0.)),
-                                       beta=float(cond['beta']))
+                                       beta=float(cond['beta']), transport=bool(cond.get('transport', False)))
             tensors['head.cond.W'] = np.ascontiguousarray(cond['W'], np.float32)
             tensors['head.cond.mu_x'] = np.ascontiguousarray(cond['mu_x'], np.float32)
             if cond.get('b') is not None:
@@ -1029,6 +1029,7 @@ class TabularNextTokenModel:
                          if 'head.cond.mu_work' in tensors else None),
                 basis=np.asarray(enc.target_embeddings, np.float32),
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
+                transport=bool(cond_meta.get('transport', False)),
             )
         cm.observed_targets = {'y': head}
         cm.levels = []
