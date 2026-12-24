@@ -113,3 +113,14 @@ class StreamingReviewTests(unittest.TestCase):
         self.assertGreater(score[-1], 0.)
         np.testing.assert_allclose(_positive_deviance(9 * observed, 9 * expected), 3 * score)
 
+    def test_many_active_leaves_are_mixed_in_bounded_blocks(self):
+        rng = np.random.default_rng(42)
+        m = ConceptModel()
+        p = rng.dirichlet(np.ones(9), size=617).astype(np.float32)
+        weights = m._live_weights(rng.dirichlet(np.ones(len(p)), size=16))
+        head = dict(prior=np.full(9, 1/9))
+        with patch.object(m, '_live_head_rows', side_effect=lambda ids, _: p[ids]) as read:
+            result = m._live_mixture(weights, head)
+        self.assertEqual(read.call_count, 3)
+        self.assertLessEqual(max(len(call.args[0]) for call in read.call_args_list), 256)
+        np.testing.assert_allclose(result, weights @ p, rtol=2e-6)
