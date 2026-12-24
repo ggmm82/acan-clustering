@@ -28,15 +28,22 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.2 esegue **un solo algorit
   congiuntamente ai concetti del grafo conservando i momenti dei concetti non
   divisi.
 
-Per il testo ([`acan/lm/tabular_text.py`](acan/lm/tabular_text.py),
-[`acan/lm/tabular_lm.py`](acan/lm/tabular_lm.py)), l'unico componente aggiuntivo è
-il **codec causale testo-tabella**: uno spazio semantico PMI-vMF direzionale a
-norma limitata esatto (zero collisioni di hash, doppio ruolo per contesto immediato
-e contesto ampio) trasforma un documento di lunghezza arbitraria in una matrice
-numerica causale con una riga per posizione (ordine locale immediato con doppio
-ruolo, tracce esponenziali multi-scala pesate per salienza, intero prefisso
-illimitato e lunghezza logaritmica), e passa la tabella direttamente allo stesso
-`ConceptModel` usato sui dataset tabulari.
+Per il testo il **codec causale testo-tabella** misura quanto le coppie di
+simboli superano le frequenze attese sotto indipendenza. La radice della devianza
+tiene conto anche del numero di osservazioni. Una SVD troncata produce le
+coordinate per rappresentare il simbolo corrente, quelli vicini e le medie
+pesate del prefisso. Il prossimo simbolo è il bersaglio della riga.
+
+Lo stesso `ConceptModel` può proporre la divisione di una singola regione
+informativa. La accetta se migliora la lettura sulle righe di calibrazione.
+Per le fusioni online valuta tutte le coppie a blocchi, mantenendo il minimo.
+Sulle tabelle proiettate calibra quanto far contribuire i concetti vicini alla
+previsione. La NLL live confronta le alternative sulle stesse posizioni.
+
+**Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
+originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
+la nuova codifica occorre avviare una nuova coda. I modelli completati
+continuano a usare i vettori salvati.
 
 La documentazione matematica, informatica (incluse le modalità ottimali di
 esecuzione e dimensionamento hardware) e le verifiche sperimentali aggiornate ad

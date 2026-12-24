@@ -1,4 +1,4 @@
-"""ACAN 13 causal text-to-table codec: exact dual-role PMI-vMF semantic space and multi-scale causal rows.
+"""ACAN 13 causal text-to-table codec: dual-role association space and multi-scale causal rows.
 
 Converts any token sequence ``(w_0, ..., w_{T-1})`` of arbitrary length into a pure numeric causal
 table with one row per position ``t``:
@@ -61,8 +61,22 @@ def _normalize_center_std(raw, pi):
     return (unit / sd).astype(np.float32)
 
 
-def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42):
-    """Build exact (zero-collision) shifted-PMI target vectors ``U_y`` and dual context bases ``E_x^(1), E_x^(2)``.
+def _positive_deviance(observed, expected):
+    """Positive root of the Poisson deviance for occupied cells of a contingency table.
+
+    With fractional lag weights this is a divergence, not a significance test.
+    Empty cells have zero positive residual, so the transform preserves sparsity.
+    """
+    delta = observed - expected
+    divergence = observed * np.log(observed / expected) - delta
+    return np.where(delta > 0, np.sqrt(np.maximum(2 * divergence, 0.)), 0.)
+
+
+def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False):
+    """Build target vectors and dual context bases from evidence above independence.
+
+    The historical function name is public. Only a pre-change partial fit needs
+    the old shifted-PMI transform to replay exactly the same coordinates.
 
     Every vocabulary symbol ``v in {0, ..., V-1}`` receives its own exact row in both lag blocks:
     * Block 0 (lag 1) yields ``context_embeddings`` (``E_x^(1)``: immediate continuation profile of ``w_t``);
@@ -108,16 +122,20 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         nr = np.asarray(cnt.sum(axis=1)).ravel().astype(np.float64)
         nc = np.asarray(cnt.sum(axis=0)).ravel().astype(np.float64)
         w_tot = max(float(nr.sum()), 1.0)
-        nc_s = nc ** 0.75
-        p_c_s = nc_s / max(float(nc_s.sum()), 1.0)
-        p_r = nr / w_tot
         coo = cnt.tocoo()
         uw = coo.data.astype(np.float64)
-        pmi = np.log(np.maximum(uw / w_tot, 1e-12) / np.maximum(p_r[coo.row] * p_c_s[coo.col], 1e-12))
-        sppmi = (np.maximum(pmi - 0.5, 0.0) * np.sqrt(uw / (uw + 3.0))).astype(np.float32)
-        keep = sppmi > 0
+        if legacy:
+            nc_s = nc ** 0.75
+            p_c_s = nc_s / max(float(nc_s.sum()), 1.0)
+            p_r = nr / w_tot
+            pmi = np.log(np.maximum(uw / w_tot, 1e-12) / np.maximum(p_r[coo.row] * p_c_s[coo.col], 1e-12))
+            score = np.maximum(pmi - 0.5, 0.0) * np.sqrt(uw / (uw + 3.0))
+        else:
+            score = _positive_deviance(uw, nr[coo.row] * nc[coo.col] / w_tot)
+        score = score.astype(np.float32)
+        keep = score > 0
         if keep.any():
-            mat = csr_matrix((sppmi[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
+            mat = csr_matrix((score[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
             mat_t = mat.T.tocsr()
             k_proj = min(R, V, L + 12)
             qv = rng.standard_normal((V, k_proj)).astype(np.float32)
