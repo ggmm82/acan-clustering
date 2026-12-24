@@ -148,9 +148,10 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
    $$W_c = \big(\Sigma_{xx,c} + \lambda I_{d_c}\big)^{-1}\big(\Sigma_{xy,c} + \lambda W_{\mathrm{par}(c)}\big) \in \mathbb{R}^{d_c \times \ell}$$
    **Come il contesto risale dai particolari al generale.** Una riga può appartenere per il 70% a una foglia e per il 30% a un'altra. Se entrambe hanno lo stesso unico padre, quel padre riceve il 100%. Se la seconda ha due padri in parti uguali, ne trasmette il 15% a ciascuno. Con $q^{(L)}=q$ e con le colonne della matrice dei legami $P$ normalizzate, la legge della probabilità totale dà
    $$q^{(l-1)}=P^{(l)}q^{(l)},\qquad \sum_c q_c^{(l-1)}=1.$$
-   Così i conteggi della foglia e gli operatori dei suoi antenati interpretano la stessa riga. Quando gli operatori risiedono a un livello più generale $h<L$, si sottrae al predittore la media delle foglie, pesata con le stesse probabilità. Per un operatore nella foglia stessa si usa la sua media locale.
+   Così i conteggi della foglia e gli operatori dei suoi antenati interpretano la stessa riga. Quando gli operatori risiedono a un livello più generale $h<L$, si sottrae al predittore la media delle foglie, pesata con le stesse probabilità. Per un operatore nella foglia stessa si usano la sua media e la responsabilità locale $T_c^{(L)}$ con cui viene riconosciuta la riga. In quel caso non occorre risalire il grafo.
    $$m_c(x)=\begin{cases}\sum_k q_k^{(L)}(x)\,\tilde\mu_k^{(L)} & h<L,\\ \mu_{x,c} & h=L,\end{cases}\qquad
-   \theta(x)=\sum_c q_c^{(h)}(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
+   r_c=\begin{cases}q_c^{(h)} & h<L,\\T_c^{(L)} & h=L,\end{cases}\qquad
+   \theta(x)=\sum_c r_c(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
    In assenza di legami fra due livelli si conserva la lettura indipendente. Anche i checkpoint precedenti mantengono le probabilità con cui erano stati calibrati.
 3. **Famiglia esponenziale esatta normalizzata.** La distribuzione predittiva finale inclina esponenzialmente la base gerarchica $p_{\mathrm{base}}$ lungo il parametro naturale $\theta(x)$ nella base bersaglio $U_y$:
    $$p(v \mid x) = \frac{p_{\mathrm{base}}(v \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_v \rangle\big)}{\sum_{v'=1}^{V} p_{\mathrm{base}}(v' \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_{v'} \rangle\big)}$$
@@ -339,7 +340,7 @@ Lungo la corsa da due milioni di simboli il grafo parte dal bootstrap su $4$ str
 
 #### 7.3 · Verifica della revisione del grafo e della codifica
 
-Confronto locale con il commit `f90549a`, su CPU con un thread BLAS. Per ogni riga della tabella il vocabolario, le posizioni di previsione e i dati di apprendimento sono identici tra le versioni. Il vocabolario viene costruito solo sul training. Valori più bassi di NLL sono migliori.
+Confronto locale con il commit `f90549a`, su CPU con un thread BLAS. Questa prima misura si riferisce alla revisione `1e8e925`. Per ogni riga della tabella il vocabolario, le posizioni di previsione e i dati di apprendimento sono identici tra le versioni. Il vocabolario viene costruito solo sul training. Valori più bassi di NLL sono migliori.
 
 | Test | Simboli di training | Posizioni di test | NLL iniziale | NLL nuova |
 |---|---:|---:|---:|---:|
@@ -362,11 +363,27 @@ I primi tre dataset provengono da scikit-learn, gli ultimi due da UCI. Il test d
 
 **Memoria della revisione online.** Una prova sintetica Linux con limite di spazio virtuale di 4 GiB mantiene residenti dodici matrici CSR di conteggi su 4.194.304 eventi e 32.000 classi, più lo spazio dei momenti di 500 concetti. La ricerca riguarda 1.751 concetti in 32 dimensioni. Il calcolo simultaneo delle 1.532.125 coppie fallisce su una richiesta di altri 374 MiB. La versione a blocchi completa la revisione con 759 MiB di picco RSS, mantenendo il totale dei conteggi. La prova misura questa operazione con le altre matrici residenti, senza simulare l'intero addestramento. L'esecuzione completa di WikiText-2 qui sopra ha raggiunto 1.307 MiB di picco RSS.
 
+#### 7.4 · Cosa cambia a capacità esaurita
+
+La prova controllata usa dodici regioni, dodici posti e nessun posto aggiuntivo. Due regioni hanno lo stesso esito. In una terza il segno di una coordinata distingue due esiti. La proposta unisce le due regioni ridondanti e divide quella ambigua. Invertendo gli esiti di calibrazione la modifica viene respinta integralmente. Con gli esiti corretti viene accettata, mantenendo dodici foglie e la stessa profondità. Una seconda prova verifica anche che la fusione conservi i momenti dell'operatore locale e i legami con i genitori.
+
+Un confronto distinto isola la lettura di un checkpoint già addestrato su circa 45 milioni di token. Il grafo ha 2.011 foglie e 566 operatori a un livello superiore. Restano fissi i vettori, le statistiche, gli operatori, i parametri di calibrazione e le posizioni. Varia soltanto il modo di ottenere i pesi dei genitori e il centro del residuo.
+
+| Insieme | Posizioni | Lettura indipendente | Pesi lungo gli archi |
+|---|---:|---:|---:|
+| Validazione finale | 2.048 | 5,5998 | 5,5663 |
+| Test separato | 16.384 | 5,7101 | 5,6899 |
+
+Sul test migliorano 50 dei 64 blocchi da 256 token. La riduzione media della NLL è 0,0202 nat per token. L'intervallo percentile descrittivo al 95% è [0,0088, 0,0309] su 10.000 ricampionamenti accoppiati dei blocchi, con seme 42. La misura riguarda la lettura del checkpoint. Per isolare l'effetto degli scambi sulla dinamica dell'apprendimento occorre confrontare due addestramenti dall'inizio. Il corpus di questa misura è privato.
+
+Per portare il grafo al limite in una prova pubblica breve, il caso `saturated` usa WikiText-2 con 1,2 milioni di parole, 4.096 simboli, 32 posti, prefisso iniziale di 4.096 righe e budget interno di 1 GiB. La versione `1e8e925` ottiene 4,4228 nat sulle 8.192 posizioni di test. La sola possibilità di scambiare foglie lascia la misura invariata. Con la calibrazione su tutte le righe riservate si arriva a 4,4026 nat. Cambia il peso scelto per l'operatore locale, da 8 a 12. Il numero di foglie finali resta 32. Il limite ridotto serve solo in questo esperimento. Il confronto non è diretto con il vocabolario da 32.000 simboli del §7.3.
+
 **Riproduzione.** Usare i file [WikiText-2 di PyTorch](https://github.com/pytorch/examples/tree/main/word_language_model/data/wikitext-2) train.txt, valid.txt e test.txt e [Tiny Shakespeare](https://github.com/karpathy/char-rnn/blob/master/data/tinyshakespeare/input.txt) salvato come shakespeare.txt nella cartella dati. Eseguire ogni caso in un processo nuovo, dalla radice del progetto. Per il confronto si usa lo stesso script puntando PYTHONPATH alla copia del commit di partenza.
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH="$PWD"
 python benchmarks/streaming_review.py pressure
 python benchmarks/streaming_review.py language --data dati
+python benchmarks/streaming_review.py saturated --data dati
 python benchmarks/streaming_review.py characters --data dati
 ```

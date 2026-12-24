@@ -51,7 +51,7 @@ def pressure():
     print('Reviewed', n, 'observations. Remaining concepts', model.concepts)
 
 
-def language(path, characters=False):
+def language(path, characters=False, saturated=False):
     """Word-level WikiText-2 or character-level Tiny Shakespeare."""
     from acan.lm.tabular_lm import TabularNextTokenModel
 
@@ -66,10 +66,13 @@ def language(path, characters=False):
         model = TabularNextTokenModel(len(vocab) + 2, seed=42, embed_dim=16,
                                       max_concepts=64, refine_rows=1024, chunk_rows=2048)
     else:
-        train, tune, test = words('train', 450_000), words('valid', 4097), words('test', 8193)
-        vocab = {w: i + 2 for i, (w, _) in enumerate(Counter(train).most_common(31_998))}
+        size, rows = (4096, 1_200_000) if saturated else (32000, 450_000)
+        train, tune, test = words('train', rows), words('valid', 4097), words('test', 8193)
+        vocab = {w: i + 2 for i, (w, _) in enumerate(Counter(train).most_common(size - 2))}
         width = 4096
-        model = TabularNextTokenModel(32000, seed=42, memory_budget=1536 << 20, live_rows=100_000)
+        options = dict(max_concepts=32, refine_rows=4096) if saturated else {}
+        model = TabularNextTokenModel(size, seed=42, memory_budget=(1024 if saturated else 1536) << 20,
+                                      live_rows=100_000, **options)
 
     def docs(tokens):
         ids = np.fromiter((vocab.get(w, 1) for w in tokens), np.int64)
@@ -89,7 +92,7 @@ def language(path, characters=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['pressure', 'language', 'characters'])
+    parser.add_argument('case', choices=['pressure', 'language', 'characters', 'saturated'])
     parser.add_argument('--data', type=Path, default=Path('.'))
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
@@ -98,7 +101,7 @@ if __name__ == '__main__':
         if args.case == 'pressure':
             pressure()
         else:
-            language(args.data, characters=args.case == 'characters')
+            language(args.data, characters=args.case == 'characters', saturated=args.case == 'saturated')
     finally:
         print('Peak RSS MiB', resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
               'seconds', time.monotonic() - start)

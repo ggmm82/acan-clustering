@@ -1371,6 +1371,17 @@ class ConceptModel:
             out[start:end] = e / np.maximum(e.sum(axis=1, keepdims=True), 1e-300)
         return out
 
+    @staticmethod
+    def _log_base_inplace(probability):
+        """Keep representable tail probabilities. Apply the inference floor in log space.
+
+        The inference floor itself rounds to zero in float32. Taking the log
+        first lets even sparse vocabulary tiles use the same finite fallback.
+        """
+        with np.errstate(divide='ignore'):
+            np.log(probability, out=probability)
+        np.maximum(probability, np.log(1e-300), out=probability)
+
     def _calibrate_conditional(self, weights, probability, directions, y, basis, betas, tol):
         """Compare every ridge and tilt on all held events with one tiled normalization."""
         base = np.empty(len(y))
@@ -1380,12 +1391,17 @@ class ConceptModel:
         for start in range(0, len(y), 256):
             sl = slice(start, start + 256)
             w = np.array(weights[sl], dtype=np.float32, copy=True)
-            # Avoid subnormal products beneath the log floor.
-            w[w < 1e-30] = 0.
+            # Prevent subnormal BLAS inputs. For exceptionally rare targets
+            # recover the log score from the original double precision weights.
+            w[w < np.finfo(np.float32).tiny] = 0.
             p = w @ prob
-            np.maximum(p, 1e-30, out=p)
-            np.log(p, out=p)
-            base[sl] = p[np.arange(len(p)), y[sl]]
+            rows = np.arange(len(p))
+            rare = p[rows, y[sl]] < np.finfo(np.float32).tiny
+            self._log_base_inplace(p)
+            if rare.any():
+                exact = np.einsum('ij,ji->i', weights[sl][rare], probability[:, y[sl][rare]])
+                p[rows[rare], y[sl][rare]] = np.log(np.maximum(exact, 1e-300))
+            base[sl] = p[rows, y[sl]]
             for lam, theta in directions.items():
                 values = self._conditional_grid_ll(p, theta[sl], y[sl], basis_t, betas)
                 for beta in betas:
@@ -3026,7 +3042,7 @@ class ConceptModel:
                 candidate = self._live_mixture(tw, dict(lv_stats=lv_stats, parents=parents, prior=prior,
                                                         kappa=best_kappa, sem_basis=basis))
                 prob = candidate[np.arange(len(y)), y]
-                score = float(-np.log(np.maximum(prob, 1e-30)).mean())
+                score = float(-np.log(np.maximum(prob.astype(np.float64), 1e-300)).mean())
                 if eval_p is None or score < best:
                     best, eval_p, sem_won = score, candidate, basis is not None
                 del candidate
@@ -3046,13 +3062,12 @@ class ConceptModel:
             mu_work = self._working_mu_x(cond.get('label'), basis_proj=cond.get('B')) if use_fine else None
             lam_grid = ((150.0,) if cond.get('B') is not None else (400.0, 1200.0)) if is_large else (10.0,)
             betas = (8.0, 12.0, 16.0) if is_large else (1.0, 2.0)
-            m_cond = self._ancestor_weights(m_work_sub, cond['level'])
+            m_cond = self._ancestor_weights(m_work_sub, cond['level']) if use_fine else None
             transport = m_cond is not None
             m_work = m_work_sub if transport else memberships[-1]
             if not transport:
                 m_cond = memberships[cond['level']]
-            np.maximum(eval_p, 1e-30, out=eval_p)
-            np.log(eval_p, out=eval_p)
+            self._log_base_inplace(eval_p)
             basis_t = np.ascontiguousarray(cond['basis'].T, dtype=np.float32)
             for lam in lam_grid:
                 solved = self._solve_conditional(cond, lam, mu_work=mu_work)
@@ -3622,7 +3637,10 @@ class ConceptModel:
                 beta_grid = (4., 8., 12., 16., 20., 24.) if is_large else (0.5, 1., 2., 4., 8.)
                 tol = 1.0 if is_large else 1.2
                 predictive = self._reading_weights(t_work, power)
-                ancestor = self._ancestor_weights(predictive, cond['level'])
+                # A leaf operator already has its own centre and local
+                # responsibility. Only a coarser operator needs the path.
+                ancestor = (self._ancestor_weights(predictive, cond['level'])
+                            if cond['level'] < len(self.levels) - 1 else None)
                 if ancestor is not None:
                     t_cond, t_work = ancestor, predictive
                 # Keep the low-dimensional predictions, never all rows x V
@@ -3888,7 +3906,7 @@ class ConceptModel:
                 t_cond = self._ancestor_weights(predictive, cond['level'], cond.setdefault('_edges', {}))
                 t_work = predictive
             else:
-                # Earlier checkpoints calibrated independently routed levels.
+                # Local operators and earlier checkpoints retain their own responsibilities.
                 memberships = self._memberships_data(data)
                 t_work = memberships[-1]
                 predictive = self._reading_weights(t_work, head.get('routing_power', 1.))

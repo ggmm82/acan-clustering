@@ -148,6 +148,38 @@ class StreamingReviewTests(unittest.TestCase):
         self.assertIsNone(m.levels[0]['parents'])
         self.assertEqual(m.outcome['counts'][0].sum(), len(y) - 600 + len(yn))
 
+    def test_dense_exchange_preserves_ancestors_and_conditional_moments(self):
+        rng = np.random.default_rng(42)
+        k = 6
+        group = np.repeat(np.arange(k), 300)
+        x = (20 * group + rng.normal(size=len(group)))[:, None]
+        y = np.minimum(group + 2, k)
+        y[:300] = x[:300, 0] > 0
+        m = ConceptModel(max_concepts=k, covariance=False)
+        m.encoder = Encoder().fit_chunks([x])
+        m.labels, m.above = [], None
+        data = m.encoder.transform(x)
+        m._roots(data)
+        m.statistics = m._hard_statistics(group, k, data)
+        edges = np.eye(2)[:, np.arange(k) // 3]
+        m.levels = [dict(mass=np.full(2, .5)),
+                    dict(table=m.statistics.copy(), statistics=m.statistics,
+                         mass=np.full(k, 1/k), parents=edges)]
+        counts = np.zeros((k, k + 1))
+        np.add.at(counts, (group, y), 1.)
+        cond = m._init_cond_stats(m._unit_simplex_basis(k + 1), level=1, k=k)
+        m._add_cond_stats(cond, None, data, y, np.ones(len(y), bool), t_override=group)
+        m.outcome = dict(counts=[edges @ counts, counts], categories=k + 1, cond=cond)
+        cand, = m._propose_online_split(data, y, m._weights(0.), is_view=True)
+        (i, j), = cand['unions']
+        self.assertEqual({i, j}, {4, 5})
+        np.testing.assert_array_equal(cand['parents'], edges[:, cand['parent']])
+        for key in ('C', 'Ux', 'Uy', 'Mxx', 'Mxy'):
+            np.testing.assert_allclose(cand['cond'][key][i], cond[key][i] + cond[key][j])
+            np.testing.assert_array_equal(cand['cond'][key][[0, j]], 0.)
+        np.testing.assert_array_equal(cand['counts'][i], counts[i] + counts[j])
+        np.testing.assert_array_equal(cand['counts'][[0, j]], 0.)
+
     def test_fractional_ancestry_preserves_the_calibrated_posterior(self):
         m = ConceptModel()
         a = np.array([[.25, 0., 1.], [.75, 1., 0.]])
@@ -177,6 +209,18 @@ class StreamingReviewTests(unittest.TestCase):
         self.assertEqual(winner, (1., .5))
         self.assertEqual(sum(len(call.args[0]) for call in scores.call_args_list), 2 * n)
         self.assertLessEqual(max(len(call.args[0]) for call in scores.call_args_list), 256)
+
+    def test_calibration_keeps_rare_events_on_the_inference_log_scale(self):
+        m = ConceptModel()
+        p = np.array([0., 1e-42, .5], dtype=np.float32)
+        expected = np.log(np.maximum(p.astype(np.float64), 1e-300))
+        m._log_base_inplace(p)
+        np.testing.assert_allclose(p, expected, rtol=1e-6)
+        weights = np.array([[1., 1e-80], [.5, .5]])
+        with patch.object(m, '_conditional_grid_ll', wraps=m._conditional_grid_ll) as scores:
+            m._calibrate_conditional(weights, np.eye(2), {1.: np.ones((2, 1))},
+                                     np.ones(2, dtype=int), np.ones((2, 1)), (1.,), 1.)
+            np.testing.assert_allclose(scores.call_args.args[0][:, 1], np.log([1e-80, .5]), rtol=1e-6)
 
     def test_positive_deviance_support_and_evidence_scaling(self):
         from acan.lm.tabular_text import _positive_deviance
