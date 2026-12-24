@@ -196,7 +196,7 @@ class CodecTest(unittest.TestCase):
 
 
 class SemanticHeadTest(unittest.TestCase):
-    """The target space is exact dual-role shifted-PMI vMF and drives both projection and conditional readout."""
+    """The dual-role target space drives both projection and conditional readout."""
 
     vocab, docs = make_corpus()
 
@@ -248,6 +248,7 @@ class SemanticHeadTest(unittest.TestCase):
         solved = cm._solve_conditional(cond_stats, 10.0)
         self.assertIsNotNone(solved)
         solved['beta'] = 2.0
+        solved['transport'] = True
         head = cm.observed_targets['y']
         saved_cond = head.get('conditional')
         head['conditional'] = solved
@@ -263,6 +264,7 @@ class SemanticHeadTest(unittest.TestCase):
                 loaded = UnifiedTabularLM.load(path)
             self.assertIsNotNone(loaded.model.observed_targets['y'].get('conditional'))
             self.assertAlmostEqual(float(loaded.model.observed_targets['y']['conditional']['beta']), 2.0)
+            self.assertTrue(loaded.model.observed_targets['y']['conditional']['transport'])
             np.testing.assert_allclose(loaded.logp(ids), expected_lp, rtol=1e-5, atol=1e-5)
             np.testing.assert_allclose(loaded.distribution(ids[:12]), expected_dist, atol=1e-6)
         finally:
@@ -291,6 +293,24 @@ class ResumableFitTest(unittest.TestCase):
             nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))
             self.assertEqual(again.concepts(), model.concepts())
             self.assertAlmostEqual(nll, fresh, places=6)
+
+    def test_legacy_partial_fit_keeps_its_coordinates_on_repeated_resume(self):
+        opts = dict(embed_dim=12, max_concepts=24, seed=5, refine_rows=200, chunk_rows=150)
+        old = UnifiedTabularLM(self.vocab, **opts)
+        old._ensure_causal_encoder(self.docs[:18], legacy=True)
+        phases = []
+        old.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
+                checkpoint=lambda phase, state: phases.append(state))
+        scale = next(st for st in phases if st['phase'] == 'scale')
+        scale.pop('codec')  # state format before the change
+        fresh = UnifiedTabularLM(self.vocab, **opts)
+        saved = []
+        fresh.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=scale,
+                  checkpoint=lambda phase, state: saved.append(state))
+        self.assertTrue(saved)
+        self.assertTrue(all(st['codec'] == 'sppmi' for st in saved))
+        np.testing.assert_array_equal(old.encoder.target_embeddings, fresh.encoder.target_embeddings)
+        np.testing.assert_allclose(old.logp(self.docs[22]), fresh.logp(self.docs[22]), rtol=1e-5, atol=1e-5)
 
     def test_mid_pass_checkpoint_rows_resumes_to_identical_model(self):
         import copy

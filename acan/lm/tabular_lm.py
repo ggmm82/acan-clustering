@@ -1,7 +1,7 @@
 """ACAN 13 unified tabular next-token model: text is only a causal table for ``ConceptModel``.
 
 There is one algorithm only. A document becomes a pure numeric causal table via
-:class:`CausalTabularTextEncoder` (exact zero-collision dual-role PMI-vMF embeddings, local lags,
+:class:`CausalTabularTextEncoder` (dual-role deviance embeddings, local lags,
 salience-gated temporal traces, and unbounded whole-prefix mean); the tabular :class:`ConceptModel`
 learns its multi-layer concept hierarchy, online morphogenetic splits, hierarchical categorical head,
 and closed-form within-concept conditional operator with the exact same engine used on relational
@@ -142,7 +142,7 @@ class TabularNextTokenModel:
 
     @staticmethod
     def _sample_tokens(source, limit=2_000_000):
-        """Read up to ``limit`` initial tokens once to construct the exact PMI-vMF codec space."""
+        """Read up to ``limit`` initial tokens once to construct the codec space."""
         parts, total = [], 0
         for doc in source():
             arr = np.asarray(doc, np.int64).reshape(-1)
@@ -155,7 +155,7 @@ class TabularNextTokenModel:
                 break
         return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
-    def _ensure_causal_encoder(self, sequences):
+    def _ensure_causal_encoder(self, sequences, *, legacy=False):
         doc_lens = [len(s) for s in (sequences() if callable(sequences) else sequences) if len(s) >= 2]
         if doc_lens:
             self._doc_p90 = float(np.percentile(doc_lens, 90))
@@ -182,6 +182,7 @@ class TabularNextTokenModel:
         else:
             space = build_pmi_semantic_space(
                 sample, self.vocabulary, embed_dim=L, context_dim=d_ctx, eos=self.eos, seed=self.seed,
+                legacy=legacy,
             )
             e_y = space['target_embeddings']
             e_x = space['context_embeddings']
@@ -295,7 +296,13 @@ class TabularNextTokenModel:
             cut = max(1, len(documents) // 10)
             documents, validation = (documents[:-cut], documents[-cut:]) if len(documents) > 2 else (documents, documents)
             source = lambda: iter(documents)
-        enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source)
+        # A partial fit stores sums in a particular basis. Never change that
+        # basis under a running job, including after a second pause.
+        codec = resume.get('codec', 'sppmi') if resume else 'deviance'
+        if codec not in ('deviance', 'sppmi'):
+            raise ValueError('Codifica dello stato di addestramento non supportata.')
+        enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source,
+                                          legacy=codec == 'sppmi')
         if progress is not None:
             progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
                           horizons=[f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
@@ -390,11 +397,14 @@ class TabularNextTokenModel:
                 except Exception:
                     pass
 
+        def save_phase(phase, snapshot):
+            checkpoint(phase, dict(snapshot, codec=codec))
+
         model.report = learn_progress
         try:
             model.fit_chunks(lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip), labels=(),
                              progress=learn_progress,
-                             resume=resume, checkpoint=checkpoint, checkpoint_rows=checkpoint_rows,
+                             resume=resume, checkpoint=save_phase if checkpoint else None, checkpoint_rows=checkpoint_rows,
                              calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
                              calibration_outcome=held[1], embeddings=enc.target_embeddings,
                              scale_rows=self.scale_rows,
@@ -813,6 +823,7 @@ class TabularNextTokenModel:
             standard_categories=standard, categories=None if standard else list(head['categories']),
             kappa=float(cm.kappa), head_kappa=float(head['kappa']), above=cm.above is not None,
             semantic_weight=float(head.get('semantic_weight', 1.)),
+            routing_power=float(head.get('routing_power', 1.)),
         )
         levels = list(getattr(cm, 'levels', None) or ())
         meta['levels'] = [dict(depth=int(lv.get('depth', i + 1)), concepts=int(lv.get('concepts', 0)))
@@ -856,7 +867,7 @@ class TabularNextTokenModel:
         cond = head.get('conditional')
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             meta['conditional'] = dict(level=int(cond['level']), lam=float(cond.get('lam', 0.)),
-                                       beta=float(cond['beta']))
+                                       beta=float(cond['beta']), transport=bool(cond.get('transport', False)))
             tensors['head.cond.W'] = np.ascontiguousarray(cond['W'], np.float32)
             tensors['head.cond.mu_x'] = np.ascontiguousarray(cond['mu_x'], np.float32)
             if cond.get('b') is not None:
@@ -975,7 +986,8 @@ class TabularNextTokenModel:
                              else np.zeros((len(cm.above['C']), 0), np.float64))
         categories = meta.get('categories') or [f't{v}' for v in range(obj.vocabulary)]
         c_dtype = np.float32 if len(categories) > 256 else np.float64
-        head = dict(categories=list(categories), kappa=float(meta['head_kappa']))
+        head = dict(categories=list(categories), kappa=float(meta['head_kappa']),
+                    routing_power=float(meta.get('routing_power', 1.)))
         if 'head.probability' in tensors:
             head['probability'] = tensors['head.probability'].astype(c_dtype)
         shallow = False
@@ -1017,6 +1029,7 @@ class TabularNextTokenModel:
                          if 'head.cond.mu_work' in tensors else None),
                 basis=np.asarray(enc.target_embeddings, np.float32),
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
+                transport=bool(cond_meta.get('transport', False)),
             )
         cm.observed_targets = {'y': head}
         cm.levels = []
