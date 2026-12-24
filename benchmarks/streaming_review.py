@@ -51,36 +51,45 @@ def pressure():
     print('Reviewed', n, 'observations. Remaining concepts', model.concepts)
 
 
-def language(path):
-    """Word-level WikiText-2 with disjoint train, calibration and test files."""
+def language(path, characters=False):
+    """Word-level WikiText-2 or character-level Tiny Shakespeare."""
     from acan.lm.tabular_lm import TabularNextTokenModel
 
     def words(name, limit):
         return (path / f'{name}.txt').read_text(encoding='utf-8').split()[:limit]
 
-    train = words('train', 450_000)
-    vocab = {w: i + 2 for i, (w, _) in enumerate(Counter(train).most_common(31_998))}
+    if characters:
+        text = (path / 'shakespeare.txt').read_text(encoding='utf-8')
+        train, tune, test = text[:50000], text[50000:54097], text[54097:62290]
+        vocab = {c: i + 2 for i, c in enumerate(sorted(set(train)))}
+        width = 1024
+        model = TabularNextTokenModel(len(vocab) + 2, seed=42, embed_dim=16,
+                                      max_concepts=64, refine_rows=1024, chunk_rows=2048)
+    else:
+        train, tune, test = words('train', 450_000), words('valid', 4097), words('test', 8193)
+        vocab = {w: i + 2 for i, (w, _) in enumerate(Counter(train).most_common(31_998))}
+        width = 4096
+        model = TabularNextTokenModel(32000, seed=42, memory_budget=1536 << 20, live_rows=100_000)
 
     def docs(tokens):
         ids = np.fromiter((vocab.get(w, 1) for w in tokens), np.int64)
-        return [ids[i:i+4097] for i in range(0, len(ids)-1, 4096)]
+        return [ids[i:i+width+1] for i in range(0, len(ids)-1, width)]
 
     def progress(event):
         if event.get('live_nll') is not None:
             print(event['rows'], event['levels'], event['live_nll'], flush=True)
 
-    valid = docs(words('valid', 4097))
-    model = TabularNextTokenModel(32000, seed=42, memory_budget=1536 << 20, live_rows=100_000)
+    valid = docs(tune)
     model.fit(docs(train), calibration_sequences=valid, progress=progress)
     print('Levels', model.concepts(), 'power', model.model.observed_targets['y'].get('routing_power', 1.))
-    for label, sequences in [('validation', valid), ('test', docs(words('test', 8193)))]:
+    for label, sequences in [('validation', valid), ('test', docs(test))]:
         losses = -np.concatenate([model.logp(x) for x in sequences])
         print(label, len(losses), 'NLL', losses.mean())
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['pressure', 'language'])
+    parser.add_argument('case', choices=['pressure', 'language', 'characters'])
     parser.add_argument('--data', type=Path, default=Path('.'))
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
@@ -89,7 +98,7 @@ if __name__ == '__main__':
         if args.case == 'pressure':
             pressure()
         else:
-            language(args.data)
+            language(args.data, characters=args.case == 'characters')
     finally:
         print('Peak RSS MiB', resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
               'seconds', time.monotonic() - start)

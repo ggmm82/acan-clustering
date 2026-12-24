@@ -328,3 +328,37 @@ Su WikiText-2 tokenizzato con vocabolario $V = 32.000$, codificato nella sola ta
 | **ACAN 13.2 unificato (tasselli float32, compattazione geometrica, $B = U_W$)** | **2.000.000** | **8 / 751 / 1.725 / 751** | **96,5 MB** | **5,4336** | **229,0** |
 
 Lungo la corsa da due milioni di simboli il grafo parte dal bootstrap su $4$ strati ($[4, 10, 23, 56]$, $93$ concetti) e cresce autonomamente per divisioni locali validate 1-SE (con legge della varianza totale, vincolo sul log-determinante e compattazione geometrica ritardata) fino a **$8$ strati ben spaziati e $1.725$ concetti complessivi** ($[4, 10, 23, 56, 117, 246, 518, 751]$), portando contemporaneamente la risoluzione dell'operatore condizionale fino a **$K_{\mathrm{cond}} = 751$** nel sottospazio canonico $B = U_W$ ($d_c = 128$). La velocità sostenuta durante lo streaming raggiunge **$7.500$–$9.500$ simboli/s su $2$ vCPU** fino a $K_L = 751$ (senza rallentamento al crescere degli strati), con emissione continua di grafi ispezionabili (100% dei nodi con simboli tipici in ingresso e in uscita) e risposte live dotate di cammino causale, dimensione compatta su disco di **$96{,}5\text{ MB}$** e parità numerica esatta **$0{,}00 \times 10^{0}$** al ricaricamento da disco.
+
+#### 7.3 · Verifica della revisione del grafo e della codifica
+
+Confronto locale con il commit `f90549a`, su CPU con un thread BLAS. Per ogni riga della tabella il vocabolario, le posizioni di previsione e i dati di apprendimento sono identici tra le versioni. Il vocabolario viene costruito solo sul training. Valori più bassi di NLL sono migliori.
+
+| Test | Simboli di training | Posizioni di test | NLL iniziale | NLL nuova |
+|---|---:|---:|---:|---:|
+| WikiText-2, parole | 450.000 | 8.192 | 5,9444 | 5,9317 |
+| Tiny Shakespeare, caratteri | 50.000 | 8.192 | 2,2521 | 2,1945 |
+
+Su WikiText-2 la sola sostituzione della matrice di associazione porta la NLL a 5,9363. Con la revisione delle divisioni si ottiene ancora 5,9363 su questo campione. La calibrazione dei pesi di lettura sceglie $a=1/4$ e porta il valore a 5,9317. Il grafo finale ha 128 concetti di lavoro contro 117. Il guadagno medio complessivo è di 0,0127 nat. Raggruppando le differenze per posizione in 64 blocchi contigui da 128 simboli, il guadagno è positivo in 40 blocchi. L'intervallo percentile descrittivo al 95% da 10.000 ricampionamenti dei blocchi con seme 42 va da −0,0047 a +0,0298 nat. Include lo zero. È una misura su un solo prefisso e non consente di concludere che la curva continuerà a scendere su un corpus lungo. Il riferimento storico del §7.2 ha tokenizzazione e dimensioni diverse.
+
+Sul tabulare, con suddivisione stratificata 80/20 dell'applicazione e semi 0, 1, 2, le medie di accuratezza e NLL coincidono fra le versioni alla precisione indicata.
+
+| Tabella | Accuratezza | NLL |
+|---|---:|---:|
+| Iris | 100,00% | 0,0375 |
+| Wine | 97,22% | 0,0993 |
+| Breast Cancer Wisconsin | 96,20% | 0,1464 |
+| Vote | 96,17% | 0,1184 |
+| Sonar | 89,68% | 0,3590 |
+
+I primi tre dataset provengono da scikit-learn, gli ultimi due da UCI. Il test di comportamento del Gioco sintetico verifica anche la scoperta dei quattro gruppi senza fornire le classi.
+
+**Memoria della revisione online.** Una prova sintetica Linux con limite di spazio virtuale di 4 GiB mantiene residenti dodici matrici CSR di conteggi su 4.194.304 eventi e 32.000 classi, più lo spazio dei momenti di 500 concetti. La ricerca riguarda 1.751 concetti in 32 dimensioni. Il calcolo simultaneo delle 1.532.125 coppie fallisce su una richiesta di altri 374 MiB. La versione a blocchi completa la revisione con 759 MiB di picco RSS, mantenendo il totale dei conteggi. La prova misura questa operazione con le altre matrici residenti, senza simulare l'intero addestramento. L'esecuzione completa di WikiText-2 qui sopra ha raggiunto 1.307 MiB di picco RSS.
+
+**Riproduzione.** Usare i file [WikiText-2 di PyTorch](https://github.com/pytorch/examples/tree/main/word_language_model/data/wikitext-2) train.txt, valid.txt e test.txt e [Tiny Shakespeare](https://github.com/karpathy/char-rnn/blob/master/data/tinyshakespeare/input.txt) salvato come shakespeare.txt nella cartella dati. Eseguire ogni caso in un processo nuovo, dalla radice del progetto. Per il confronto si usa lo stesso script puntando PYTHONPATH alla copia del commit di partenza.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH="$PWD"
+python benchmarks/streaming_review.py pressure
+python benchmarks/streaming_review.py language --data dati
+python benchmarks/streaming_review.py characters --data dati
+```
