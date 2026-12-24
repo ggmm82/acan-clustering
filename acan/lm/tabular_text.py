@@ -1,4 +1,4 @@
-"""ACAN 13 causal text-to-table codec: exact dual-role PMI-vMF semantic space and multi-scale causal rows.
+"""ACAN 13 causal text-to-table codec: dual-role association space and multi-scale causal rows.
 
 Converts any token sequence ``(w_0, ..., w_{T-1})`` of arbitrary length into a pure numeric causal
 table with one row per position ``t``:
@@ -16,8 +16,6 @@ Zero hash collisions on the vocabulary, zero n-gram tables, zero discrete identi
 """
 
 from __future__ import annotations
-
-import math
 
 import numpy as np
 import pandas as pd
@@ -61,8 +59,22 @@ def _normalize_center_std(raw, pi):
     return (unit / sd).astype(np.float32)
 
 
-def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42):
-    """Build exact (zero-collision) shifted-PMI target vectors ``U_y`` and dual context bases ``E_x^(1), E_x^(2)``.
+def _positive_deviance(observed, expected):
+    """Positive root of the Poisson deviance for occupied cells of a contingency table.
+
+    With fractional lag weights this is a divergence, not a significance test.
+    Empty cells have zero positive residual, so the transform preserves sparsity.
+    """
+    delta = observed - expected
+    divergence = observed * np.log(observed / expected) - delta
+    return np.where(delta > 0, np.sqrt(np.maximum(2 * divergence, 0.)), 0.)
+
+
+def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False):
+    """Build target vectors and dual context bases from evidence above independence.
+
+    The historical function name is public. Only a pre-change partial fit needs
+    the old shifted-PMI transform to replay exactly the same coordinates.
 
     Every vocabulary symbol ``v in {0, ..., V-1}`` receives its own exact row in both lag blocks:
     * Block 0 (lag 1) yields ``context_embeddings`` (``E_x^(1)``: immediate continuation profile of ``w_t``);
@@ -108,16 +120,20 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         nr = np.asarray(cnt.sum(axis=1)).ravel().astype(np.float64)
         nc = np.asarray(cnt.sum(axis=0)).ravel().astype(np.float64)
         w_tot = max(float(nr.sum()), 1.0)
-        nc_s = nc ** 0.75
-        p_c_s = nc_s / max(float(nc_s.sum()), 1.0)
-        p_r = nr / w_tot
         coo = cnt.tocoo()
         uw = coo.data.astype(np.float64)
-        pmi = np.log(np.maximum(uw / w_tot, 1e-12) / np.maximum(p_r[coo.row] * p_c_s[coo.col], 1e-12))
-        sppmi = (np.maximum(pmi - 0.5, 0.0) * np.sqrt(uw / (uw + 3.0))).astype(np.float32)
-        keep = sppmi > 0
+        if legacy:
+            nc_s = nc ** 0.75
+            p_c_s = nc_s / max(float(nc_s.sum()), 1.0)
+            p_r = nr / w_tot
+            pmi = np.log(np.maximum(uw / w_tot, 1e-12) / np.maximum(p_r[coo.row] * p_c_s[coo.col], 1e-12))
+            score = np.maximum(pmi - 0.5, 0.0) * np.sqrt(uw / (uw + 3.0))
+        else:
+            score = _positive_deviance(uw, nr[coo.row] * nc[coo.col] / w_tot)
+        score = score.astype(np.float32)
+        keep = score > 0
         if keep.any():
-            mat = csr_matrix((sppmi[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
+            mat = csr_matrix((score[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
             mat_t = mat.T.tocsr()
             k_proj = min(R, V, L + 12)
             qv = rng.standard_normal((V, k_proj)).astype(np.float32)
@@ -397,8 +413,8 @@ class MultiViewTabularEncoder:
             history=[],
             ema_num={h: np.zeros(self.context_dim, np.float64) for h in self.ema_horizons},
             ema_den={h: 0.0 for h in self.ema_horizons},
-            glob_num=np.zeros(self.context_dim, np.float64),
-            glob_den=0.0,
+            glob_num=np.zeros(self.context_dim, np.float32),
+            glob_den=np.float32(0.),
             pos_in_doc=0,
         )
 
@@ -412,7 +428,7 @@ class MultiViewTabularEncoder:
         ema_num = {h: v.copy() for h, v in state['ema_num'].items()}
         ema_den = dict(state['ema_den'])
         glob_num = state['glob_num'].copy()
-        glob_den = float(state['glob_den'])
+        glob_den = np.float32(state['glob_den'])
         pos = int(state['pos_in_doc'])
 
         ex1_t = self.context_embeddings[token]
@@ -432,23 +448,26 @@ class MultiViewTabularEncoder:
                 masks.append(np.float32(0.0))
         local_x = np.concatenate(lag_blocks + ([np.asarray(masks, np.float32)] if masks else [])).astype(np.float32)
 
-        ema_views = {}
-        for h in self.ema_horizons:
-            ema_views[h] = (ema_num[h] / max(ema_den[h], 1e-6)).astype(np.float32) if pos > 0 else np.zeros(self.context_dim, np.float32)
-
-        glob_vec = (glob_num / max(glob_den, 1e-6)).astype(np.float32) if pos > 0 else np.zeros(self.context_dim, np.float32)
-        global_x = np.concatenate([glob_vec, np.array([math.log1p(pos), g_t], np.float32)]).astype(np.float32)
+        # Match _segment_views at every rounding boundary. lfilter holds
+        # float64 state, then casts each trace before the division. Prefix
+        # sums and the salience-weighted input are float32 in the table.
+        floor = np.float32(1e-6)
+        ema_views = {h: ema_num[h].astype(np.float32) / max(np.float32(ema_den[h]), floor)
+                     for h in self.ema_horizons}
+        glob_vec = glob_num / max(glob_den, floor)
+        global_x = np.concatenate([glob_vec, np.array([np.log1p(np.float32(pos)), g_t], np.float32)])
 
         if token == self.eos:
             next_state = self.initial_state()
         else:
-            w_ex2 = g_t * ex2_t.astype(np.float64)
+            w_ex2 = np.float32(g_t) * ex2_t
+            filtered = w_ex2.astype(np.float64)
             for h in self.ema_horizons:
                 alpha = 1.0 / float(h)
-                ema_num[h] = (1.0 - alpha) * ema_num[h] + alpha * w_ex2
+                ema_num[h] = (1.0 - alpha) * ema_num[h] + alpha * filtered
                 ema_den[h] = (1.0 - alpha) * ema_den[h] + alpha * g_t
             glob_num = glob_num + w_ex2
-            glob_den = glob_den + g_t
+            glob_den = glob_den + np.float32(g_t)
             next_state = dict(
                 history=hist[-self.max_local_order:],
                 ema_num=ema_num,

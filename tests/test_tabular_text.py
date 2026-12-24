@@ -1,4 +1,4 @@
-"""Tests for the ACAN 13 exact dual-role PMI-vMF causal text-to-table codec."""
+"""Tests for the ACAN 13 dual-role causal text-to-table codec."""
 
 import unittest
 
@@ -8,7 +8,7 @@ from acan.lm.tabular_text import CausalTabularTextEncoder, MultiViewTabularEncod
 
 
 class TextTabularEncodingTest(unittest.TestCase):
-    def test_exact_pmi_semantic_space_is_bounded_zero_collision_and_dual_role(self):
+    def test_semantic_space_is_bounded_zero_collision_and_dual_role(self):
         rng = np.random.default_rng(29)
         vocab = 64
         corpus = rng.integers(1, vocab, size=5000, dtype=np.int64)
