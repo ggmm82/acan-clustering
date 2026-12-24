@@ -28,15 +28,28 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.2 esegue **un solo algorit
   congiuntamente ai concetti del grafo conservando i momenti dei concetti non
   divisi.
 
-Per il testo ([`acan/lm/tabular_text.py`](acan/lm/tabular_text.py),
-[`acan/lm/tabular_lm.py`](acan/lm/tabular_lm.py)), l'unico componente aggiuntivo è
-il **codec causale testo-tabella**: uno spazio semantico PMI-vMF direzionale a
-norma limitata esatto (zero collisioni di hash, doppio ruolo per contesto immediato
-e contesto ampio) trasforma un documento di lunghezza arbitraria in una matrice
-numerica causale con una riga per posizione (ordine locale immediato con doppio
-ruolo, tracce esponenziali multi-scala pesate per salienza, intero prefisso
-illimitato e lunghezza logaritmica), e passa la tabella direttamente allo stesso
-`ConceptModel` usato sui dataset tabulari.
+Per il testo il **codec causale testo-tabella** misura quanto le coppie di
+simboli superano le frequenze attese sotto indipendenza. La radice della devianza
+tiene conto anche del numero di osservazioni. Una SVD troncata produce le
+coordinate per rappresentare il simbolo corrente, quelli vicini e le medie
+pesate del prefisso. Il prossimo simbolo è il bersaglio della riga.
+
+Lo stesso `ConceptModel` può proporre la divisione di una singola regione
+informativa. La accetta se migliora la lettura sulle righe di calibrazione.
+Quando il livello è pieno può unire due concetti fratelli e usare lo spazio
+liberato per dividere un altro concetto. L'intero scambio deve migliorare la
+previsione sulle righe di calibrazione. La fusione ordinaria continua a
+esaminare tutte le coppie a blocchi.
+
+In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
+agli operatori che leggono il contesto. La calibrazione finale confronta
+le correzioni su tutte le righe riservate, a blocchi di 256. La NLL live
+usa un campione più piccolo, uguale per tutte le alternative.
+
+**Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
+originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
+la nuova codifica occorre avviare una nuova coda. I modelli completati
+continuano a usare i vettori salvati.
 
 La documentazione matematica, informatica (incluse le modalità ottimali di
 esecuzione e dimensionamento hardware) e le verifiche sperimentali aggiornate ad
