@@ -1008,7 +1008,7 @@ class ConceptModel:
         return dict(kappa=head.get('kappa'), graph=head.get('graph'), semantic_weight=head.get('semantic_weight'),
                     routing_power=head.get('routing_power', 1.),
                     identity_kappa=identity.get('kappa'), identity_weight=identity.get('weight'),
-                    cond_lam=cond.get('lam'), cond_beta=float(cond.get('beta', 0.)),
+                    powers=cond.get('powers'), cond_lam=cond.get('lam'), cond_beta=float(cond.get('beta', 0.)),
                     transport=cond.get('transport', False))
 
     # ---- unified within-concept additive conditional operator ------------------
@@ -1368,9 +1368,74 @@ class ConceptModel:
             out[start:end] = np.einsum('nk,nkl->nl', t32[start:end], xw)
         return out
 
+    def _joint_reading_step(self, weights, head, direction, y, basis, beta, tolerance):
+        """One Fisher step from the selected reading, using only calibration rows.
+
+        Features are the graph log likelihood ratio, local tilt and log frequency.
+        Evaluate the proposed change on exactly the same rows, including the
+        first-order optimism cost of fitting three coefficients on that sample.
+        """
+        if len(y) <= 3:
+            return None
+        log_prior = np.log(np.maximum(np.asarray(head['prior'], np.float64).ravel(), 1e-300))
+        basis = np.ascontiguousarray(basis.T, dtype=np.float32)
+        grad, fisher = np.zeros(3), np.zeros((3, 3))
+
+        def evaluate(params, derivatives=False):
+            scores = np.empty(len(y))
+            for start in range(0, len(y), 256):
+                sl = slice(start, start + 256)
+                target = y[sl]
+                rows = np.arange(len(target))
+                log_ratio = self._mix_reading(np.asarray(weights[sl], np.float64), head['probability'])
+                self._log_base_inplace(log_ratio)
+                log_ratio -= log_prior
+                tilt = beta * (direction[sl] @ basis)
+                features = (log_ratio, tilt, np.broadcast_to(log_prior, log_ratio.shape))
+                logits = params[0] * log_ratio + params[1] * tilt + params[2] * log_prior
+                logits -= logits.max(axis=1, keepdims=True)
+                scores[sl] = logits[rows, target]
+                np.exp(logits, out=logits)
+                z = logits.sum(axis=1)
+                scores[sl] -= np.log(z)
+                if derivatives:
+                    logits /= z[:, None]
+                    means = np.stack([np.einsum('ij,ij->i', logits, f) for f in features])
+                    for i, f in enumerate(features):
+                        grad[i] += np.sum(means[i] - f[rows, target])
+                        for j in range(i + 1):
+                            fisher[i, j] += (np.einsum('ij,ij,ij->', logits, f, features[j])
+                                             - means[i] @ means[j])
+            return scores
+
+        base = evaluate(np.ones(3), derivatives=True)
+        fisher += np.tril(fisher, -1).T
+        if not np.isfinite(fisher).all():
+            return None
+        # The local directions have float32 precision. Avoid inverting
+        # a covariance with an unresolved or negative eigenvalue.
+        eig = np.linalg.eigvalsh(fisher)
+        if eig[0] <= np.finfo(np.float32).eps * eig[-1]:
+            return None
+        params = 1. - np.linalg.solve(fisher, grad)
+        if not np.isfinite(params).all() or np.any(params <= 0.):
+            return None
+        gain = evaluate(params) - base
+        if self._paired_accepts(gain - len(params) / len(y), tolerance=tolerance):
+            return tuple(map(float, params))
+        return None
+
     @staticmethod
-    def _apply_conditional(probability, theta, conditional, chunk=256):
-        """Exact normalized exponential-family update p(v|x) proportional to p_base(v|x) exp(beta <theta, u_v>)."""
+    def _scale_graph(log_p, conditional, prior):
+        powers = conditional.get('powers')
+        if powers is not None:
+            a, c = powers
+            log_p *= a
+            log_p += (c - a) * np.log(np.maximum(np.asarray(prior, np.float64).ravel(), 1e-300))
+
+    @staticmethod
+    def _apply_conditional(probability, theta, conditional, chunk=256, prior=None):
+        """Normalize the graph and prior contributions together with the local exponential tilt."""
         beta = float(conditional.get('beta', 0.))
         if beta <= 0. or not len(probability):
             return probability
@@ -1379,7 +1444,9 @@ class ConceptModel:
         out = np.empty((n, v), dtype=np.float64)
         for start in range(0, n, chunk):
             end = min(start + chunk, n)
-            logits = np.log(np.maximum(probability[start:end], 1e-300)) + (beta * (theta[start:end] @ basis_t))
+            logits = np.log(np.maximum(probability[start:end], 1e-300))
+            ConceptModel._scale_graph(logits, conditional, prior)
+            logits += beta * (theta[start:end] @ basis_t)
             top = logits.max(axis=1, keepdims=True)
             e = np.exp(logits - top)
             out[start:end] = e / np.maximum(e.sum(axis=1, keepdims=True), 1e-300)
@@ -3749,6 +3816,7 @@ class ConceptModel:
                     solved = self._solve_conditional(cond, float(c_lam), mu_work=mu_work)
                     if solved is not None:
                         solved['beta'] = c_beta
+                        solved['powers'] = chosen.get('powers')
                         solved['transport'] = chosen.get('transport', False)
                         head['conditional'] = solved
             elif held and cond['level'] < len(held[0][0]) and held[0][0][cond['level']].shape[1] == cond['k']:
@@ -3780,7 +3848,13 @@ class ConceptModel:
                                                          y_all, cond['basis'], beta_grid, tol)
                     if winner is not None:
                         lam, beta = winner
+                        refined = self._joint_reading_step(
+                            predictive, head, directions[lam], y_all, cond['basis'], beta, tol)
                         solved = self._solve_conditional(cond, lam, mu_work=mu_work)
+                        if refined is not None:
+                            a, b, c = refined
+                            solved['powers'] = (a, c)
+                            beta *= b
                         head['conditional'] = dict(solved, beta=beta, transport=ancestor is not None)
         if columns:
             against = [np.einsum('ij,ji->i', self._reading_weights(shares[-1], power), self._head_read(head, targets))
@@ -4078,6 +4152,8 @@ class ConceptModel:
                 basis = np.ascontiguousarray(cond['basis'][cols].T, dtype=np.float32)
                 logits = weights @ tile
                 self._log_base_inplace(logits)
+                if cond.get('powers') is not None:
+                    self._scale_graph(logits, cond, np.asarray(head['prior']).ravel()[cols])
                 logits += cond['beta'] * (tilt @ basis)
                 scores[rows] = logits[rows, target[rows] - cols[0]]
                 top = logits.max(axis=1)
@@ -4106,7 +4182,7 @@ class ConceptModel:
             predictive, theta = self._conditional_route(data, head)
             probability = _mix_head_prob(predictive, head)
             if theta is not None:
-                probability = self._apply_conditional(probability, theta, cond)
+                probability = self._apply_conditional(probability, theta, cond, prior=head.get('prior'))
             categories = head['categories']
         else:
             t = self._route(self.statistics, self._seen(data)[0], self._weights(0.))[0]

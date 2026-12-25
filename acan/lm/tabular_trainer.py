@@ -187,18 +187,21 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     pieces = _training_pieces(train, total, eos, int(config.get('seed', 42)), max_context, steps, legacy)
     if not legacy:
         calibration = calibration_pieces(blocks, config['validation_batches']) or calibration
-    counted = {'rows': 0}
+    profile_rows = 0
 
     def documents():
-        # the documents of the corpus, bundle by bundle: the corpus is never held whole in memory
-        counted['rows'] = 0                                # a pass reads the corpus once, however many times it is walked
+        # Bootstrap reads a prefix while the training iterator is suspended.
+        # Its position must never change the outer iterator's row budget.
+        nonlocal profile_rows
+        rows = 0
         for piece in pieces():
             for doc in _split_documents(np.asarray(piece, np.int32), eos, max_context):
                 if len(doc) < 2:
                     continue
-                if limit and counted['rows'] + len(doc) - 1 > limit:
+                if limit and rows + len(doc) - 1 > limit:
                     return
-                counted['rows'] += len(doc) - 1
+                rows += len(doc) - 1
+                profile_rows = rows
                 yield doc
     started = time.perf_counter()
     phase_clock = {'phase': None, 'started': started, 'rows': 0}
@@ -218,7 +221,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
         rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
         if phase == 'profiles':
             # The codec sees a leading EOS too. Report original token rows.
-            rows = counted['rows']
+            rows = profile_rows
             if time.perf_counter() - phase_clock.get('profile_report', 0.) < 1. and rows < total:
                 return
             phase_clock['profile_report'] = time.perf_counter()
@@ -334,7 +337,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     # The final judge belongs to the checkpoint history. Joining it to
     # provisional calibration scores would draw a spurious last jump.
     state['trace_kind'] = 'calibration'
-    rows = int(counted['rows'])
+    rows = int(model.model.rows)
     state.update(step=steps, tokens_trained=rows, validation_nll=nll, validation_perplexity=ppl,
                  best_validation_nll=nll,
                  tokens_per_second=rows / max(time.perf_counter() - started, 1e-3),

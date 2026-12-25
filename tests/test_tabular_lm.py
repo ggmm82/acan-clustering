@@ -71,6 +71,23 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(with_prompt[:12], list(doc[:12]))
         self.assertEqual(len(with_prompt), 15)
 
+    def test_calibrated_weights_survive_export_and_invalid_weights_are_rejected(self):
+        model = self.fitted()
+        conditional = model.model.observed_targets['y']['conditional']
+        conditional['powers'] = (.85, 1.15)
+        doc = self.corpus(np.random.default_rng(42), docs=1)[0]
+        expected = model.logp(doc)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.safetensors'
+            model.save(path)
+            loaded = TabularNextTokenModel.load(path)
+            self.assertEqual(list(loaded.model.observed_targets['y']['conditional']['powers']), [.85, 1.15])
+            np.testing.assert_allclose(loaded.logp(doc), expected, atol=1e-5)
+            conditional['powers'] = (0., 1.)
+            model.save(path)
+            with self.assertRaisesRegex(ValueError, 'Pesi di calibrazione'):
+                TabularNextTokenModel.load(path)
+
     def test_graph_and_explain_show_the_concept_level(self):
         model = self.fitted()
         rng = np.random.default_rng(5)
@@ -168,6 +185,7 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertEqual(done['progress']['best_validation_nll'], done['progress']['validation_nll'])
 
             jdir = store.directory('jobs', job['id'])
+            self.assertEqual(done['progress']['tokens_trained'], (jdir / 'train.bin').stat().st_size // 4)
             self.assertTrue((jdir / 'answers.jsonl').is_file())
             self.assertTrue((jdir / 'answer_paths.json').is_file())
 

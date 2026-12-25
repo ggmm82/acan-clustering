@@ -23,7 +23,8 @@ from .tabular_text import (
 
 STAT_KEYS = ('C', 'Cm', 'U', 'Q', 'PV', 'PP', 'PG')
 PREVIOUS_FORMAT = 'acan-unified-tabular-concept-model/v4'
-CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v5'
+COORDINATE_FORMAT = 'acan-unified-tabular-concept-model/v5'
+CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v6'
 
 
 def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
@@ -843,7 +844,7 @@ class TabularNextTokenModel:
             ))
         return dict(words=words, prompt_length=len(prompt_list), steps=steps, names=names)
 
-    # ---- persistence (v5 with coordinates, v4 compatible) ---------------------------
+    # ---- persistence (v6 with calibrated powers, v4/v5 compatible) ---------------------------
     @staticmethod
     def _pack_counts(tensors, prefix, mat):
         if ConceptModel._is_sparse_counts(mat):
@@ -877,7 +878,7 @@ class TabularNextTokenModel:
         head = cm.observed_targets['y']
         standard = list(head['categories']) == [f't{v}' for v in range(self.vocabulary)]
         meta = dict(
-            format=CHECKPOINT_FORMAT if enc.concept_dim else PREVIOUS_FORMAT,
+            format=COORDINATE_FORMAT if enc.concept_dim else PREVIOUS_FORMAT,
             vocabulary=self.vocabulary, eos=self.eos, embed_dim=self.embed_dim, seed=self.seed,
             max_concepts=self.max_concepts, decode_temperature=self.decode_temperature,
             covariance=self.covariance, concept_options=self.concept_options, auto_dim=self.auto_dim,
@@ -932,8 +933,12 @@ class TabularNextTokenModel:
             self._pack_counts(tensors, f'head.shallow.{i}.counts', part['counts'])
         cond = head.get('conditional')
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
+            # Old readers must not silently drop part of the prediction law.
+            if cond.get('powers') is not None:
+                meta['format'] = CHECKPOINT_FORMAT
             meta['conditional'] = dict(level=int(cond['level']), lam=float(cond.get('lam', 0.)),
-                                       beta=float(cond['beta']), transport=bool(cond.get('transport', False)))
+                                       beta=float(cond['beta']), transport=bool(cond.get('transport', False)),
+                                       powers=cond.get('powers'))
             tensors['head.cond.W'] = np.ascontiguousarray(cond['W'], np.float32)
             tensors['head.cond.mu_x'] = np.ascontiguousarray(cond['mu_x'], np.float32)
             if cond.get('b') is not None:
@@ -985,9 +990,15 @@ class TabularNextTokenModel:
         if meta_bytes is None:
             raise ValueError('Checkpoint senza metadati del modello tabellare.')
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
-        if meta.get('format') not in (PREVIOUS_FORMAT, CHECKPOINT_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati v4 e v5.')
-        if (meta['format'] == CHECKPOINT_FORMAT) != ('enc.coordinates' in tensors):
+        fmt = meta.get('format')
+        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CHECKPOINT_FORMAT):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati v4, v5 e v6.')
+        powers = (meta.get('conditional') or {}).get('powers')
+        if fmt == CHECKPOINT_FORMAT:
+            if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
+                    or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
+                raise ValueError('Pesi di calibrazione del checkpoint non validi.')
+        elif powers is not None or (fmt == COORDINATE_FORMAT) != ('enc.coordinates' in tensors):
             raise ValueError('Coordinate concettuali incoerenti con la versione del checkpoint.')
         obj = cls(
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
@@ -1099,7 +1110,7 @@ class TabularNextTokenModel:
                          if 'head.cond.mu_work' in tensors else None),
                 basis=np.asarray(enc.target_embeddings, np.float32),
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
-                transport=bool(cond_meta.get('transport', False)),
+                transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
         cm.observed_targets = {'y': head}
         cm.levels = []

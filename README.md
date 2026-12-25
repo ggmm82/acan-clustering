@@ -64,13 +64,14 @@ del checkpoint.
 **Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
 originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
 la nuova codifica occorre avviare una nuova coda. I modelli completati
-continuano a usare i vettori salvati. Il lettore 13.3 apre i formati v4
-e v5. Per trasferire un nuovo modello v5 occorre aggiornare anche il
-server di destinazione.
+continuano a usare i vettori salvati. Il lettore apre i formati v4, v5 e v6.
+Quando la calibrazione congiunta migliora la previsione oltre la soglia
+statistica, i suoi pesi vengono salvati in v6. Aggiornare anche il server
+di destinazione prima di trasferire il modello.
 
 **Risultati locali.** Su WikiText-2 con 32.000 voci e 450.000 parole
-di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8967.
-Sulle 16.384 posizioni successive scende da 5,9029 a 5,8829.
+di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8962.
+Sulle 16.384 posizioni successive scende da 5,9029 a 5,8750.
 Su Letter l'accuratezza resta al 97,75%. [Protocollo, prove di memoria
 e risultati](acan/MODEL.md#75--verifica-di-acan-133).
 

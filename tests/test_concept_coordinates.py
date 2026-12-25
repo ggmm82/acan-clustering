@@ -174,6 +174,38 @@ class ProfileSamplingTest(unittest.TestCase):
         np.testing.assert_allclose(np.bincount(right, weights, minlength=5), 3 * counts / 100)
 
 
+class ReadingCalibrationTest(unittest.TestCase):
+    def test_graph_frequency_and_local_tilt_match_the_full_softmax_newton_step(self):
+        rng = np.random.default_rng(42)
+        n, v = 4096, 9
+        prior = rng.dirichlet(np.ones(v))
+        p = rng.dirichlet(2 * np.ones(v), size=6)
+        weights = np.eye(6)[rng.integers(6, size=n)]
+        direction = rng.normal(size=(n, 3)).astype(np.float32)
+        basis = rng.normal(size=(v, 3)).astype(np.float32)
+        head = dict(prior=prior, probability=p)
+        log_prior = np.broadcast_to(np.log(prior), (n, v))
+        x = np.stack([np.log(weights @ p) - log_prior, .4 * (direction @ basis.T), log_prior], axis=2)
+        def probabilities(scales):
+            out = np.exp(x @ scales)
+            return out / out.sum(1, keepdims=True)
+        truth = probabilities([.8, 1.25, .6])
+        y = (rng.random((n, 1)) > truth.cumsum(1)).sum(1)
+        forecast = probabilities(np.ones(3))
+        mu = np.einsum('nv,nvk->nk', forecast, x)
+        gradient = np.sum(mu - x[np.arange(n), y], axis=0)
+        residual = x - mu[:, None, :]
+        hessian = np.einsum('nv,nvi,nvj->ij', forecast, residual, residual)
+        expected = 1. - np.linalg.solve(hessian, gradient)
+        model = ConceptModel()
+        result = model._joint_reading_step(weights, head, direction, y, basis, .4, 1.)
+        np.testing.assert_allclose(result, expected, rtol=1e-5)
+        self.assertIsNone(model._joint_reading_step(weights, head, direction * 0, y, basis, .4, 1.))
+        # A balanced sample from the current reading should not change it.
+        y0 = (rng.random((n, 1)) > forecast.cumsum(1)).sum(1)
+        self.assertIsNone(model._joint_reading_step(weights, head, direction, y0, basis, .4, 1.))
+
+
 class TiledReadingTest(unittest.TestCase):
     def test_scoring_reuses_each_tile_across_contexts_including_the_global_normalizer(self):
         rng = np.random.default_rng(42)
@@ -192,8 +224,8 @@ class TiledReadingTest(unittest.TestCase):
             head['probability'] = model._prepare_reading(head)
         def route(data, head):
             return np.full((len(data[0]), k), 1. / k), data[0].astype(np.float32)
-        for beta in (0., 8.):
-            head['conditional'] = dict(beta=beta, basis=rng.normal(size=(v, 3)).astype(np.float32))
+        for beta, powers in ((0., None), (8., None), (8., (.85, 1.15))):
+            head['conditional'] = dict(beta=beta, basis=rng.normal(size=(v, 3)).astype(np.float32), powers=powers)
             with patch.object(model, '_conditional_route', side_effect=route), \
                     patch.object(model, '_route', side_effect=lambda _, data, w: (route(data, head)[0],)), \
                     patch.object(model, '_seen', side_effect=lambda data: (data,)), \
