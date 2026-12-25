@@ -1,7 +1,7 @@
 """Reproduce the streaming review benchmarks in separate Linux processes.
 
 Run with OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 and PYTHONPATH pointing at
-the checkout under test. Data are local files only. See acan/MODEL.md §7.
+the checkout under test. Data are local files only. Use --data for the corpus directory.
 """
 import argparse
 from collections import Counter
@@ -51,7 +51,46 @@ def pressure():
     print('Reviewed', n, 'observations. Remaining concepts', model.concepts)
 
 
-def language(path, characters=False, saturated=False):
+def long_prefix():
+    """Check that a large single document is read in bounded pieces."""
+    from acan.lm.tabular_lm import TabularNextTokenModel
+
+    rng = np.random.default_rng(42)
+    ids = rng.integers(1, 32000, size=300_001)
+    model = TabularNextTokenModel(32000, seed=42, memory_budget=1536 << 20)
+    enc = model._ensure_causal_encoder([ids])
+    n = largest = 0
+    for block, y in model._numeric_batches([ids], with_targets=True):
+        np.testing.assert_array_equal(y, ids[n + 1:n + len(y) + 1])
+        n += len(y)
+        largest = max(largest, len(y))
+    assert n == len(ids) - 1
+    np.testing.assert_array_equal(block[-1], enc.encode(ids, n - 1))
+    print('Rows', n, 'columns', enc.width, 'largest batch', largest)
+
+
+def reading():
+    """Exercise the large final reading including the semantic normalization."""
+    rng = np.random.default_rng(42)
+    n, k, v = 4_194_304, 2013, 32000
+    model = ConceptModel(memory_budget=1024 << 20)
+    counts = sparse.csr_matrix((np.ones(n, np.float32), (rng.integers(k, size=n), rng.integers(v, size=n))),
+                               shape=(k, v))
+    mass, distinct = model._count_mass_distinct(counts)
+    basis = rng.normal(size=(v, 128)).astype(np.float32)
+    head = dict(counts=counts, prior=np.full(v, 1. / v), mass=mass[:, None], distinct=distinct[:, None],
+                embeddings=basis, target_sum=counts @ basis, semantic_weight=.75, kappa=8.)
+    prob = model._prepare_reading(head)
+    weights = rng.dirichlet(np.ones(k), size=16)
+    predicted = model._mix_reading(weights, prob)
+    np.testing.assert_allclose(predicted.sum(1), 1., atol=1e-6)
+    cols = rng.integers(v, size=256)
+    np.testing.assert_allclose(predicted[:, cols], weights @ model._reading_columns(prob, cols),
+                               rtol=1e-5, atol=1e-9)
+    print('Events', n, 'shape', prob.shape, 'tile width', prob.width)
+
+
+def language(path, characters=False, saturated=False, extra=False):
     """Word-level WikiText-2 or character-level Tiny Shakespeare."""
     from acan.lm.tabular_lm import TabularNextTokenModel
 
@@ -68,6 +107,8 @@ def language(path, characters=False, saturated=False):
     else:
         size, rows = (4096, 1_200_000) if saturated else (32000, 450_000)
         train, tune, test = words('train', rows), words('valid', 4097), words('test', 8193)
+        if extra:
+            test = words('test', 24578)[8193:]
         vocab = {w: i + 2 for i, (w, _) in enumerate(Counter(train).most_common(size - 2))}
         width = 4096
         options = dict(max_concepts=32, refine_rows=4096) if saturated else {}
@@ -92,16 +133,22 @@ def language(path, characters=False, saturated=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['pressure', 'language', 'characters', 'saturated'])
+    parser.add_argument('case', choices=['pressure', 'language', 'characters', 'saturated',
+                                         'extra', 'prefix', 'reading'])
     parser.add_argument('--data', type=Path, default=Path('.'))
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
     start = time.monotonic()
     try:
-        if args.case == 'pressure':
+        if args.case == 'prefix':
+            long_prefix()
+        elif args.case == 'reading':
+            reading()
+        elif args.case == 'pressure':
             pressure()
         else:
-            language(args.data, characters=args.case == 'characters', saturated=args.case == 'saturated')
+            language(args.data, characters=args.case == 'characters', saturated=args.case == 'saturated',
+                     extra=args.case == 'extra')
     finally:
         print('Peak RSS MiB', resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
               'seconds', time.monotonic() - start)

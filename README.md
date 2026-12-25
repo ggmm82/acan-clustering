@@ -1,4 +1,4 @@
-# ACAN clustering (ACAN 13.2)
+# ACAN clustering (ACAN 13.3)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
@@ -7,9 +7,9 @@ testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
 e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
 OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 13.2)
+## Il modello unico (ACAN 13.3)
 
-Nel dominio tabulare e nel dominio generativo ACAN 13.2 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -21,44 +21,72 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.2 esegue **un solo algorit
   instradamento a blocchi in singola precisione con propagazione d'albero
   $\mathcal{O}(N)$, conteggi sparsi compressi (CSR) per vocabolari estesi e
   capacità di concetti, strati e operatori condizionali derivata automaticamente
-  dalla RAM disponibile (`tabular_max_concepts=0`, nessun tetto fisso);
+  dalla RAM disponibile (`tabular_max_concepts=0`, limite automatico);
 - lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
   combinata con un operatore condizionale lineare intra-concetto in forma chiusa
   empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$, che scala
   congiuntamente ai concetti del grafo conservando i momenti dei concetti non
   divisi.
 
-Per il testo il **codec causale testo-tabella** misura quanto le coppie di
-simboli superano le frequenze attese sotto indipendenza. La radice della devianza
-tiene conto anche del numero di osservazioni. Una SVD troncata produce le
-coordinate per rappresentare il simbolo corrente, quelli vicini e le medie
-pesate del prefisso. Il prossimo simbolo è il bersaglio della riga.
+### Dal testo al prossimo simbolo
 
-Lo stesso `ConceptModel` può proporre la divisione di una singola regione
-informativa. La accetta se migliora la lettura sulle righe di calibrazione.
-Quando il livello è pieno può unire due concetti fratelli e usare lo spazio
-liberato per dividere un altro concetto. L'intero scambio deve migliorare la
-previsione sulle righe di calibrazione. La fusione ordinaria continua a
-esaminare tutte le coppie a blocchi.
+Nei nuovi addestramenti il codec legge tutto il testo di apprendimento
+prima di fissare le coordinate. Conta ogni simbolo e campiona le posizioni
+lungo il corpus, conservando almeno un esempio per ogni simbolo osservato.
+La devianza misura quanto le associazioni superano quelle
+attese sotto indipendenza. La SVD ne ricava coordinate compatte.
+`ConceptModel` raggruppa questi profili senza bersagli. Per ogni simbolo
+il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
+parte del profilo che la media dei gruppi non spiega.
 
-In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
-agli operatori che leggono il contesto. La calibrazione finale confronta
-le correzioni su tutte le righe riservate, a blocchi di 256. La NLL live
-usa un campione più piccolo, uguale per tutte le alternative.
+Ogni riga combina queste coordinate con una traccia delle precedenti,
+i profili vicini e le medie del prefisso. Il grafo impara a prevedere la
+colonna mancante, il simbolo successivo. In generazione si aggiorna la
+stessa riga via via che il testo cresce. C'è un solo grafo predittivo.
+Le tabelle senza ordine continuano a usare i propri attributi.
 
-**Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
-originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
-la nuova codifica occorre avviare una nuova coda. I modelli completati
-continuano a usare i vettori salvati.
+### Quando il grafo cresce
 
-La documentazione matematica, informatica (incluse le modalità ottimali di
-esecuzione e dimensionamento hardware) e le verifiche sperimentali aggiornate ad
-ACAN 13.2 sono raccolte in un solo documento: [acan/MODEL.md](acan/MODEL.md)
-(visualizzato anche nelle schede Matematica e Informatica dell'interfaccia).
+Dentro ogni concetto il modello cerca differenze tra le righe che aiutino a
+distinguere gli esiti. Sottrae la separazione attesa per caso. Un gruppo
+molto eterogeneo può restare intero se gli attributi disponibili spiegano
+poco della sua variabilità.
+
+Durante la valutazione, il grafo corrente e la divisione proposta aggiornano
+centri, dispersioni e conteggi sugli stessi blocchi di apprendimento. I figli
+possono condividere più genitori in proporzione alle righe riconosciute in
+comune. Al limite di capacità il grafo può unire fratelli simili per liberare
+un posto. Una continuazione del ramo conserva un concetto già appreso.
+
+Il modello calibra insieme il peso dei genitori e quello dei concetti vicini.
+Usa le stesse probabilità per leggere i conteggi e correggerli in base al
+contesto. Se la proiezione comprime la tabella e la memoria lo consente,
+anche le direzioni complementari possono contribuire alla previsione.
+
+La scelta tra le strutture usa altre righe riservate. Si confrontano le
+probabilità assegnate all’esito corretto, incluse le correzioni locali. Il
+guadagno medio deve superare un errore standard delle differenze. Il numero
+di concetti misura la capacità del grafo. L’utilità di un nuovo livello
+dipende dall’informazione che aggiunge alla previsione.
+
+### Come leggere la NLL e riprendere una coda
+
+La curva durante l’addestramento misura la perdita di calibrazione. La
+validazione del checkpoint usa blocchi separati quando disponibili.
+Per confrontare code diverse servono lo stesso vocabolario, gli stessi
+prefissi e le stesse posizioni di valutazione. Una NLL più bassa indica
+una probabilità media geometrica maggiore per gli esiti osservati.
+
+Riprendere una coda conserva la sua codifica e le somme accumulate. Per
+applicare il procedimento fin dalla prima divisione si avvia una coda nuova.
+Il checkpoint completato conserva i parametri necessari a generare testo.
+
+La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
+Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 13.2 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+ACAN 13.3 è un motore algebrico **interamente su CPU** (algebra lineare densa e
 sparsa OpenBLAS/NumPy/SciPy, senza backpropagation né grafo autodiff): **una GPU
 non accelera il motore unificato**; le prestazioni e la capacità del modello
 dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM disponibile**.
@@ -105,11 +133,11 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 13.2
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 13.3
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
    scala, crescita morfogenetica multi-strato adattiva alla RAM, telemetria e
    aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` (formato v4 con conteggi sparsi CSR), pausa/ripresa continua
+   `.safetensors` con coordinate e conteggi sparsi CSR, pausa/ripresa continua
    con conservazione della curva NLL e generazione tramite cursore causale in
    memoria costante.
 
