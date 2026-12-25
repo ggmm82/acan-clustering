@@ -3297,11 +3297,28 @@ class ConceptModel:
             out += w[:, ids] @ self._live_head_rows(ids, head)
         return out
 
-    def _outcome_live_nll(self, data, values, grid=(2., 8.), build_head=True):
-        """The NLL of the outcome on the held out rows, aligned with semantic base and conditional operator.
+    @staticmethod
+    def _review_indices(indices, large):
+        """Keep calibration and judgment disjoint, including with missing outcomes."""
+        n = len(indices)
+        size = min(2048 if large else 512, max(8, n // 2))
+        fit = indices[np.linspace(0, n - 1, size, dtype=np.int64)]
+        return fit, np.setdiff1d(indices, fit, assume_unique=True)
 
-        Select the held-out rows once, before routing. All alternatives must
-        predict the same events, including the unmodified categorical reading.
+    def _graph_batches(self, data, values, indices):
+        """Only need routed leaves and observed columns for the graph calibration."""
+        weights = self._weights(0.)
+        for start in range(0, len(indices), 512):
+            rows = indices[start:start + 512]
+            view = self._seen(self._rows_at(data, rows))[0]
+            yield self._route(self.statistics, view, weights)[0], values[rows]
+
+    def _outcome_live_nll(self, data, values, grid=(2., 8.), build_head=True, *, review_sample=False):
+        """Fit graph pooling on a broad sample, then score one fixed subset.
+
+        Counts only require the observed categories. The semantic and local
+        normalizers require the entire vocabulary and stay bounded to 512
+        events. A review supplies its preselected calibration rows directly.
         """
         self._live_head = None
         out = getattr(self, 'outcome', None)
@@ -3318,7 +3335,12 @@ class ConceptModel:
             return None
         is_large = int(out['categories']) > 256
         idx = np.flatnonzero(known)
+        graph_batches = None
         if is_large and len(idx) > 512:
+            if review_sample or len(idx) > 1024:
+                if not review_sample:
+                    idx, _ = self._review_indices(idx, large=True)
+                graph_batches = self._graph_batches(data, values, idx)
             idx = idx[np.linspace(0, len(idx) - 1, 512, dtype=np.int64)]
         y = values[idx]
         data = self._rows_at(data, idx)
@@ -3351,7 +3373,9 @@ class ConceptModel:
         sem_won = False
 
         if counts:
-            best_kappa, power = self._calibrate_graph(lv_stats, prior, [(memberships[-1], y)], eval_grid)
+            if graph_batches is None:
+                graph_batches = [(memberships[-1], y)]
+            best_kappa, power = self._calibrate_graph(lv_stats, prior, graph_batches, eval_grid)
             m_work_sub = self._reading_weights(memberships[-1], power)
             # Apply the same row-wise pruning and normalization to every
             # full-vocabulary score and to live prediction.
@@ -3460,14 +3484,13 @@ class ConceptModel:
         # Compare normalized predictions of the same events, after all
         # conditional corrections. Reuse the selected reading for progress.
         indices = np.flatnonzero(known)
-        n_fit = min(512, max(8, len(indices) // 2))
-        fit = indices[np.linspace(0, len(indices) - 1, n_fit, dtype=np.int64)]
-        judge = np.setdiff1d(indices, fit, assume_unique=True)
+        large = int(out['categories']) > 256
+        fit, judge = self._review_indices(indices, large)
         calibration = self._rows_at(data, fit)
-        reuse = int(out['categories']) > 256 and len(fit) == 512
+        reuse = large and len(fit) >= 512
 
         def evaluate(graph):
-            live = graph._outcome_live_nll(calibration, values[fit])
+            live = graph._outcome_live_nll(calibration, values[fit], review_sample=True)
             head = graph._live_head
             if not (reuse and build_head):
                 graph._live_head = None

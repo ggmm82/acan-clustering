@@ -59,6 +59,30 @@ class StreamingReviewTests(unittest.TestCase):
         targets[np.setdiff1d(np.arange(len(held)), idx)] = 101
         self.assertAlmostEqual(live, m._outcome_live_nll(m.encoder.transform(held), targets), places=6)
 
+    def test_graph_calibration_uses_more_rows_without_touching_judgment_targets(self):
+        rng = np.random.default_rng(42)
+        m = ConceptModel(max_concepts=8, covariance=False, refine_rows=100)
+        x = rng.normal(size=(800, 3))
+        y = rng.integers(0, 300, size=len(x))
+        m.fit_chunks(lambda skip=0: iter([(x[skip:], y[skip:])]), outcome=300,
+                     calibration=x[:100], calibration_outcome=y[:100])
+        held = m.encoder.transform(rng.normal(size=(4110, 3)))
+        values = rng.integers(0, 300, size=4110)
+        values[::300] = -1
+        fit, judge = m._review_indices(np.flatnonzero(values >= 0), large=True)
+        self.assertEqual((len(fit), len(judge)), (2048, 2048))
+        self.assertFalse(np.intersect1d(fit, judge).size)
+        batches = list(m._graph_batches(held, values, fit))
+        self.assertEqual([len(t) for t, _ in batches], [512] * 4)
+        np.testing.assert_array_equal(np.concatenate([v for _, v in batches]), values[fit])
+        with patch.object(m, '_live_mixture', wraps=m._live_mixture) as mixture:
+            live = m._outcome_live_nll(held, values)
+        self.assertEqual(len(mixture.call_args.args[0]), 512)
+        values[judge] = 0
+        self.assertAlmostEqual(live, m._outcome_live_nll(held, values), places=6)
+        restricted = m._rows_at(held, fit)
+        self.assertAlmostEqual(live, m._outcome_live_nll(restricted, values[fit], review_sample=True), places=6)
+
     def test_live_pruning_is_row_local(self):
         t = np.eye(100)
         t[0] = 0.01
@@ -205,7 +229,7 @@ class StreamingReviewTests(unittest.TestCase):
         wrong[:300] = 1 - wrong[:300]
         # Keep all calibration targets identical. Only independent rows
         # can distinguish these two decisions.
-        fit = np.linspace(0, len(yc) - 1, 512, dtype=int)
+        fit, _ = m._review_indices(np.arange(len(yc)), large=True)
         wrong[fit] = yc[fit]
         self.assertFalse(m._outcome_review(m.encoder.transform(xc), wrong))
         self.assertEqual(len(m.levels), 1)
