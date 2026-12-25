@@ -5,6 +5,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy import sparse
 
+from acan.core import innovation
 from acan.core.concepts import ConceptModel, Encoder
 from acan.lm.tabular_lm import TabularNextTokenModel
 from acan.lm.tabular_text import CausalTabularTextEncoder
@@ -198,12 +199,57 @@ class ReadingCalibrationTest(unittest.TestCase):
         hessian = np.einsum('nv,nvi,nvj->ij', forecast, residual, residual)
         expected = 1. - np.linalg.solve(hessian, gradient)
         model = ConceptModel()
-        result = model._joint_reading_step(weights, head, direction, y, basis, .4, 1.)
+        result, loss = model._joint_reading_step(weights, head, direction, y, basis, .4, 1.)
         np.testing.assert_allclose(result, expected, rtol=1e-5)
+        self.assertAlmostEqual(loss, -np.log(probabilities(result)[np.arange(n), y]).mean(), places=6)
         self.assertIsNone(model._joint_reading_step(weights, head, direction * 0, y, basis, .4, 1.))
         # A balanced sample from the current reading should not change it.
         y0 = (rng.random((n, 1)) > forecast.cumsum(1)).sum(1)
         self.assertIsNone(model._joint_reading_step(weights, head, direction, y0, basis, .4, 1.))
+
+
+    def test_complement_is_uncorrelated_with_the_projection_and_adds_over_chunks(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(4096, 9)).astype(np.float32)
+        x[:, 2] += x[:, 0]
+        b = np.eye(9, 2)
+        y = (x[:, 5] > 0).astype(int)
+        self.assertIsNone(innovation.allocate(b, 10**6, 1024))
+        stats = innovation.allocate(b, 3, 1 << 20)
+        for sl in (slice(0, 513), slice(513, 3333), slice(3333, None)):
+            innovation.accumulate(stats, x[sl], y[sl])
+        np.testing.assert_array_equal(stats['count'], np.bincount(y, minlength=3))
+        np.testing.assert_allclose(stats['gram'], x.T @ x, atol=.003)
+        fitted = innovation.factor(stats, b)
+        cov = np.cov(x.T, bias=True)
+        h = cov + np.trace(cov) / 9 * np.sqrt(9 / len(y)) * np.eye(9)
+        f = fitted['transform']
+        np.testing.assert_allclose(f.T @ h @ b, 0., atol=1e-5)
+        np.testing.assert_allclose(f.T @ h @ f, np.eye(7), atol=1e-5)
+        rows = innovation.coordinates(x, fitted)
+        scores = rows @ fitted['basis'].T
+        np.testing.assert_array_equal(scores[:, 2], 0.)
+        self.assertLessEqual(np.abs(scores).max(), 1.)
+        self.assertGreater((scores.argmax(1) == y).mean(), .94)
+        self.assertIsNone(innovation.factor(innovation.allocate(b, 3, 1 << 20), b))
+
+    def test_the_complement_must_improve_the_calibrated_reading(self):
+        rng = np.random.default_rng(17)
+        n, v = 4096, 6
+        weights = rng.dirichlet(np.ones(5), size=n)
+        p = rng.dirichlet(np.ones(v), size=5)
+        local = rng.normal(size=(n, 2)).astype('f')
+        basis = rng.normal(size=(v, 2)).astype('f')
+        z = rng.normal(size=(n, 1)).astype('f')
+        code = np.linspace(-1, 1, v, dtype='f')[:, None]
+        pred = np.log(weights @ p) + .2 * (local @ basis.T)
+        head = dict(probability=p, prior=rng.dirichlet(np.ones(v)))
+        for sign in [1, -1]:
+            truth = np.exp(pred + sign * .65 * (z @ code.T))
+            truth /= truth.sum(1, keepdims=True)
+            y = (rng.random((n, 1)) > truth.cumsum(1)).sum(1)
+            step = ConceptModel()._joint_reading_step(weights, head, local, y, basis, .2, 1., extra=(z, code))
+            self.assertEqual(step is not None and len(step[0]) == 4, sign > 0)
 
 
 class TiledReadingTest(unittest.TestCase):

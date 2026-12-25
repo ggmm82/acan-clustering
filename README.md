@@ -52,6 +52,17 @@ liberato per dividere un altro concetto. L'intero scambio deve migliorare la
 previsione sulle righe di calibrazione. La fusione ordinaria continua a
 esaminare tutte le coppie a blocchi.
 
+Quando nasce un livello, il modello misura su quali righe coincidono i
+concetti vecchi e quelli nuovi. Ogni figlio può avere più genitori in
+proporzione alle osservazioni condivise. Il grafo interattivo distingue
+le diramazioni dalle continuazioni di un ramo.
+
+La proiezione iniziale può perdere differenze che diventano utili più
+avanti. Se la tabella numerica viene compressa e il budget lo consente,
+il modello accumula anche le somme per categoria e le correlazioni fra
+le colonne originali. Le direzioni complementari entrano nella stessa
+probabilità solo se migliorano la previsione su righe riservate.
+
 In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
 agli operatori che leggono il contesto. La calibrazione finale confronta
 le correzioni su un massimo di 4.096 righe, a blocchi di 256. Nella coda
@@ -64,14 +75,17 @@ del checkpoint.
 **Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
 originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
 la nuova codifica occorre avviare una nuova coda. I modelli completati
-continuano a usare i vettori salvati. Il lettore apre i formati v4, v5 e v6.
+continuano a usare i vettori salvati. Il lettore apre i formati da v4 a v7.
 Quando la calibrazione congiunta migliora la previsione oltre la soglia
-statistica, i suoi pesi vengono salvati in v6. Aggiornare anche il server
+statistica, i suoi pesi vengono salvati in v6 oppure in v7 se sono state
+selezionate anche le coordinate complementari. Le vecchie code già oltre
+il prefisso iniziale non hanno le somme necessarie per ricostruirle.
+Per apprenderle dall’inizio serve una coda nuova. Aggiornare anche il server
 di destinazione prima di trasferire il modello.
 
 **Risultati locali.** Su WikiText-2 con 32.000 voci e 450.000 parole
-di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8962.
-Sulle 16.384 posizioni successive scende da 5,9029 a 5,8750.
+di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8357.
+Sulle 16.384 posizioni successive scende da 5,9029 a 5,8396.
 Su Letter l'accuratezza resta al 97,75%. [Protocollo, prove di memoria
 e risultati](acan/MODEL.md#75--verifica-di-acan-133).
 

@@ -24,7 +24,8 @@ from .tabular_text import (
 STAT_KEYS = ('C', 'Cm', 'U', 'Q', 'PV', 'PP', 'PG')
 PREVIOUS_FORMAT = 'acan-unified-tabular-concept-model/v4'
 COORDINATE_FORMAT = 'acan-unified-tabular-concept-model/v5'
-CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v6'
+CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
+CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
 
 
 def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
@@ -412,6 +413,9 @@ class TabularNextTokenModel:
                 else:
                     lv_p += int(np.asarray(c_lv).size)
                     lv_b += int(np.asarray(c_lv).nbytes)
+            for array in (out_m.get('innovation') or {}).values():
+                lv_b += array.nbytes
+                lv_p += array.size
             cond_m = out_m.get('cond')
             if cond_m is not None:
                 c_p = int(cond_m['k']) * int(cond_m['d']) * int(cond_m['L'])
@@ -636,6 +640,8 @@ class TabularNextTokenModel:
         if cond is not None and cond.get('W') is not None:
             head_params += int(np.asarray(cond['W']).size)
             cond_concepts = int(np.asarray(cond['W']).shape[0])
+            if cond.get('innovation') is not None:
+                head_params += sum(cond['innovation'][k].size for k in ('mean', 'transform', 'basis')) + 1
         elif self.model is not None and isinstance(getattr(self.model, 'outcome', None), dict):
             live_cond = self.model.outcome.get('cond')
             if live_cond is not None:
@@ -735,63 +741,84 @@ class TabularNextTokenModel:
         follows = [self._decode_token_label(int(i), decode) for i in fol_ids]
         return enters, follows
 
+    @staticmethod
+    def _graph_sample(levels, limit):
+        """Trace the displayed children back through their actual parents.
+
+        A one-to-one continuation is a valid path, but must not crowd every
+        split out of the picture. The dominant parent always has a place.
+        """
+        selected, carried, required, secondary = {}, {}, set(), {}
+        for li in reversed(range(len(levels))):
+            level = levels[li]
+            mass = np.asarray(level['mass'])
+            links = level.get('parents')
+            unchanged = np.zeros(len(mass), dtype=bool)
+            if li and links is not None:
+                dominant = links.argmax(axis=0)
+                siblings = np.bincount(dominant, minlength=links.shape[0])
+                unchanged = (siblings[dominant] == 1) & (links[dominant, np.arange(len(mass))] == 1.)
+            carried[li] = unchanged
+            # Fill gaps with the strongest secondary paths, then actual
+            # refinements by mass. Never synthesize an edge for the display.
+            ranked = sorted(range(len(mass)), key=lambda k: (
+                k not in required, -secondary.get(k, 0.), bool(unchanged[k]), -mass[k], k))
+            chosen = selected[li] = ranked[:limit]
+            required, secondary = set(), {}
+            if li and links is not None:
+                for k in chosen:
+                    required.add(int(dominant[k]))
+                    column = links[:, k]
+                    for parent in np.flatnonzero(column > 0):
+                        if parent != dominant[k]:
+                            secondary[parent] = secondary.get(parent, 0.) + mass[k] * column[parent]
+        return selected, carried
+
     def graph(self, top=64, decode=None):
-        """The inspectable multi-level graph of ``ConceptModel.levels``: nodes, hesitation and parent edges."""
+        """A connected sample of the actual concept graph, including inherited paths."""
         lvs = list(getattr(self.model, 'levels', None) or ())
         if not lvs or self.causal_encoder is None:
             return {}
-        if hasattr(self.model, '_flush_outcome_counts'):
-            self.model._flush_outcome_counts()
-        n_layers = len(lvs)
-        per_layer = max(6, min(16, max(int(top) // max(n_layers, 1), 6)))
-        nodes, edges, selected = [], [], {}
-        last_layer = int(lvs[-1].get('depth', n_layers))
+        self.model._flush_outcome_counts()
+        per_layer = max(6, min(8, int(top) // len(lvs)))
+        chosen, carried = self._graph_sample(lvs, per_layer)
+        nodes, edges = [], []
         for li, lv in enumerate(lvs):
-            layer = int(lv.get('depth', li + 1))
-            masses = np.asarray(lv.get('mass', ()), dtype=np.float64)
-            if not len(masses):
-                continue
-            chosen = np.argsort(-masses)[:min(per_layer, len(masses))]
-            selected[layer] = {int(k) for k in chosen}
-            role = 'concetto generale' if layer == 1 else f'concetto del livello {layer}'
-            for k in chosen:
-                enters, follows = self._concept_token_labels(li, int(k), decode)
+            layer = li + 1
+            masses = np.asarray(lv['mass'], dtype=np.float64)
+            parents = lv.get('parents')
+            for k in chosen[li]:
+                enters, follows = self._concept_token_labels(li, k, decode)
+                role = 'concetto generale' if layer == 1 else f'concetto del livello {layer}'
+                count, displayed = 0, 0.
+                if li and parents is not None:
+                    col = parents[:, k]
+                    count = int(np.count_nonzero(col > 0.))
+                    if carried[li][k]:
+                        role = 'continuità del ramo'
+                    visible = sorted(chosen[li-1], key=lambda j: -col[j])
+                    for j in visible[:4]:
+                        share = float(col[j])
+                        if share <= 0.:
+                            break
+                        displayed += share
+                        lift = share / max(float(lvs[li-1]['mass'][j]), 1e-12)
+                        edges.append(dict(source=f'L{li}_C{j}', target=f'L{layer}_C{k}',
+                                          weight=float(share * masses[k]), parent_share=share,
+                                          lift=lift, kind='porta a', continuation=bool(carried[li][k])))
                 nodes.append(dict(
-                    id=f'L{layer}_C{int(k)}', group=1, layer=layer, concept=int(k),
-                    mass=float(masses[int(k)]), role=role, enters=enters, follows=follows,
+                    id=f'L{layer}_C{k}', group=1, layer=layer, concept=k,
+                    mass=float(masses[k]), role=role, enters=enters, follows=follows,
+                    parent_count=count, displayed_share=displayed,
                     examples=enters[:2] + follows[:2], heads=1,
                 ))
-            if layer == last_layer:
+            if layer == len(lvs):
                 for a, b, w in (getattr(self.model, 'edges', None) or ()):
                     a, b = int(a), int(b)
-                    if a in selected[layer] and b in selected[layer] and a != b and float(w) > 1e-3:
+                    if a in chosen[li] and b in chosen[li] and a != b and float(w) > 1e-3:
                         edges.append(dict(source=f'L{layer}_C{a}', target=f'L{layer}_C{b}',
                                           weight=float(w), kind='legge'))
-            parents = lv.get('parents')
-            if layer > 1 and parents is not None and (layer - 1) in selected:
-                p_mat = np.asarray(parents, dtype=np.float64)
-                parent_masses = np.asarray(lvs[li - 1]['mass'], dtype=np.float64)
-                for c_int in selected[layer]:
-                    col = p_mat[:, c_int]
-                    added = 0
-                    for p_idx in np.argsort(-col):
-                        p_int = int(p_idx)
-                        if p_int not in selected[layer - 1]:
-                            continue
-                        share = float(col[p_int])
-                        if share < 0.06 and added >= 1:
-                            break
-                        if share <= 1e-3:
-                            break
-                        lift = share / max(float(parent_masses[p_int]), 1e-6)
-                        edges.append(dict(
-                            source=f'L{layer - 1}_C{p_int}', target=f'L{layer}_C{c_int}',
-                            weight=float(share * masses[c_int]), parent_share=share, lift=float(lift), kind='porta a',
-                        ))
-                        added += 1
-                        if added >= 4:
-                            break
-        total = int(sum(int(lv.get('concepts', 0)) for lv in lvs))
+        total = sum(len(lv['mass']) for lv in lvs)
         return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total)
 
     def explain(self, prompt_ids, produced_ids, decode):
@@ -844,7 +871,7 @@ class TabularNextTokenModel:
             ))
         return dict(words=words, prompt_length=len(prompt_list), steps=steps, names=names)
 
-    # ---- persistence (v6 with calibrated powers, v4/v5 compatible) ---------------------------
+    # ---- persistence (v7 with complementary coordinates, v4-v6 compatible) ---------------------------
     @staticmethod
     def _pack_counts(tensors, prefix, mat):
         if ConceptModel._is_sparse_counts(mat):
@@ -935,7 +962,13 @@ class TabularNextTokenModel:
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             # Old readers must not silently drop part of the prediction law.
             if cond.get('powers') is not None:
+                meta['format'] = CALIBRATED_FORMAT
+            residual = cond.get('innovation')
+            if residual is not None:
                 meta['format'] = CHECKPOINT_FORMAT
+                meta['innovation_strength'] = float(residual['strength'])
+                for key in ('mean', 'transform', 'basis'):
+                    tensors['head.innovation.' + key] = np.ascontiguousarray(residual[key], np.float32)
             meta['conditional'] = dict(level=int(cond['level']), lam=float(cond.get('lam', 0.)),
                                        beta=float(cond['beta']), transport=bool(cond.get('transport', False)),
                                        powers=cond.get('powers'))
@@ -991,10 +1024,12 @@ class TabularNextTokenModel:
             raise ValueError('Checkpoint senza metadati del modello tabellare.')
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         fmt = meta.get('format')
-        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CHECKPOINT_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati v4, v5 e v6.')
+        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v7.')
         powers = (meta.get('conditional') or {}).get('powers')
-        if fmt == CHECKPOINT_FORMAT:
+        if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
+            raise ValueError('Componente residua incoerente con la versione del checkpoint.')
+        if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
             if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
                     or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
                 raise ValueError('Pesi di calibrazione del checkpoint non validi.')
@@ -1112,6 +1147,19 @@ class TabularNextTokenModel:
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
                 transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
+            if fmt == CHECKPOINT_FORMAT:
+                strength = meta['innovation_strength']
+                if (b_proj is None or not isinstance(strength, (int, float))
+                        or not math.isfinite(strength) or strength <= 0):
+                    raise ValueError('Peso della componente residua non valido.')
+                d, r = b_proj.shape
+                residual = dict(strength=strength)
+                for key, shape in [('mean', (d,)), ('transform', (d, d-r)), ('basis', (obj.vocabulary, d-r))]:
+                    arr = tensors.get('head.innovation.' + key)
+                    if arr is None or arr.shape != shape or not np.isfinite(arr).all():
+                        raise ValueError('Coordinate residue del checkpoint non valide.')
+                    residual[key] = arr.astype(np.float32, copy=False)
+                head['conditional']['innovation'] = residual
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):

@@ -180,6 +180,45 @@ class StreamingReviewTests(unittest.TestCase):
         np.testing.assert_array_equal(cand['counts'][i], counts[i] + counts[j])
         np.testing.assert_array_equal(cand['counts'][[0, j]], 0.)
 
+    def test_parent_shares_follow_training_overlap_across_batches_only(self):
+        cand = dict(parents=np.array([[1., 1., 0.], [0., 0., 1.]]))
+        m = ConceptModel()
+        m._observe_parents(cand, np.array([0, 0, 1]), np.array([0, 1, 0]))
+        m._observe_parents(cand, np.array([1, 0, 1]), np.array([0, 1, 0]))
+        links = m._measured_parents(cand)
+        np.testing.assert_array_equal(links, [[.25, 1., 0.], [.75, 0., 1.]])
+        np.testing.assert_array_equal(links, m._measured_parents(cand))
+        m._observe_parents(cand, np.array([0, 0]), np.array([0, 0]))
+        np.testing.assert_array_equal(m._measured_parents(cand), [[.5, 1., 0.], [.5, 0., 1.]])
+        self.assertIsNone(m._hard_parent_index(links))
+        # A sparse fractional link must produce the same mixture as the full matrix.
+        matrix = np.eye(128)
+        matrix[:2, :3] = links
+        matrix[2, 2] = 0.
+        values = np.arange(128 * 7).reshape(128, 7).astype(float)
+        np.testing.assert_allclose(m._apply_parents(matrix, values, np.float32), matrix.T @ values)
+
+    def test_incremental_parent_estimates_use_actual_routes_not_the_split_seed(self):
+        m = ConceptModel(covariance=False)
+        x = np.arange(12, dtype=float)[:, None]
+        m.encoder = Encoder().fit_chunks([x])
+        m.labels, m.above, m.cross = [], None, None
+        data = m.encoder.transform(x)
+        m._roots(data)
+        parent = np.repeat([0, 1], 6)
+        child = np.repeat([0, 1, 2], 4)
+        m.statistics = m._hard_statistics(parent, 2, data)
+        m.levels = [dict(statistics=m.statistics, mass=np.full(2, .5))]
+        m.outcome = dict(counts=[np.zeros((2, 2))], categories=2)
+        stats = m._hard_statistics(child, 3, data)
+        cand = dict(online=True, k=3, statistics=stats, total=0, counts=np.zeros((3, 2)),
+                    table={k: np.zeros_like(v) for k, v in stats.items()},
+                    parents=np.eye(2)[:, [0, 0, 1]])
+        m.candidates = [cand]
+        m._add_outcome(data, np.zeros(len(x), int), identity=False)
+        np.testing.assert_allclose(m._measured_parents(cand), [[1., .5, 0.], [0., .5, 1.]])
+        self.assertEqual(cand['overlap'].sum(), len(x))
+
     def test_fractional_ancestry_preserves_the_calibrated_posterior(self):
         m = ConceptModel()
         a = np.array([[.25, 0., 1.], [.75, 1., 0.]])
@@ -230,6 +269,23 @@ class StreamingReviewTests(unittest.TestCase):
         np.testing.assert_array_equal(score[:2], 0.)
         self.assertGreater(score[-1], 0.)
         np.testing.assert_allclose(_positive_deviance(9 * observed, 9 * expected), 3 * score)
+
+    def test_live_multiple_parents_have_one_denominator_across_vocabulary_tiles(self):
+        rng = np.random.default_rng(42)
+        m = ConceptModel()
+        v, k = 59, 11
+        parents = rng.dirichlet(np.ones(6), size=k).T
+        m.levels = [dict(), dict(parents=parents)]
+        counts = [sparse.csr_matrix(rng.poisson(.5, (n, v)).astype('f')) for n in (6, k)]
+        stats = [(c, *m._count_mass_distinct(c)) for c in counts]
+        head = dict(prior=rng.dirichlet(np.ones(v)).astype('f'), kappa=2., parents=[None, parents],
+                    lv_stats=stats, sem_basis=rng.normal(size=(v, 3)).astype('f'), cache={})
+        weights = m._live_weights(np.eye(k))
+        expected = m._live_mixture(weights, head)
+        with patch.object(m, '_tile_width', return_value=7):
+            tiled = m._live_mixture(weights, head)
+        np.testing.assert_allclose(tiled, expected, rtol=2e-5, atol=1e-7)
+        np.testing.assert_allclose(tiled.sum(1), 1., atol=1e-6)
 
     def test_many_active_leaves_are_mixed_in_bounded_blocks(self):
         rng = np.random.default_rng(42)

@@ -75,6 +75,7 @@ class TabularNextTokenTest(unittest.TestCase):
         model = self.fitted()
         conditional = model.model.observed_targets['y']['conditional']
         conditional['powers'] = (.85, 1.15)
+        conditional.pop('innovation', None)
         doc = self.corpus(np.random.default_rng(42), docs=1)[0]
         expected = model.logp(doc)
         with tempfile.TemporaryDirectory() as folder:
@@ -83,10 +84,37 @@ class TabularNextTokenTest(unittest.TestCase):
             loaded = TabularNextTokenModel.load(path)
             self.assertEqual(list(loaded.model.observed_targets['y']['conditional']['powers']), [.85, 1.15])
             np.testing.assert_allclose(loaded.logp(doc), expected, atol=1e-5)
+            from acan.core import innovation
+            moments = model.model.outcome['innovation']
+            self.assertEqual(moments['count'].sum(), model.model.rows)
+            residual = innovation.factor(moments, conditional['B'])
+            conditional['innovation'] = dict(residual, strength=3.)
+            actual = model.logp(doc)
+            self.assertGreater(np.max(np.abs(actual - expected)), 1e-4)
+            model.save(path)
+            loaded = TabularNextTokenModel.load(path)
+            np.testing.assert_allclose(loaded.logp(doc), actual, atol=1e-5)
+            prompt = doc[:20]
+            next_p = loaded.cursor(list(prompt)).distribution()
+            self.assertAlmostEqual(float(np.log(next_p[doc[20]])), actual[19], places=5)
+            conditional['innovation']['strength'] = -1.
+            model.save(path)
+            with self.assertRaisesRegex(ValueError, 'residua'):
+                TabularNextTokenModel.load(path)
+            conditional.pop('innovation')
             conditional['powers'] = (0., 1.)
             model.save(path)
             with self.assertRaisesRegex(ValueError, 'Pesi di calibrazione'):
                 TabularNextTokenModel.load(path)
+
+    def test_graph_sample_keeps_primary_parents_and_distinguishes_continuations(self):
+        # The heaviest concept is unchanged. The smaller sibling pair is a real split.
+        links = np.array([[1., 0., 0., 0.], [0., 0., .25, 0.], [0., 1., .75, 1.]])
+        levels = [dict(mass=np.array([.7, .2, .1])), dict(mass=np.array([.7, .1, .15, .05]), parents=links)]
+        selected, carried = TabularNextTokenModel._graph_sample(levels, 2)
+        self.assertEqual(selected[1], [2, 1])
+        self.assertEqual(set(selected[0]), {1, 2})
+        np.testing.assert_array_equal(carried[1], [True, False, False, False])
 
     def test_graph_and_explain_show_the_concept_level(self):
         model = self.fitted()

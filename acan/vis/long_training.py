@@ -989,12 +989,9 @@ MAX_GRAPH_CONCEPTS_PER_LEVEL = 8
 
 
 def _level_label(layer, total):
-    # Level 1 reads multi-scale token context; each deeper level reads the standardized residual of the level above.
-    if total <= 1:
-        return f'Strato {layer} · legge i token'
     if layer == 1:
-        return 'Strato 1 · legge i token'
-    return f'Strato {layer} · legge lo scarto dello strato {layer - 1}'
+        return 'Livello 1 · generale'
+    return f'Livello {layer}' + (' · foglie' if layer == total else '')
 
 
 def _short_word(words):
@@ -1011,7 +1008,8 @@ def _concept_name(n):
 
 def _node_badge(n, show_head=False):
     prefix = f"V{n['group']}·C{n['concept']}" if show_head else f"C{n['concept']}"
-    return f"{prefix} ({n['mass']:.0%})<br>{_short_word(n.get('enters'))} → {_short_word(n.get('follows'))}"
+    mass = f"{n['mass']:.2%}" if n['mass'] < .01 else f"{n['mass']:.1%}"
+    return f"{prefix} ({mass})<br>{_short_word(n.get('enters'))} → {_short_word(n.get('follows'))}"
 
 
 def network_graph_view(graph):
@@ -1029,12 +1027,11 @@ def network_graph_view(graph):
     ], className='align-items-center mb-1') if len(heads) > 1 else
         html.Div(dbc.RadioItems(id='lm-network-head', options=[dict(label='Vista 1', value=default_head)],
                                 value=default_head, style={'display': 'none'})))
-    note = html.P("Dall'alto verso il basso, gli strati nell'ordine in cui il modello li attraversa: il primo legge il contesto "
-                  "multi-scala dei token, ogni strato successivo legge lo scarto standardizzato non spiegato dallo strato precedente. "
-                  "Quanti concetti ha ogni strato e quanti livelli residui servono emerge automaticamente dai dati quando la NLL "
-                  "fuori campione migliora oltre un errore standard. Ogni nodo indica «contesto riconosciuto → token predetto» e la sua quota di massa. "
-                  "Le linee blu legano un concetto ai concetti dello strato successivo in cui cadono le stesse posizioni (anche da più genitori); "
-                  "le linee tratteggiate indicano affinità contestuale nello stesso strato. Clicca su un nodo per ispezionarne i legami.",
+    note = html.P(f"Sono visibili {len(graph['nodes'])} nodi su {graph.get('total', len(graph['nodes']))}. "
+                  "Il campione segue i rami dal generale al particolare. Le linee blu collegano i livelli. "
+                  "Il grigio indica un solo figlio principale con un unico padre. "
+                  "Due nodi possono avere le stesse parole più frequenti e distribuzioni diverse. "
+                  "Seleziona un nodo per vedere i legami e la quota dei genitori rappresentata.",
                   className='small text-muted mt-1')
     return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
                      selector,
@@ -1116,14 +1113,15 @@ def network_graph_figure(graph, selected=None, head=1):
         inside = e['kind'] == 'legge'
         xs = [x0, (x0 + x1) / 2., x1]
         ys = [y0, y0 - .22, y1] if inside else [y0, (y0 + y1) / 2., y1]
-        rel = 'legge nel contesto' if inside else 'specializza in'
+        rel = 'legge nel contesto' if inside else ('continuità' if e.get('continuation') else 'specializza in')
         pshare = f" · quota padre {e['parent_share']:.0%}" if not inside and 'parent_share' in e else ''
         strength = e.get('parent_share', e['weight']) if not inside else e['weight']
         figure.add_scatter(x=xs, y=ys, mode='lines', showlegend=False, hoverinfo='text',
                            hovertext=f"{e['source']} → {e['target']} ({rel}) · peso {e['weight']:.2f}{pshare}",
                            line=dict(width=1.3 + 4. * min(float(strength), 1.),
                                      dash='dot' if inside else 'solid',
-                                     color='rgba(217,72,15,.65)' if inside else 'rgba(44,111,187,.52)'))
+                                     color=('rgba(217,72,15,.65)' if inside else
+                                            '#adb5bd' if e.get('continuation') else 'rgba(44,111,187,.52)')))
 
     faded = lambda n: near is not None and n['id'] not in near
     level_palette = {1: '#1c7ed6', total_layers: '#0ca678'}
@@ -1193,15 +1191,17 @@ def network_graph_info(graph, selected):
                            else f"{e['weight']:.2f}")
     rows = [html.Tr([html.Td(in_label(e)), html.Td(f"{e['source']} · {_concept_name(by[e['source']])}"), html.Td(in_metric(e))])
             for e in into if e['source'] in by] + \
-           [html.Tr([html.Td(out_label(e)), html.Td(f"{e['target']} · {_concept_name(by[e['target']])}"), html.Td(f"{e['weight']:.2f}")])
+           [html.Tr([html.Td(out_label(e)), html.Td(f"{e['target']} · {_concept_name(by[e['target']])}"), html.Td(f"{e['weight']:.3%}")])
             for e in out if e['target'] in by]
     role_title = n.get('role', 'concetto').capitalize()
-    return html.Div([html.P([html.B(f"{role_title} {n['id']}"),
+    coverage = (f" · {n['parent_count']} genitori, quota visibile {n['displayed_share']:.1%}"
+                if n.get('parent_count') else '')
+    return html.Div([html.P([html.B(f"{role_title} {n['id']}"), coverage,
                              f" (livello {n['layer']}, punto di vista {n['group']}, {n['mass']:.1%} della vista) · "
                              f"contesto riconosciuto: {', '.join(n['enters'])} · token predetti: {', '.join(n['follows'])}"],
                             className='small mb-1'),
                      dbc.Table(html.Tbody(rows), size='sm', bordered=True, className='small') if rows else
-                     html.P('Nessun arco significativo sopra la media uniforme.', className='small text-muted')])
+                     html.P('Nessun altro collegamento nel campione visibile.', className='small text-muted')])
 
 
 def footprint_view(item):
