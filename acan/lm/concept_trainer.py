@@ -52,30 +52,31 @@ def judged_pieces(blocks, limit, disjoint=False):
     return pieces[0::2], pieces[1::2] or pieces[0::2]
 
 
-def decision_text(blocks, limit, max_blocks=128, eos=None):
-    """Representative validation text excluding the blocks that measure the reported error."""
-    indices = blocks.evaluation_indices('validation', 2 * limit)
-    if len(indices) < 2:
-        return None
-    measured = set(indices[1::2])
-    candidates = [index for index in range(blocks.counts['validation']) if index not in measured]
-    cap = max(4 * limit, max_blocks)
-    if len(candidates) > cap:
-        picks = np.linspace(0, len(candidates) - 1, cap, dtype=int)
-        candidates = [candidates[i] for i in picks]
-    kept = []
-    for pos, index in enumerate(candidates):
-        block = blocks._block('validation', index)
-        if eos is not None and pos > 0 and index != candidates[pos - 1] + 1:
-            block = np.r_[int(eos), block]
-        kept.append(block)
-    return np.concatenate(kept) if kept else None
+def calibration_pieces(blocks, limit, max_blocks=128):
+    """Cover the validation corpus without reading any final-judge blocks.
+
+    Map evenly spaced ranks in the complement to their original indices.
+    Space depends on the number of selected blocks, not the corpus size.
+    Keep prefixes separate even when two selected blocks are adjacent.
+    """
+    excluded = np.asarray(blocks.evaluation_indices('validation', 2 * limit)[1::2], np.int64)
+    if not len(excluded):
+        return None  # keep the split of the sole block made by judged_pieces
+    available = blocks.counts['validation'] - len(excluded)
+    ranks = np.linspace(0, available - 1, min(available, max(limit, max_blocks)), dtype=np.int64)
+    # Before excluded[i] there are exactly excluded[i] - i usable blocks.
+    skips = np.searchsorted(excluded - np.arange(len(excluded)), ranks, side='right')
+    return [np.asarray(blocks._block('validation', int(i)), np.int64) for i in ranks + skips]
 
 
-def corpus_bundles(train, read, eos, seed, bundle_tokens=4096):
+def corpus_bundles(train, read, eos, seed, bundle_tokens=4096, *, document_limit=None):
     """Deterministic permutation of document-aligned bundles across ``train[:read]``."""
     spans, start = [], 0
-    max_bundle = 4 * bundle_tokens
+    # The open bundle contains fewer than bundle_tokens rows at each
+    # document start. Leave space for an entire permitted document even
+    # across a scan boundary. Keep historical spans for old partial fits.
+    max_bundle = (4 * bundle_tokens if document_limit is None else
+                  bundle_tokens + max(1, int(document_limit)))
     chunk = 4_000_000
     for offset in range(0, read, chunk):
         part = np.asarray(train[offset:min(offset + chunk, read)])

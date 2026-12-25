@@ -1,12 +1,12 @@
-# ACAN 13.2 · Unificazione Tabellare-Generativa su Grafo Gerarchico di Concetti
+# ACAN 13.3 · Unificazione Tabellare-Generativa su Grafo Gerarchico di Concetti
 
-Versione **13.2** — **modello unico unificato con operatore condizionale nel sottospazio canonico, esecuzione streaming compatta su CPU multi-core e scalatura adattiva alla memoria**.
+Versione **13.3** — **modello unico unificato con operatore condizionale nel sottospazio canonico, esecuzione streaming compatta su CPU multi-core e scalatura adattiva alla memoria**.
 
 > **Un solo grafo.** Una riga contiene ciò che si conosce quando si deve fare una previsione. Su una tabella può essere una misura con una classe da prevedere. Su un testo è il prefisso già letto con il prossimo simbolo come esito. Il codec converte il prefisso in numeri. Il grafo raggruppa le righe simili, accumula evidenza e legge gli esiti dal generale al particolare. Lo stesso criterio decide se una nuova distinzione aiuta a prevedere dati esclusi dai conteggi.
 
 ## Matematica
 
-ACAN 13.2 formula l'apprendimento non supervisionato, la classificazione e regressione tabulare e la generazione sequenziale all'interno di una singola teoria probabilistica e geometrica fondata su quattro pilastri: le **statistiche sufficienti estensive additive**, la **geometria di Huygens-Steiner per la scoperta e la crescita morfogenetica multi-strato dei concetti**, la **geometria direzionale a norma limitata a doppio ruolo dello spazio bersaglio** e l'**operatore condizionale esponenziale intra-concetto in forma chiusa nel sottospazio canonico**.
+ACAN 13.3 formula l'apprendimento non supervisionato, la classificazione e regressione tabulare e la generazione sequenziale all'interno di una singola teoria probabilistica e geometrica fondata su quattro pilastri: le **statistiche sufficienti estensive additive**, la **geometria di Huygens-Steiner per la scoperta e la crescita morfogenetica multi-strato dei concetti**, la **geometria direzionale a norma limitata a doppio ruolo dello spazio bersaglio** e l'**operatore condizionale esponenziale intra-concetto in forma chiusa nel sottospazio canonico**.
 
 ---
 
@@ -75,6 +75,14 @@ L'intera matrice $K \times K$ dei costi di fusione si calcola così con un singo
 
 Due parole rare comparse insieme una sola volta possono avere un rapporto osservato/atteso molto alto. Per decidere quali associazioni rappresentare nello spazio limitato delle colonne, conta anche quante volte le osserviamo. Usiamo due blocchi di righe, uno per il predecessore immediato (peso 1) e uno per le distanze 2, 3 e 4 (pesi 0,5, 0,25 e 0,15). Le colonne corrispondono ai possibili simboli successivi. Un fine documento interrompe le coppie.
 
+**Come rappresentare anche i simboli che compaiono tardi.** Prima di fissare gli assi contiamo le $N$ posizioni di addestramento e le $n_v$ occorrenze di ciascun simbolo. Assegniamo a ogni posizione una priorità casuale indipendente, con seme riproducibile. Teniamo i due milioni di valori più bassi o tutte le posizioni se sono meno. Per ogni simbolo mancante aggiungiamo la sua posizione di priorità minima. Ogni esempio conserva i propri predecessori reali nel documento. La vicinanza nel campione non crea associazioni.
+
+Se restano $S$ esempi, di cui $s_v$ con simbolo finale $v$, il peso di ciascuno, prima del fattore di distanza, è
+
+$$w_v=\frac{S}{N}\frac{n_v}{s_v},\qquad s_v w_v=S\frac{n_v}{N}.$$
+
+A parità di $s_v$ le occorrenze di $v$ hanno la stessa probabilità di entrare. La seconda uguaglianza spiega perché garantire un esempio anche ai simboli rari conserva le proporzioni originali. Se $S=N$ ogni esempio pesa uno. Le frequenze di base provengono sempre dal conteggio completo. L'approssimazione riguarda la distribuzione dei contesti di ciascun simbolo.
+
 Chiamiamo $n_{rv}$ il conteggio pesato. Se riga e simbolo fossero indipendenti ci aspetteremmo $e_{rv}=n_{r\cdot}n_{\cdot v}/n_{\cdot\cdot}$. Per le celle con $n_{rv}>e_{rv}$ calcoliamo la radice della devianza di Poisson
 $$M_{rv}=\sqrt{2\left[n_{rv}\log(n_{rv}/e_{rv})-n_{rv}+e_{rv}\right]}.$$
 Tutte le altre celle valgono zero, incluse quelle assenti. A parità di rapporto, moltiplicare entrambi i conteggi per nove triplica il peso. Con frequenze frazionarie questa quantità misura una divergenza e non dà un valore di significatività. La matrice resta sparsa. Una SVD troncata approssimata per iterazione di sottospazio, $M\approx U_s\Sigma_sV_s^\top$, fornisce tre rappresentazioni. Indichiamo con $\pi$ le frequenze dei simboli regolarizzate con mezzo conteggio per simbolo.
@@ -86,9 +94,29 @@ Tutte le altre celle valgono zero, incluse quelle assenti. A parità di rapporto
 3. **Base di contesto ampio ($E_x^{(2)} \in \mathbb{R}^{V \times d_x}$):** estratta dalle seconde $V$ righe dei vettori singolari sinistri $U_s \Sigma_s^{1/2}$, normalizzata e standardizzata allo stesso modo. Cattura l'informazione contestuale e tematica dei simboli precedenti a distanza $\delta \ge 2$ e delle tracce di lungo raggio.
 4. **Salienza informativa ($g_{\mathrm{sal}}(v) \in [0{,}05,\, 1]$):** funzione monotona crescente dell'autoinformazione $-\log \pi_v$ ancorata tra il simbolo più frequente e il novantacinquesimo percentile, con $g_{\mathrm{sal}}(\langle\mathrm{eos}\rangle) = 0$.
 
+Se tutte le direzioni di un simbolo sono vuote, il codec ne distingue l'identità in ingresso con un vettore unitario ottenuto da una proiezione gaussiana a seme fisso. Un simbolo assente dal training ha la stessa coordinata bersaglio degli altri simboli assenti. La proiezione serve a distinguere ingressi privi di evidenza e non assegna loro una continuazione preferita.
+
 Per i dataset tabulari relazionali con $C$ classi discrete, il ruolo della base bersaglio $U_y$ è svolto senza alcuna modifica dall'esatto **simplesso regolare centrato di norma unitaria** $U_y \in \mathbb{R}^{C \times (C-1)}$ ottenuto per ortogonalizzazione di Helmert normalizzata ($\|u_c\|_2 = 1$, $\sum_{c=1}^C u_c = 0$), che nel caso binario ($C = 2$) coincide con $u_0 = -1$, $u_1 = +1$.
 
-#### 3.2 · Una singola riga numerica causale per ogni posizione del testo
+#### 3.2 · Dal profilo al concetto e al dettaglio
+
+Due simboli possono svolgere lo stesso ruolo e avere continuazioni diverse. Usare soltanto il centro del gruppo li renderebbe indistinguibili. Usare soltanto le coordinate della SVD lascerebbe al grafo il compito di riscoprire lo stesso ruolo in molte frasi. Per questo la riga contiene entrambe le informazioni.
+
+Prepariamo una tabella di profili osservati $a_v=[E_x^{(1)}[v],u_v[1:d_x]]$. Il primo livello di concetti si impara con la stessa regola delle tabelle, senza etichetta. Dato il profilo $a_v$, il peso di un concetto $k$ è proporzionale alla sua massa $M_k$ e alla verosimiglianza del profilo secondo quel concetto. Le appartenenze morbide $T_{vk}$ sommano a uno. Per descrivere i dettagli usiamo la seconda vista $f_v=E_x^{(2)}[v]$ e la frequenza di addestramento $n_v$.
+
+$$T_{vk}=\frac{M_k\,p(a_v\mid k)}{\sum_j M_j\,p(a_v\mid j)}.$$
+
+$$\mu_k=\frac{\sum_v n_v T_{vk} f_v}{\sum_v n_v T_{vk}},\qquad R_v=f_v-\sum_k T_{vk}\mu_k.$$
+
+Il centro è la media che minimizza la somma degli scarti quadratici pesati per quel gruppo. Una massa nulla dà centro zero. A centri fissati vale $F=T\mu+R$. Un simbolo può appartenere a più gruppi e conserva lo scarto dalla loro media. Questa identità riguarda il profilo compresso $F$. Non implica che la SVD sia invertibile o che il grafo conservi ogni dettaglio del testo.
+
+Il codec conserva $z_v=[T_v,R_v]$. Le righe di un documento hanno un ordine, quindi possiamo anche riassumere le coordinate già viste. L'aggiornamento usa l'orizzonte breve di otto passi.
+
+$$h_0=0,\qquad h_{t+1}=\frac{7}{8} h_t+\frac{1}{8} z_{w_t}.$$
+
+La riga contiene $[z_{w_t},h_t]$ e osserva la traccia **prima** di inserirvi il simbolo corrente. Per esempio, alla seconda posizione la traccia contiene un ottavo delle coordinate della prima. Il bersaglio è ancora assente. Le medie più lunghe usano i profili descritti sotto. Una tabella senza ordine non riceve tracce temporali.
+
+#### 3.3 · Una singola riga numerica causale per ogni posizione del testo
 
 Dato un documento $(w_0, w_1, \dots, w_{T-1})$ di lunghezza arbitraria $T \ge 2$, il codec causale costruisce una matrice puramente numerica di $T - 1$ righe $X_t \in \mathbb{R}^D$, una per ogni posizione $t \in \{0, \dots, T - 2\}$, con esito $y_t = w_{t+1}$. Ogni riga riunisce simultaneamente più punti di vista causali sul passato senza mai guardare oltre $t$, eliminando le coordinate periodiche spurie di fase:
 
@@ -100,7 +128,8 @@ Dato un documento $(w_0, w_1, \dots, w_{T-1})$ di lunghezza arbitraria $T \ge 2$
    $$u_t^{(\infty)} = \frac{\sum_{i=0}^{t-1} g_{\mathrm{sal}}(w_i)\,E_x^{(2)}[w_i]}{\max\!\big(\sum_{i=0}^{t-1} g_{\mathrm{sal}}(w_i),\; \varepsilon\big)}$$
    accompagnata dal logaritmo della lunghezza del prefisso $\log(1 + t)$ e dalla salienza istantanea del simbolo corrente $g_{\mathrm{sal}}(w_t)$.
 
-Qualunque sia la lunghezza $T$ del documento — dieci simboli o un milione di simboli — la riga $X_t$ ha larghezza costante $D = 8 d_x + 4$ ($D = 452$ colonne numeriche continue per $\ell = 128, d_x = 56$) e si aggiorna da $t$ a $t + 1$ in tempo e memoria $\mathcal{O}(D)$ costante in $T$. Non vengono aggiunte colonne di identità discrete né tabelle di n-grammi: tutta la conoscenza risiede nel grafo dei concetti e nei suoi operatori additivi.
+Con $K_0$ appartenenze, due predecessori e tre medie esponenziali, la larghezza dei predittori è $D=8d_x+4+2(K_0+d_x)$ nella configurazione standard. La larghezza dipende dal dizionario appreso e rimane fissa lungo il documento. Il cursore aggiorna lo stato in tempo e memoria $\mathcal O(D)$ per simbolo. La previsione completa comprende anche il costo del grafo e della distribuzione sul vocabolario.
+
 
 ---
 
@@ -112,13 +141,14 @@ Sulle tabelle relazionali con attributi bersaglio espliciti, le colonne bersagli
 
 ACAN 13 risolve il problema durante un **breve warmup incrementale della scala** (limitato per impostazione predefinita a $N_{\mathrm{warm}} = 262.144$ righe sui flussi numerici con base bersaglio esterna, anziché rileggere decine di milioni di righe prima di iniziare ad apprendere), accumulando i momenti incrociati globali additivi tra predittori e base bersaglio:
 $$G_{xx} = \sum_{r=1}^{N_{\mathrm{warm}}} x_r x_r^\top, \qquad G_{xy} = \sum_{r=1}^{N_{\mathrm{warm}}} x_r u_{y_r}^\top$$
-Poiché media, deviazione standard e proiezione lineare di rango $r \le 32$ su $D = 452$ colonne hanno errore statistico di ordine $\mathcal{O}(1/\sqrt{N_{\mathrm{warm}}}) \approx 2 \times 10^{-3}$, la stima su $262.144$ righe è già indistinguibile da quella sull'intero corpus ma elimina oltre il $99\%$ del tempo speso nella prima passata su corpus da $45$ milioni di simboli. Dalle covarianze standardizzate globali $\Sigma_{xx,0}$ e $\Sigma_{xy,0}$ si risolve in forma chiusa l'operatore lineare globale empirico-bayesiano:
+Il prefisso iniziale determina la scala della tabella e le direzioni predittive. Se cambia la distribuzione del corpus, le statistiche del prefisso possono essere poco rappresentative. Dalle covarianze standardizzate globali $\Sigma_{xx,0}$ e $\Sigma_{xy,0}$ si risolve in forma chiusa l'operatore lineare globale empirico-bayesiano:
 $$W_0 = \big(\Sigma_{xx,0} + \lambda_0 I_D\big)^{-1} \Sigma_{xy,0} \in \mathbb{R}^{D \times \ell}$$
 La matrice di covarianza delle predizioni $C_z = W_0^\top (\Sigma_{xx,0} / N_{\mathrm{warm}}) W_0 \in \mathbb{R}^{\ell \times \ell}$ viene diagonalizzata estraendo i primi $r = \min(D, \ell, 32)$ autovettori principali $Q_r$ con autovalori $\gamma_1 \ge \dots \ge \gamma_r > 0$. La proiezione di instradamento:
 $$W_{\mathrm{proj}} = W_0\,Q_r \in \mathbb{R}^{D \times r}, \qquad z_r = \frac{x_{\mathrm{std},r}\,W_{\mathrm{proj}} - \mu_z}{\sigma_z} \in \mathbb{R}^r$$
 gode di due proprietà fondamentali:
 1. **Allineamento al bersaglio:** ogni coordinata di $z_r$ è una direzione lineare di massima capacità predittiva verso lo spazio semantico del simbolo successivo $u_{y_r}$.
-2. **Isotropia esatta:** per costruzione $\mathrm{Cov}(z_r) = I_r$, rendendo l'assunzione gaussiana diagonale del modello concettuale esattamente ortogonale e priva di collinearità, riducendo nel contempo la dimensione di instradamento da $D = 452$ a $r \le 32$.
+2. **Scala delle direzioni.** Sul prefisso di stima, la normalizzazione degli autovettori rende la covarianza empirica delle coordinate proiettate prossima all'identità. Questo riduce la collinearità globale. All'interno di un singolo concetto possono restare correlazioni.
+
 
 #### 4.2 · Scoperta del grafo gerarchico multi-strato e multi-genitore
 
@@ -141,7 +171,7 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
    Quando è presente una base semantica bersaglio $U_y$, il profilo semantico medio dei simboli osservati nel concetto di lavoro inclina esponenzialmente la misura di base prima dell'aggiornamento con i conteggi empirici, estendendo la generalizzazione anche ai simboli non ancora occorsi in quel concetto. La distribuzione di base di un'osservazione $x$ è la mistura ponderata dalle responsabilità dello strato di lavoro:
    $$q_k(x)=\frac{T_k^{(L)}(x)^a}{\sum_j T_j^{(L)}(x)^a},\qquad p_{\mathrm{base}}(v\mid x)=\sum_k q_k(x)\,p_L(v\mid k).$$
    In uno spazio predittivo proiettato, più coordinate possono ripetere la stessa informazione. Il prodotto delle densità diagonali può allora assegnare quasi tutta la probabilità a un solo concetto. Sulle righe di calibrazione confrontiamo $a=1,1/2,1/4$. Manteniamo $a=1$ se non c'è proiezione o il guadagno medio di log-probabilità della base non supera un errore standard accoppiato. Con $a<1$ anche i concetti vicini contribuiscono di più. Questa calibrazione riguarda soltanto la lettura categoriale. Appartenenze di training, CP, conteggi e temperatura di generazione restano invariati.
-2. **Operatore condizionale lineare intra-concetto ($W_c$) nel sottospazio canonico predittivo con shrinkage gerarchico e centratura ortogonale.** Nelle tabelle a bassa dimensionalità (come i dataset tabulari classici) l'operatore opera direttamente nello spazio completo dei predittori osservati ($d_c = D_p$, matrice di proiezione $B = I_{D_p}$). Sulle tabelle causali ad alta dimensionalità con base bersaglio esterna ($D_p > \ell$, ad esempio $D_p = 452$ e $\ell = 128$), ACAN 13.2 estrae durante il warmup la decomposizione ai valori singolari troncata dell'operatore globale $W_0 = U_W \Sigma_W V_W^\top$ e definisce la base ortonormale esatta del **sottospazio canonico predittivo** $B = U_W \in \mathbb{R}^{D_p \times d_c}$ ($d_c = \ell = 128$, $B^\top B = I_{d_c}$), entro cui $W_0$ giace integralmente senza errore di approssimazione ($B B^\top W_0 = W_0$). Poiché la dimensione quadratica delle matrici dei momenti si riduce di un fattore $(D_p / d_c)^2 \approx 12{,}5\times$ (e il costo di risoluzione di oltre $40\times$), il livello condizionale $l_{\mathrm{cond}}$ può scalare congiuntamente allo strato di lavoro fino a centinaia o migliaia di concetti ($K_{\mathrm{cond}}$ proporzionale alla RAM disponibile, senza tetti fissi arbitrari). Posto $\tilde{x}_r = B^\top x_r \in \mathbb{R}^{d_c}$, ogni concetto $c \in \{1, \dots, K_{\mathrm{cond}}\}$ accumula in una sola passata le **statistiche incrociate estensive additive**:
+2. **Operatore condizionale lineare intra-concetto ($W_c$) nel sottospazio canonico predittivo con shrinkage gerarchico e centratura ortogonale.** Nelle tabelle a bassa dimensionalità (come i dataset tabulari classici) l'operatore opera direttamente nello spazio completo dei predittori osservati ($d_c = D_p$, matrice di proiezione $B = I_{D_p}$). Sulle tabelle causali ad alta dimensionalità con base bersaglio esterna ($D_p > \ell$, ad esempio $D_p = 606$ e $\ell = 128$), ACAN 13.3 estrae durante il warmup la decomposizione ai valori singolari troncata dell'operatore globale $W_0 = U_W \Sigma_W V_W^\top$ e definisce la base ortonormale esatta del **sottospazio canonico predittivo** $B = U_W \in \mathbb{R}^{D_p \times d_c}$ ($d_c = \ell = 128$, $B^\top B = I_{d_c}$), entro cui $W_0$ giace integralmente senza errore di approssimazione ($B B^\top W_0 = W_0$). Poiché la dimensione quadratica delle matrici dei momenti si riduce di un fattore $(D_p / d_c)^2 \approx 12{,}5\times$ (e il costo di risoluzione di oltre $40\times$), il livello condizionale $l_{\mathrm{cond}}$ può scalare congiuntamente allo strato di lavoro fino a centinaia o migliaia di concetti ($K_{\mathrm{cond}}$ proporzionale alla RAM disponibile, senza tetti fissi arbitrari). Posto $\tilde{x}_r = B^\top x_r \in \mathbb{R}^{d_c}$, ogni concetto $c \in \{1, \dots, K_{\mathrm{cond}}\}$ accumula in una sola passata le **statistiche incrociate estensive additive**:
    $$C_c = \sum_r w_{rc}, \qquad U_{x,c} = \sum_r w_{rc}\,\tilde{x}_r, \qquad U_{y,c} = \sum_r w_{rc}\,u_{y_r}$$
    $$M_{xx,c} = \sum_r w_{rc}\,\tilde{x}_r \tilde{x}_r^\top, \qquad M_{xy,c} = \sum_r w_{rc}\,\tilde{x}_r u_{y_r}^\top$$
    Dalle covarianze centrate interne $\Sigma_{xx,c} = M_{xx,c} - C_c\,\mu_{x,c}\mu_{x,c}^\top$ e $\Sigma_{xy,c} = M_{xy,c} - C_c\,\mu_{x,c}\mu_{y,c}^\top$ (con $\mu_{x,c} = U_{x,c}/C_c$), l'operatore locale di ogni concetto è risolto in forma chiusa empirico-bayesiana verso l'operatore del proprio concetto genitore $W_{\mathrm{par}(c)}$ (o verso il prior globale esatto $B^\top W_0$ alla radice):
@@ -149,13 +179,37 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
    **Come il contesto risale dai particolari al generale.** Una riga può appartenere per il 70% a una foglia e per il 30% a un'altra. Se entrambe hanno lo stesso unico padre, quel padre riceve il 100%. Se la seconda ha due padri in parti uguali, ne trasmette il 15% a ciascuno. Con $q^{(L)}=q$ e con le colonne della matrice dei legami $P$ normalizzate, la legge della probabilità totale dà
    $$q^{(l-1)}=P^{(l)}q^{(l)},\qquad \sum_c q_c^{(l-1)}=1.$$
    Così i conteggi della foglia e gli operatori dei suoi antenati interpretano la stessa riga. Quando gli operatori risiedono a un livello più generale $h<L$, si sottrae al predittore la media delle foglie, pesata con le stesse probabilità. Per un operatore nella foglia stessa si usano la sua media e la responsabilità locale $T_c^{(L)}$ con cui viene riconosciuta la riga. In quel caso non occorre risalire il grafo.
-   $$m_c(x)=\begin{cases}\sum_k q_k^{(L)}(x)\,\tilde\mu_k^{(L)} & h<L,\\ \mu_{x,c} & h=L,\end{cases}\qquad
-   r_c=\begin{cases}q_c^{(h)} & h<L,\\T_c^{(L)} & h=L,\end{cases}\qquad
-   \theta(x)=\sum_c r_c(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
+   $$m_c(x)=\begin{cases}\sum_k q_k^{(L)}(x)\,\tilde\mu_k^{(L)} & h<L,\\ \mu_{x,c} & h=L,\end{cases}\qquad r_c=\begin{cases}q_c^{(h)} & h<L,\\T_c^{(L)} & h=L,\end{cases}\qquad \theta(x)=\sum_c r_c(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
    In assenza di legami fra due livelli si conserva la lettura indipendente. Anche i checkpoint precedenti mantengono le probabilità con cui erano stati calibrati.
-3. **Famiglia esponenziale esatta normalizzata.** La distribuzione predittiva finale inclina esponenzialmente la base gerarchica $p_{\mathrm{base}}$ lungo il parametro naturale $\theta(x)$ nella base bersaglio $U_y$:
+3. **Famiglia esponenziale esatta normalizzata.** La prima stima inclina esponenzialmente la base gerarchica $p_{\mathrm{base}}$ lungo il parametro naturale $\theta(x)$ nella base bersaglio $U_y$:
    $$p(v \mid x) = \frac{p_{\mathrm{base}}(v \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_v \rangle\big)}{\sum_{v'=1}^{V} p_{\mathrm{base}}(v' \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_{v'} \rangle\big)}$$
    Nella calibrazione finale si confrontano tutte le coppie $(\lambda,\beta)$ sulle stesse righe escluse dai conteggi. Si conserva per ciascun $\lambda$ la direzione a bassa dimensione $\theta$, calcolando la normalizzazione sull'intero vocabolario per blocchi di 256 righe. Così la memoria delle probabilità temporanee cresce con $256 V$ anche quando le righe di calibrazione sono migliaia. Si ricostruisce solo l'operatore vincente. La correzione deve superare la base $\beta=0$ di più di un errore standard accoppiato (1,2 sulle tabelle con al massimo 256 classi).
+
+4. **Quanto fidarsi del contesto.** Un simbolo può essere probabile perché è frequente in tutta la tabella, perché ricorre più del solito nei concetti riconosciuti, oppure perché la posizione della riga nel concetto lo favorisce. I tre contributi possono essere correlati. Se due di essi raccontano la stessa cosa, sommarli con peso pieno può rendere la previsione troppo sicura.
+
+   Sia $p_0(v)$ la frequenza della categoria regolarizzata con un conteggio per esito. Quando la correzione locale supera il controllo precedente, poniamo
+
+   $$f_v=\left(\log\frac{p_{\mathrm{base}}(v\mid x)}{p_0(v)},\quad\beta\,\langle\theta(x),u_v\rangle,\quad\log p_0(v)\right),\qquad p_s(v\mid x)=\frac{\exp(s^\top f_v)}{\sum_j\exp(s^\top f_j)}.$$
+
+   Con $s=(1,1,1)$ si recupera esattamente la prima stima. Il primo termine è positivo quando il grafo rende una categoria più probabile rispetto alla sua frequenza. Il secondo descrive la differenza tra righe nello stesso concetto. Il terzo conserva la frequenza generale. Per la NLL a grafo fisso il gradiente è lo scarto tra le caratteristiche attese e quelle dell’esito osservato. La curvatura è la loro covarianza, quindi è semidefinita positiva.
+
+   $$g=\sum_i\big(\mathbb E_{p_s}[f]-f_{y_i}\big),\qquad H=\sum_i\operatorname{Cov}_{p_s}(f),\qquad H\Delta=-g.$$
+
+   Si prova un solo passo di Newton sulle righe di calibrazione. Si conserva la lettura iniziale se le tre direzioni sono indistinguibili, se un peso proposto è negativo o nullo, oppure se il guadagno medio non supera la soglia accoppiata precedente più $3/n$ nat. Quest’ultimo termine è una stima di primo ordine dell’ottimismo dovuto ai tre coefficienti stimati su $n$ righe. La verifica indipendente resta necessaria. Non si aggiungono concetti né predittori. Si memorizzano due esponenti e si incorpora il peso della seconda componente in $\beta$. La stessa lettura vale per ogni tabella con questo operatore.
+
+5. **Come continuare a imparare fuori dalla proiezione iniziale.** Due righe possono essere quasi uguali nelle coordinate scelte sul primo campione e differire in una colonna che diventa utile più tardi. Suddividere ulteriormente le stesse coordinate non recupera quella differenza. Per ogni tabella numerica compressa nella base $B$ dell’operatore locale si raccolgono tre statistiche comuni all’intera gerarchia. Per la categoria $v$ si conservano il numero di esempi $n_v$ e la somma delle loro righe standardizzate $s_v$. Per tutte le righe insieme si sommano i prodotti $xx^\top$. Queste somme sopravvivono alle divisioni e alle fusioni.
+
+   Indicando con $N$ il numero di righe, con $d$ il numero di attributi e con $\mu$ la media, si ottengono la covarianza empirica $C$ e una metrica regolarizzata $A$. La correzione diagonale, proporzionale a $\sqrt{d/N}$, stabilizza l’inversione quando i dati sono pochi. È una scelta di regolarizzazione.
+
+   $$C=\frac{1}{N}\sum_i x_i x_i^\top-\mu\mu^\top,\qquad A=C+\frac{\operatorname{tr}C}{d}\sqrt{\frac{d}{N}}I,\qquad F^\top A F=I,\qquad B^\top A F=0.$$
+
+   Per costruire $F$ si fattorizza $A=LL^\top$. Si prende una base ortonormale $Q$ del complemento di $L^\top B$ e si risolve $L^\top F=Q$. Le coordinate così ottenute distinguono variazioni che la base iniziale non descrive nella metrica regolarizzata. Il contesto si confronta con la direzione media di ciascun esito in questo spazio.
+
+   $$r=F^\top(x-\mu),\quad m_v=F^\top(s_v-n_v\mu),\quad f_{v,4}=\frac{r^\top m_v}{\lVert r\rVert\sqrt{\lVert m_v\rVert^2+n_v\operatorname{tr}(F^\top C F)}}.$$
+
+   Un vettore nullo dà contributo zero. Sotto indipendenza e per righe indipendenti centrate, la norma quadratica attesa della somma di $n_v$ vettori è $n_v\operatorname{tr}(F^\top C F)$. Questo riferimento attenua le direzioni sostenute da poche osservazioni. Il valore resta tra −1 e 1. Nelle sequenze le righe possono essere correlate, quindi si verifica il risultato fuori campione.
+
+   Si aggiunge questa quarta coordinata allo stesso esponente del punto 4, partendo dal peso zero. Il passo a quattro coefficienti deve migliorare la lettura iniziale oltre la soglia accoppiata più $4/n$ e, se accettato anche il passo a tre, superare quest’ultimo oltre la soglia più $1/n$. Rimangono un’unica normalizzazione e un unico grafo. Con $V$ categorie, lo spazio aggiuntivo è $O(Vd+d^2)$, indipendente dalla lunghezza del testo. Si attiva se la stima di spazio per somme, fattori e matrici temporanee rientra in un quarto del budget interno. Il prodotto fra colonne costa $O(d^2)$ per riga. L’applicazione delle nuove coordinate a tutti gli esiti costa $O(V(d-\dim B))$ per previsione, oltre alla proiezione della riga. Si evita di memorizzare tutte le righe o le loro interazioni a coppie.
 
 ---
 
@@ -179,14 +233,17 @@ Per qualunque tabella grande — relazionale o testuale — il modello esegue un
 2. **Bootstrap, accumulo additivo e morfogenesi online multi-strato.** Sul prefisso iniziale entro la soglia di apprendimento (per esempio $20.000$ righe) il modello scopre il grafo di partenza disposto su $4$–$5$ strati ben spaziati. Superata la soglia, ogni blocco successivo somma esattamente le proprie statistiche allo strato di lavoro, i conteggi dell'esito (in formato sparso CSR consolidato periodicamente per $V > 256$) a tutti i livelli della gerarchia e i momenti incrociati al livello condizionale $l_{\mathrm{cond}}$. Quando nessun candidato è in valutazione, anche se il livello ha raggiunto la capacità stimata dalla RAM, un piccolo tampone scorrevole nello spazio proiettato ($r \le 32$ coordinate) propone una nuova generazione di concetti:
    - ordina i concetti per carico entropico $B_k=M_k H(\hat p_k)$, alto quando un concetto è frequente e lascia incerto l'esito. Una divisione richiede almeno 24 esempi locali e massa storica sufficiente. Una sola regione informativa può candidarsi. Richiedere contemporaneamente una frazione fissa dei $K$ concetti renderebbe la crescita impossibile quando il campione locale è limitato. L'asse di divisione è stimato dalla prima direzione sinistra della covarianza incrociata tra coordinate ed esiti locali, oppure dalla variabilità locale quando manca una direzione predittiva. Dopo la stima dei due figli si limita la contrazione delle varianze per contenere il picco di densità rispetto al genitore.
    - i concetti non divisi conservano integralmente sia i propri conteggi sparsi sia i propri momenti incrociati condizionali $(C_c, U_{x,c}, U_{y,c}, M_{xx,c}, M_{xy,c})$, mentre i figli ereditano come prior l'operatore $W_{\mathrm{par}(c)}$ del genitore stimato sull'intero flusso precedente;
-   - quando le divisioni proposte richiedono più posti di quelli disponibili, due foglie con gli stessi pesi sui genitori possono cedere un posto. Per ogni coordinata si ordinano le medie nella famiglia. Fra i vicini così individuati si conserva per ogni foglia il vicino a minor costo geometrico di lettura. Escluse le foglie da dividere, si ordinano le fusioni per perdita di informazione predittiva. Con $p_i,p_j$ distribuzioni degli esiti e $p_{ij}$ distribuzione sui conteggi riuniti, il costo in nat è
+   - quando le divisioni proposte richiedono più posti di quelli disponibili, due foglie con lo stesso genitore principale possono cedere un posto. I pesi sugli antenati si combinano in proporzione alle masse. Per ogni coordinata si ordinano le medie nella famiglia. Fra i vicini così individuati si conserva per ogni foglia il vicino a minor costo geometrico di lettura. Escluse le foglie da dividere, si ordinano le fusioni per perdita di informazione predittiva. Con $p_i,p_j$ distribuzioni degli esiti e $p_{ij}$ distribuzione sui conteggi riuniti, il costo in nat è
      $$\Delta_{ij}=(M_i+M_j)H(p_{ij})-M_i H(p_i)-M_j H(p_j)\ge 0.$$
      È la divergenza di Jensen–Shannon pesata per le masse e moltiplicata per la massa totale. Vale zero per distribuzioni identiche. Il criterio aiuta a evitare che due gruppi vicini ma con esiti diversi vengano sacrificati insieme. Si provano al massimo $\lfloor\sqrt{K_L}\rfloor$ scambi disgiunti per proposta. Questo limite regola il lavoro di ricerca. Il numero di concetti effettivo dipende dalla verifica predittiva.
    - lo scambio somma i conteggi e i momenti dei fratelli. I due nuovi figli raccolgono esiti dalle righe successive, senza attribuire arbitrariamente a un figlio gli esiti storici del concetto diviso. I livelli superiori conservano i propri conteggi. Il candidato sostituisce il livello corrente solo se vince, mantenendo gli stessi antenati e senza aggiungere uno strato duplicato.
+   - per apprendere i genitori si classificano le stesse nuove righe di training alla risoluzione superiore e a quella candidata. Se $a_i$ e $b_i$ identificano i due concetti prevalenti, ogni osservazione incrementa una cella della matrice sparsa delle sovrapposizioni. Prima del giudizio si normalizza per figlio.
+     $$J_{pc}=\sum_i\mathbf{1}\{a_i=p,b_i=c\},\qquad P(p\mid c)=\frac{J_{pc}}{\sum_jJ_{jc}}.$$
+     Per esempio, se su 100 righe del figlio 70 provengono dal primo padre e 30 dal secondo, i pesi valgono 0,7 e 0,3. Con un solo padre osservato il suo peso vale uno. Una colonna ancora vuota conserva il legame di inizializzazione. In uno scambio il confronto usa il livello che rimane sopra quello sostituito. Le osservazioni di calibrazione non entrano in $J$. I pesi vengono fissati alla promozione e servono anche alla lettura. Il grafico mostra un campione di rami, mantiene visibile il padre principale di ciascun nodo e segnala quanta massa dei genitori è visibile. La continuità indica un legame esclusivo con un padre per cui quel nodo è l’unico figlio principale. Le parole più frequenti sono esempi e non identificano univocamente un concetto.
    - confronta il grafo corrente e il candidato sulle stesse righe escluse dai conteggi. Per ciascun grafo si cerca un singolo $\kappa$ per tutta la catena, sulla stessa griglia. Con $g_i=\log p_{\mathrm{cand}}(y_i\mid x_i)-\log p_{\mathrm{corr}}(y_i\mid x_i)$ si promuove il candidato solo se $\bar g$ supera un errore standard accoppiato. Il confronto riguarda la lettura categoriale gerarchica prima del raffinamento condizionale. La regola è un criterio di selezione, non una garanzia sul test futuro.
    - in assenza di una crescita attiva, la coppia di concetti più ridondante sullo strato di lavoro può essere **unita** additivamente solo se non peggiora la log-verosimiglianza di calibrazione oltre un decimo dell'errore standard accoppiato.
 
-Sul testo si riservano fino a 4.096 righe di calibrazione. Con più di 256 esiti la lettura live usa al massimo 512 posizioni equidistanti tra quelle valide, scelte prima di confrontare le alternative. A parità di rilevamento tutte predicono gli stessi esiti. La testa finale usa una griglia più ampia. La NLL di test richiede un ulteriore insieme disgiunto. Sulle piccole tabelle il quinto riservato per calibrare la lettura rientra nei conteggi finali dopo la scelta dei parametri.
+Sul testo si riservano fino a 4.096 righe equidistanti lungo la sequenza di calibrazione. Ogni riga viene calcolata sul proprio prefisso originale. Nella coda standard si fissano prima i blocchi della validazione finale, poi si estraggono a intervalli regolari fino a 128 blocchi tra quelli rimasti. Con un unico blocco lo si divide in due segmenti disgiunti. I prefissi di blocchi diversi rimangono separati. Questo distribuisce il giudizio su più brani a parità di numero di righe, riducendo il peso di un singolo argomento. Con più di 256 esiti la lettura live usa al massimo 512 posizioni equidistanti tra quelle valide, scelte prima di confrontare le alternative. A parità di rilevamento tutte predicono gli stessi esiti. La lettura finale usa una griglia più ampia. Il grafico distingue la curva provvisoria di calibrazione dalla validazione del checkpoint. Se manca una partizione di validazione separata la misura finale riusa il campione riservato. La NLL di test richiede un ulteriore insieme disgiunto. Sulle piccole tabelle il quinto riservato per calibrare la lettura rientra nei conteggi finali dopo la scelta dei parametri.
 
 ---
 
@@ -214,7 +271,7 @@ Il riferimento uniforme è $\log V$, circa 10,3735 nat per $V=32.000$. A parità
 
 ## Informatica
 
-ACAN 13.2 implementa la teoria precedente in algebra lineare densa e sparsa compressa (CSR) su processori multicore standard, senza grafo di differenziazione automatica nell'apprendimento tabellare e sequenziale, con un solo motore unificato, persistenza binaria sicura priva di codice eseguibile ed esportazione autonoma del modello.
+ACAN 13.3 implementa la teoria precedente in algebra lineare densa e sparsa compressa (CSR) su processori multicore standard, senza grafo di differenziazione automatica nell'apprendimento tabellare e sequenziale, con un solo motore unificato, persistenza binaria sicura priva di codice eseguibile ed esportazione autonoma del modello.
 
 ---
 
@@ -227,7 +284,7 @@ Il sistema è strutturato in due componenti disaccoppiati comunicanti via HTTP a
 #### Tipizzazione tabulare e preparazione del corpus
 
 1. **Tabelle strutturate.** File CSV, fogli di calcolo, JSON, Parquet e ARFF vengono normalizzati separando attributi numerici e categoriali; statistiche di scala e dizionari vengono stimati esclusivamente sui dati di addestramento, preservando le omissioni come maschere esplicite senza imputazioni arbitrarie.
-2. **Corpus testuali e fasci documentali.** I documenti vengono tokenizzati su un vocabolario tipico di $V = 32.000$ simboli addestrato sul solo corpus di addestramento, separando ciascun documento con $\langle\mathrm{eos}\rangle$ affinché nessuna traccia temporale attraversi i confini di documento. Il flusso è raggruppato in fasci documentali permutati deterministicamente con seme fisso, mantenendo rigorosamente disgiunti addestramento, calibrazione e verifica.
+2. **Corpus testuali e fasci documentali.** I documenti vengono tokenizzati su un vocabolario tipico di $V = 32.000$ simboli addestrato sul solo corpus di addestramento, separando ciascun documento con $\langle\mathrm{eos}\rangle$ affinché nessuna traccia temporale attraversi i confini di documento. La coda mescola con seme fisso gli intervalli originali del training. Ogni intervallo viene letto una sola volta per passata. Un documento che rientra nel limite di contesto rimane intero anche se supera il normale blocco di lettura. I blocchi numerici trasferiscono lo stato del prefisso al blocco successivo. Oltre il limite configurato il documento viene suddiviso.
 
 ---
 
@@ -244,22 +301,21 @@ Su qualunque tabella — relazionale o causale da testo — l'unico motore conce
 
 ### 3 · Addestramento su un testo
 
-L'addestramento generativo su grandi corpus procede su CPU multi-core attraverso un unico flusso riprendibile con capacità concettuale e parallelismo BLAS automaticamente proporzionali alle risorse fisiche della macchina (senza tetti fissi arbitrari su memoria, concetti o strati):
-
-1. **Dal corpus alle colonne.** Sui primi due milioni di simboli al massimo, il codec stima la matrice delle associazioni positive e la fattorizza. Le coordinate rimangono fisse durante la lettura. I nuovi stati di ripresa registrano la trasformazione usata. Uno stato precedente senza versione mantiene la vecchia PMI traslata alle riprese successive, perché cambiare coordinate invaliderebbe le somme accumulate. I modelli completati contengono già i loro vettori.
-2. **Warmup incrementale di scala, proiezione predittiva e sottospazio condizionale.** Sui primi $262.144$ simboli il flusso calcola media, deviazione standard e momenti globali $(G_{xx}, G_{xy})$, ricavando immediatamente $W_0$, il sottospazio isotropo di instradamento $W_{\mathrm{proj}}$ ($r \le 32$) e la base ortonormale canonica $B = U_W$ ($d_c = \ell = 128$) in circa $20$ secondi, eliminando l'attesa di lettura completa del corpus prima dell'avvio dell'apprendimento.
+1. **Dal corpus al dizionario.** Una passata iniziale raccoglie i conteggi esatti e un campione distribuito su tutto il training. Con budget $B=2.000.000$ e vocabolario di dimensione $V$, il campione ha al massimo $B+V$ posizioni. Le priorità vengono confrontate a blocchi. Lo spazio per il campionamento è $O(B+V)$, indipendente dalla lunghezza del testo. Le coppie rispettano anche i confini dei documenti privi di marcatore finale. Dal dizionario estrae con reinserimento fino a 1.024 profili, con probabilità proporzionali alle frequenze. Applica la scoperta tabulare con un budget di 32 concetti per questa rappresentazione. Il criterio di generalizzazione determina il taglio entro il budget. Il grafo predittivo ha capacità separata e può apprendere molte più foglie.
+2. **Dal dizionario alle righe.** Le appartenenze del livello generale e i residui sono calcolati una volta per tutto il vocabolario. Il codec conserva la matrice delle coordinate. Il grafo temporaneo dei profili può essere liberato. Per ogni documento si producono a blocchi le righe del §3, con il prossimo simbolo come esito categoriale. Il prefisso iniziale stima scala e proiezioni predittive. Le somme, le tracce e i pochi predecessori attraversano i confini dei blocchi. Un nuovo documento azzera lo stato.
 3. **Dalle righe al grafo.** Il prefisso iniziale, di norma 20.000 righe, definisce la prima gerarchia. I blocchi successivi aggiornano statistiche, conteggi e momenti. A intervalli di circa 200.000 righe si valutano le modifiche della struttura e la lettura live. Lo stato parziale viene scritto con sostituzione atomica. Un'interruzione può richiedere la rilettura dei blocchi successivi all'ultimo salvataggio.
-4. **Chiusura della testa e salvataggio compatto in streaming.** Terminato il flusso, la testa calibra $(\kappa, \text{grafo}, \lambda, \beta)$ sulle righe di calibrazione e scrive in streaming su disco il formato binario v4 con i soli tensori numerici del grafo, della proiezione $W_{\mathrm{proj}}$, della base condizionale $B$, dell'operatore condizionale $W_c$ e dei conteggi sparsi CSR, evitando di duplicare la matrice densa di probabilità su disco (ricostruita esattamente al caricamento).
+4. **Dal grafo al checkpoint.** Sulle righe di calibrazione il modello sceglie quanto affidarsi ai genitori, come pesare le foglie e quanto correggere la distribuzione in funzione della posizione nella foglia. Il checkpoint conserva coordinate, proiezioni, grafo, conteggi e operatori. Se la calibrazione congiunta è accettata, il formato v6 ne registra anche gli esponenti per impedire ai vecchi lettori di ignorarli. Il formato v7 conserva anche la media, la trasformazione e le direzioni complementari selezionate. Il lettore apre le versioni da v4 a v7 mantenendo la distribuzione salvata. Dalla fine della fase di scala i nuovi stati parziali conservano anche il dizionario già calcolato. Uno stato parziale precedente mantiene la propria codifica in ogni ripresa, perché le somme già raccolte dipendono dalle vecchie colonne. Per usare i nuovi attributi si avvia una coda nuova.
+
 
 ---
 
 ### 4 · Inferenza
 
-Sia nell'interfaccia interattiva sia nei pacchetti esportati, l'inferenza utilizza direttamente il grafo dei concetti e il cursore causale a stato costante:
+Il tokenizer dell'addestramento converte il prompt in identificatori. Il cursore legge i simboli nell'ordine, recupera i loro vettori dal checkpoint e aggiorna le tracce. Il prompt può contenere anche un solo simbolo. Per la prossima previsione basta l'ultima riga. Il cursore conserva i pochi predecessori necessari, senza accumulare una copia del prompt.
 
-1. **Aggiornamento in tempo costante $\mathcal{O}(D)$.** Ogni simbolo del prompt o generato aggiorna gli accumulatori causali della riga in frazioni di millisecondo senza dipendere dalla lunghezza del documento.
-2. **Valutazione esatta della distribuzione.** Per una singola posizione generata, il vettore $X_t \in \mathbb{R}^D$ viene standardizzato, proiettato in $\mathbb{R}^r$ e nel sottospazio canonico $\mathbb{R}^{d_c}$, instradato sui livelli del grafo e valutato sui soli concetti con responsabilità non trascurabile per formare $\theta(X_t) \in \mathbb{R}^\ell$; un singolo prodotto vettore-matrice $\theta(X_t) U_y^\top$ aggiorna esattamente la distribuzione gerarchica di base $p_{\mathrm{base}}(\cdot \mid X_t)$ su tutto il vocabolario $V = 32.000$ in pochi millisecondi su CPU.
-3. **Ispezionabilità completa per strato.** Conservando per ogni strato anche i centri compatti nello spazio originale delle caratteristiche di contesto accanto ai conteggi propri di ciascun livello, il grafo visualizza accuratamente per ogni nodo di ogni livello sia i simboli tipici in ingresso sia i simboli tipici in uscita, insieme agli archi multi-genitore e agli archi di esitazione.
+La riga standardizzata attraversa le proiezioni apprese. I concetti generali danno una distribuzione iniziale. I figli la affinano con i propri conteggi. L'operatore locale usa la posizione della riga rispetto al centro per correggere le probabilità. Se selezionata, la componente complementare confronta la stessa riga con le direzioni per esito salvate. La normalizzazione considera tutti i simboli. La generazione sceglie il massimo oppure campiona dalla distribuzione secondo la temperatura e immette il simbolo scelto nel cursore.
+
+Quando la matrice delle probabilità delle foglie supererebbe il minore tra 64 MiB e un sedicesimo del budget interno, la lettura finale dei conteggi sparsi procede per gruppi di colonne. Se la correzione semantica è attiva, una prima passata somma per ogni foglia $k$ i contributi di **tutto** il vocabolario al denominatore $Z_k=\sum_v p_{\mathrm{sopra}}(v\mid k)\exp(s_{kv})$. Ogni blocco usa lo stesso $Z_k$. Con poche foglie attive si può leggere direttamente la loro ascendenza. In validazione ed esportazione, più righe condividono la stessa lettura di ciascun blocco di colonne. Per ogni riga sommiamo in scala logaritmica i contributi di tutti i blocchi e conserviamo il punteggio del simbolo atteso. In questo modo la NLL usa la stessa probabilità della generazione senza tenere in memoria tutte le distribuzioni. I documenti mantengono prefissi separati. I conteggi sparsi, gli archi e i momenti locali continuano a occupare memoria.
 
 ---
 
@@ -267,12 +323,12 @@ Sia nell'interfaccia interattiva sia nei pacchetti esportati, l'inferenza utiliz
 
 Siano $n$ e $m$ righe e colonne di una tabella; nel dominio testuale siano $T$ la lunghezza del documento, $V$ la cardinalità del vocabolario, $D$ la larghezza della riga numerica causale, $r \le 32$ la dimensione del sottospazio di instradamento, $d_c = \min(D, \ell)$ la dimensione del sottospazio canonico condizionale, $\ell$ la dimensione della base bersaglio direzionale, $K_L$ i concetti dello strato di lavoro, $K_{\mathrm{tot}} = \sum_{l=1}^L K_l \approx 2{,}3\,K_L$ i concetti complessivi della gerarchia compattata geometricamente, $\mathrm{nnz}_{\mathrm{tot}} \ll K_{\mathrm{tot}} V$ gli elementi non nulli dei conteggi sparsi CSR, $K_{\mathrm{cond}}$ i concetti del livello condizionale e $N_b$ le righe di un blocco di streaming.
 
-| Operazione | Dominio tabulare relazionale | Tabellare causale unificato (ACAN 13.2) | Trasformatore ad attenzione densa ($L_{\mathrm{tr}}$ strati, larghezza $D_{\mathrm{tr}}$) |
+| Operazione | Dominio tabulare relazionale | Tabellare causale unificato (ACAN 13.3) | Trasformatore ad attenzione densa ($L_{\mathrm{tr}}$ strati, larghezza $D_{\mathrm{tr}}$) |
 |---|---|---|---|
 | Apprendimento di un blocco $N_b$ | $\mathcal{O}(n\,K_{\mathrm{tot}}\,m + n\,D_p^2)$ | $\mathcal{O}\!\big(N_b\,(D d_c + K_L r + d_c^2 + d_c\ell)\big)$ | $\mathcal{O}\!\big(N_b(L_{\mathrm{tr}} D_{\mathrm{tr}}^2 + L_{\mathrm{tr}} T D_{\mathrm{tr}} + V D_{\mathrm{tr}})\big)$ |
 | Distribuzione completa su $V$ | $\mathcal{O}(K_{\mathrm{tot}}\,m + D_p C)$ | $\mathcal{O}\!\big(K_L r + K_L V + D d_c + d_c \ell + V \ell\big)$, **indipendente da $T$** | $\mathcal{O}(L_{\mathrm{tr}} D_{\mathrm{tr}}^2 + L_{\mathrm{tr}} T D_{\mathrm{tr}} + V D_{\mathrm{tr}})$ |
 | Stato causale lungo il documento $T$ | $\mathcal{O}(1)$ per riga | $\mathcal{O}(D)$ **costante in $T$** | $\mathcal{O}(L_{\mathrm{tr}} T D_{\mathrm{tr}})$, lineare in $T$ |
-| Memoria di addestramento al crescere di $N$ | $\mathcal{O}(K_{\mathrm{tot}} m + K_{\mathrm{cond}} D_p^2)$ | $\mathcal{O}(\mathrm{nnz}_{\mathrm{tot}} + K_{\mathrm{cond}} d_c^2)$, **tasselli in cache** | $\mathcal{O}(L_{\mathrm{tr}} D_{\mathrm{tr}}^2 + V D_{\mathrm{tr}})$ + stato ottimizzatore |
+| Memoria di addestramento al crescere di $N$ | $\mathcal{O}(K_{\mathrm{tot}} m + K_{\mathrm{cond}} D_p^2)$ | $\mathcal{O}(\mathrm{nnz}_{\mathrm{tot}} + K_{\mathrm{cond}} d_c^2)$, più dizionario, archi, statistiche del grafo e blocchi di lavoro | $\mathcal{O}(L_{\mathrm{tr}} D_{\mathrm{tr}}^2 + V D_{\mathrm{tr}})$ + stato ottimizzatore |
 
 ---
 
@@ -280,7 +336,7 @@ Siano $n$ e $m$ righe e colonne di una tabella; nel dominio testuale siano $T$ l
 
 #### 6.1 · Ruolo di CPU, RAM e GPU
 
-Il motore unificato di ACAN 13.2 esegue **esclusivamente algebra lineare esatta su CPU** (prodotti matriciali in singola precisione, accumulo additivo in doppia precisione, matrici sparse CSR e sistemi lineari empirico-bayesiani via librerie BLAS/LAPACK), senza grafi di differenziazione automatica né discesa del gradiente:
+Il motore unificato di ACAN 13.3 esegue **esclusivamente algebra lineare esatta su CPU** (prodotti matriciali in singola precisione, accumulo additivo in doppia precisione, matrici sparse CSR e sistemi lineari empirico-bayesiani via librerie BLAS/LAPACK), senza grafi di differenziazione automatica né discesa del gradiente:
 
 1. **GPU non richiesta:** una scheda GPU non accelera l'apprendimento né l'inferenza del motore concettuale unificato. Investire in una GPU dedicata non produce benefici rispetto a una macchina con più core CPU e più RAM.
 2. **CPU (velocità di apprendimento):** il throughput (simboli al secondo) scala con il numero di core fisici e con il supporto vettoriale della CPU (AVX2 o AVX-512). Il worker rileva automaticamente la quota CPU del contenitore o dell'host e regola i thread BLAS fino a $8$ thread per processo (il punto ottimale per i blocchi matriciali di ACAN; oltre $8$–$16$ thread prevale l'overhead di sincronizzazione sui tasselli da $2.048$ righe).
@@ -301,13 +357,15 @@ Questi profili sono stime. Il budget interno guida il dimensionamento, mentre il
 
 1. **Stack Docker isolato con volume persistente (produzione / VPS / server dedicato):** distribuire il file Compose sigillato del rilascio verificato con frontend leggero e servizio worker dedicato su volume persistente, assegnando al worker tutti i core dedicabili (idealmente da $4$ a $8$ core) e la quota massima di RAM libera sul nodo; evitare di limitare il worker a $1$ singolo core quando l'host dispone di più core.
 2. **Esecuzione nativa locale su workstation Linux/macOS:** per addestramenti esplorativi o dataset molto grandi in ambiente controllato, l'esecuzione diretta in ambiente virtuale Python 3.12 elimina l'overhead di virtualizzazione e sfrutta direttamente la banda di memoria della workstation e lo storage NVMe locale.
-3. **Disciplina operativa su addestramenti lunghi:** lasciare la capacità massima concetti su modalità automatica dalla RAM; usare la pausa pulita prima di aggiornamenti o riavvii del nodo affinché lo stato additivo venga salvato atomicamente su disco e la ripresa prosegua senza interruzione della curva di validazione; per l'inferenza in produzione il modello salvato in formato v4 può girare anche su un nodo piccolo da $2$ vCPU e $2\text{ GB}$ di RAM poiché il cursore causale richiede memoria costante $\mathcal{O}(D)$.
+3. **Ripresa.** Prima di aggiornare il nodo usare la pausa con salvataggio. Per trasferire il modello verificare sul destinatario la versione del lettore e la RAM richiesta dai conteggi, dai momenti e dalla distribuzione sul vocabolario.
+
 
 ---
 
-### 7 · Caratterizzazione sperimentale (ACAN 13.2)
+### 7 · Verifiche sperimentali
 
-Tutti i risultati riportati in questa sezione sono stati misurati direttamente sulla versione corrente **ACAN 13.2** con il medesimo motore unificato, senza specializzazioni per dominio né scorciatoie esterne.
+Le sezioni 7.1–7.4 conservano i riferimenti storici della serie 13.2. La sezione 7.5 confronta la versione 13.3 con il commit di partenza sulle stesse partizioni.
+
 
 #### 7.1 · Dataset tabulari di riferimento
 
@@ -386,4 +444,61 @@ python benchmarks/streaming_review.py pressure
 python benchmarks/streaming_review.py language --data dati
 python benchmarks/streaming_review.py saturated --data dati
 python benchmarks/streaming_review.py characters --data dati
+```
+
+
+#### 7.5 · Verifica di ACAN 13.3
+
+Il confronto usa come riferimento il commit `72a64b8`. Si mantengono vocabolario, partizioni, seme 42, budget e configurazione del grafo. L'errore è la media di $-\log p(y_t\mid X_t)$ in nat, più bassa quando il modello assegna maggiore probabilità ai simboli effettivamente osservati. Le righe di calibrazione scelgono la lettura. Le righe di test sono escluse dal calcolo dei profili, dalle statistiche del grafo e dalla calibrazione.
+
+| Corpus | Vocabolario | Addestramento | Posizioni di test | 13.2 | 13.3 |
+|---|---:|---:|---:|---:|---:|
+| WikiText-2, parole | 32.000 | 450.000 | 8.192 | 5,9317 | 5,8357 |
+| WikiText-2, seconda porzione | 32.000 | 450.000 | 16.384 | 5,9029 | 5,8396 |
+| WikiText-2, massimo 32 foglie | 4.096 | 1.200.000 | 8.192 | 4,4026 | 4,3197 |
+| Tiny Shakespeare, caratteri | 61 | 50.000 | 8.192 | 2,1945 | 2,1396 |
+
+In una prova separata su un corpus privato, con i primi 4.194.304 token in ordine cronologico, 32.000 voci, seme 42 e budget interno di 1 GiB, la NLL sulle stesse 8.192 posizioni di test passa da 6,4130 sul riferimento a 6,3945 con la nuova codifica e a 6,3450 dopo il passo congiunto sullo stesso grafo salvato. La revisione precedente, con i profili fissati sui primi due milioni di simboli, otteneva 6,4260. La preparazione sul flusso intero distingue tutti i 6.727 simboli tardivi che prima condividevano la stessa rappresentazione. Il confronto include la selezione delle righe di calibrazione su 8.192 posizioni riservate. Le prove usano un limite di spazio virtuale di 4 GiB per processo. L’ordine cronologico serve a misurare la sensibilità ai simboli tardivi. La coda dell’app mescola invece i documenti.
+
+Su WikiText-2 con 32.000 voci entrambe le versioni finiscono con 128 foglie. Il miglioramento medio di 0,0960 nat corrisponde a circa il 9,2% in meno di perplessità. La differenza a favore della 13.3 compare in 48 blocchi su 64 di 128 posizioni contigue. L'intervallo descrittivo al 95% da 10.000 ricampionamenti dei blocchi con seme 42 è [0,0612, 0,1359] nat. Il confronto include la correzione dei confini fra documenti. È una misura dell'intera modifica. La NLL live può ancora salire tra due revisioni e usa una lettura diversa da quella calibrata a fine coda.
+
+Per una verifica successiva alla scelta delle colonne, il caso `extra` ripete l'addestramento e legge una porzione disgiunta del file di test. Scarta le prime 8.193 parole e legge le 16.385 successive in quattro blocchi da 4.096 previsioni. Il vantaggio è di 0,0633 nat e compare in 97 blocchi su 128. Con lo stesso ricampionamento l'intervallo descrittivo va da 0,0486 a 0,0785 nat. I due campioni appartengono allo stesso corpus.
+
+**Da dove viene il miglioramento.** Su WikiText-2 a 32.000 voci la calibrazione a tre pesi dava 5,8962 e 5,8750. Aggiungendo le direzioni complementari si misurano 5,8358 e 5,8403. Con la revisione dei legami e l’accumulo delle somme in doppia precisione si ottengono 5,8357 e 5,8396. Il guadagno principale viene dalle direzioni complementari. Su 128 foglie, 126 ricevono contributi da più genitori e per 81 il peso del padre principale è inferiore al 95%. Nessuna quota di genitori è imposta.
+
+**Coda da circa 45 milioni di token.** Il controllo usa lo stesso dizionario di tokenizzazione e le stesse partizioni nelle tre esecuzioni. Confrontando i checkpoint sugli stessi 64 blocchi di test da 256 posizioni, la NLL vale 5,6580 sul riferimento, 5,6854 nella revisione intermedia e 5,6201 dopo la correzione dei profili, dei confini e del campionamento. In quest’ultima esecuzione la massa del livello generale coincide con le 44.994.377 righe di apprendimento. Tutte le 2.013 foglie sono utilizzate. Il numero di foglie raggiunge il tetto consentito dal budget interno per 32.000 categorie. Questo dato da solo non indica il guadagno ottenibile aumentando la capacità.
+
+Tenendo fermo l’ultimo checkpoint, si stimano i tre pesi su 4.096 posizioni distribuite su 128 blocchi di calibrazione. Le due verifiche seguenti usano blocchi di test disgiunti, senza ristimare i pesi. Gli intervalli descrittivi del guadagno in nat derivano da 10.000 ricampionamenti accoppiati dei blocchi, con seme 42.
+
+| Test | Prima | Dopo | Blocchi migliorati | Intervallo al 95% |
+|---|---:|---:|---:|---:|
+| 16.384 posizioni già misurate | 5,6201 | 5,6071 | 50 su 64 | [0,0092, 0,0169] |
+| Altre 16.384 posizioni | 5,6104 | 5,5970 | 48 su 64 | [0,0090, 0,0179] |
+
+La calibrazione migliora la distribuzione finale a struttura fissa. Non cambia la crescita del grafo durante l’apprendimento. Tra i passi 201 e 225 la curva provvisoria passa da 5,3597 a 5,3582 su un altro campione. Una curva quasi piatta resta compatibile con un miglioramento del checkpoint rispetto alla coda precedente. Per confrontare due code occorre usare la stessa lettura e le stesse posizioni.
+
+**Controllo sul flusso intero.** A struttura e operatori locali fissi, si sono ricostruite le somme complementari ripercorrendo le 44.994.377 righe di training nell’ordine della coda. La calibrazione a quattro pesi porta la validazione finale sulle stesse 2.048 posizioni da 5,5118 a 5,3629. Sul primo test si passa da 5,6201 a 5,5401, con miglioramento in 52 blocchi su 64 e intervallo descrittivo del guadagno [0,0604, 0,1003]. Sul secondo si passa da 5,6104 a 5,5336. Sul sottocampione fisso di 4.096 posizioni del primo test il valore scende da 5,5455 usando le somme di 12 milioni di righe a 5,5361 usando l’intero flusso. Il grafo in entrambe le letture aveva già visto tutto il training. Questa prova isola il contributo delle somme aggiuntive, senza riaddestrare i legami della gerarchia.
+
+**Quanto conta il dettaglio del grafo.** Sull’ultimo checkpoint, prima della calibrazione congiunta, si prende una posizione ogni quattro nel primo test, per un totale di 4.096. Le frequenze generali danno 7,9433 nat, la base del grafo 5,8799 e la lettura completa 5,6206. Si può isolare l’informazione che distingue i figli dello stesso genitore. Si sommano le probabilità delle foglie lungo gli archi verso i genitori e si ridistribuisce la massa ai figli in proporzione alle frequenze di apprendimento pesate per gli stessi archi. Il termine locale resta fisso. Con questo passaggio su un livello la NLL sale a 5,6304 e peggiora in 57 blocchi su 64. Su tre livelli sale a 5,7496 e peggiora in 63 blocchi su 64. La prova misura il valore delle distinzioni già apprese. Per stimare il beneficio di ulteriori divisioni servirebbe confrontare grafi riaddestrati a budget diversi.
+
+**Verifica tabulare.** Con la ripartizione stratificata 80/20 dell'applicazione e i semi 0, 1 e 2 si ritrovano le accuratezze e le NLL di Iris, Wine, Breast Cancer Wisconsin, Vote e Sonar del §7.3. Su Letter UCI, seme 0, 16.000 righe di addestramento e 4.000 di test, entrambe le versioni danno 97,75% di accuratezza, NLL 0,09565 e 342 concetti di lavoro. Per Gioco si usa la ricostruzione sintetica dei test. Variando il seme dei dati da 0 a 7 con seme del modello 0 si ottengono 4, 4, 4, 4, 3, 4, 4, 4 concetti al primo livello in entrambe le versioni.
+
+**Memoria.** Ciascuna prova sintetica gira in un processo Linux distinto con limite dello spazio virtuale di 4 GiB. La colonna finale riporta il picco di memoria residente del processo.
+
+| Caso | Verifica | Picco RSS |
+|---|---|---:|
+| `prefix` | 300.000 righe da un documento, 32.000 voci, 606 colonne, blocco più grande di 16.384 righe | 820 MiB |
+| `pressure` | Revisione con 4.194.304 eventi e 12 livelli di conteggi, conservazione della massa | 714 MiB |
+| `reading` | 4.194.304 eventi, 2.013 foglie e 32.000 voci, normalizzazione su colonne in blocchi da 2.083 | 457 MiB |
+
+La prima prova misura la codifica e la continuità del prefisso. Il recupero semantico di un fatto a 300.000 simboli richiede una misura dedicata. Le altre due isolano singole fasi della coda. La somma dei conteggi sparsi e il costo delle nuove colonne dipendono dal corpus. Sulla prova linguistica a 32.000 voci il picco RSS è passato da circa 1.125 a 1.691 MiB. Il risparmio della lettura a blocchi interviene quando la matrice delle foglie è grande.
+
+**Riproduzione.** Impostare `DATA` alla cartella contenente `train.txt`, `valid.txt`, `test.txt` di WikiText-2 e `shakespeare.txt`. Per confrontare due revisioni usare lo stesso script con `PYTHONPATH` impostato sulla radice di ciascuna revisione. Le prove `prefix` e `reading` usano l'API 13.3.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH="$PWD"
+for caso in language extra saturated characters prefix pressure reading
+do
+    python benchmarks/streaming_review.py "$caso" --data "$DATA"
+done
 ```
