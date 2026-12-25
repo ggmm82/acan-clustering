@@ -6,7 +6,7 @@ table with one row per position ``t``:
 * predictor columns ``X_t in R^D`` combine the immediate outgoing profile ``E_x^(1)[w_t]`` and
   incoming distributional role ``U_y[w_t, :d_x]`` of the current token, exact local predecessor
   lags ``E_x^(2)[w_{t-1}], E_x^(2)[w_{t-2}]`` with presence masks, salience-gated multi-scale
-  exponential traces ``ema_h`` over ``E_x^(2)``, the unbounded whole-prefix mean ``global_prefix``,
+  memberships and reconstruction residuals with their causal trace, exponential traces ``ema_h`` over ``E_x^(2)``, the unbounded whole-prefix mean ``global_prefix``,
   ``log(1 + t)``, and the current token's informational salience ``g(w_t)``;
 * the last ``L`` columns of ``encode_table`` are the bounded unit-sphere target vector
   ``Y_t = U_y[w_{t+1}]`` of the next token to predict.
@@ -70,7 +70,93 @@ def _positive_deviance(observed, expected):
     return np.where(delta > 0, np.sqrt(np.maximum(2 * divergence, 0.)), 0.)
 
 
-def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False):
+def profile_events(documents, vocabulary, eos, seed, limit=2_000_000, progress=None):
+    """Sample real training positions, with at least one per observed symbol.
+
+    A row holds the target and its four predecessors (nearest first). Keep the
+    lowest random priorities overall, plus the minimum within each symbol not
+    retained. Conditional on the sample size per symbol, its observations are
+    exchangeable. No transition is ever formed between sampled rows.
+    """
+    if limit < 1:
+        raise ValueError('Il campione deve contenere almeno una posizione.')
+    rng = np.random.default_rng(seed)
+    mass = np.zeros(vocabulary, np.int64)
+    best = np.full(vocabulary, np.inf)
+    examples = np.zeros((vocabulary, 5), np.int32)
+    rows = np.empty((0, 5), np.int32)
+    keys = np.empty(0)
+    threshold = np.inf
+    # Stage many small documents together. No buffer references a source
+    # document after it has been consumed, even when documents are views.
+    capacity = min(65536, limit)
+    buffer = np.empty((capacity, 5), np.int32)
+    pending_rows, pending_keys = [], []
+    total = used = pending = 0
+
+    def compact():
+        nonlocal rows, keys, threshold, pending
+        if not pending:
+            return
+        rows = np.concatenate([rows] + pending_rows)
+        keys = np.concatenate([keys] + pending_keys)
+        pending_rows.clear()
+        pending_keys.clear()
+        pending = 0
+        if len(keys) > limit:
+            keep = np.argpartition(keys, limit - 1)[:limit]
+            rows, keys = rows[keep], keys[keep]
+            threshold = keys.max()
+
+    def collect(batch):
+        nonlocal total, pending
+        labels = batch[:, 0]
+        total += len(batch)
+        mass[:] += np.bincount(labels, minlength=vocabulary)
+        priorities = rng.random(len(batch))
+        np.minimum.at(best, labels, priorities)
+        chosen = priorities == best[labels]
+        examples[labels[chosen]] = batch[chosen]
+        take = priorities < threshold
+        if take.any():
+            pending_rows.append(batch[take])
+            pending_keys.append(priorities[take])
+            pending += len(pending_keys[-1])
+            if pending >= limit:
+                compact()
+        if progress is not None:
+            progress(total)
+
+    for doc in documents:
+        ids = np.asarray(doc).reshape(-1)
+        if not len(ids):
+            continue
+        if ids.min() < 0 or ids.max() >= vocabulary:
+            raise ValueError('Simbolo fuori vocabolario nella base dei profili.')
+        start = 0
+        while start < len(ids):
+            n = min(capacity - used, len(ids) - start)
+            for lag in range(5):
+                pad = min(n, max(0, lag - start))
+                buffer[used:used + pad, lag] = eos
+                if pad < n:
+                    buffer[used + pad:used + n, lag] = ids[start + pad - lag:start + n - lag]
+            used += n
+            start += n
+            if used == capacity:
+                collect(buffer)
+                used = 0
+    if used:
+        collect(buffer[:used])
+    compact()
+    represented = np.bincount(rows[:, 0], minlength=vocabulary)
+    missing = (mass > 0) & (represented == 0)
+    if missing.any():
+        rows = np.vstack((rows, examples[missing]))
+    return rows, mass
+
+
+def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False, starts=None, events=None):
     """Build target vectors and dual context bases from evidence above independence.
 
     The historical function name is public. Only a pre-change partial fit needs
@@ -84,9 +170,17 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
     """
     V = max(int(vocabulary), 2)
     eos = int(eos)
-    ids = np.asarray(ids, np.int64).reshape(-1)
-    ids = ids[(ids >= 0) & (ids < V)]
-    counts = np.bincount(ids, minlength=V).astype(np.float64) if len(ids) else np.zeros(V, np.float64)
+    if events is None:
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        ids = ids[(ids >= 0) & (ids < V)]
+        counts = np.bincount(ids, minlength=V).astype(np.float64)
+    else:
+        windows, counts = events
+        ids = windows[:, 0]
+        included = np.bincount(ids, minlength=V)
+        # Reconstruct the mass of each stratum, at the common sample scale.
+        ratio = len(ids) / max(float(counts.sum()), 1.)
+        multiplier = (ratio * counts / np.maximum(included, 1)).astype(np.float32)
     total = max(float(counts.sum()), 1.0)
     pi = (counts + 0.5) / (total + 0.5 * V)
 
@@ -94,11 +188,24 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
     d_x = max(4, min(int(context_dim) if context_dim is not None else min(56, L), L))
     rng = np.random.default_rng(int(seed))
 
+    # A sampled corpus may contain several separate documents without EOS.
+    document = None if starts is None else np.cumsum(starts, dtype=np.int32)
     rows_l, cols_l, wts_l = [], [], []
+    if events is not None:
+        valid = np.ones(len(ids), bool)
     for lag, weight, blk in ((1, 1.0, 0), (2, 0.5, 1), (3, 0.25, 1), (4, 0.15, 1)):
+        if events is not None:
+            valid &= windows[:, lag] != eos
+            if valid.any():
+                rows_l.append(blk * V + windows[valid, lag])
+                cols_l.append(ids[valid])
+                wts_l.append(weight * multiplier[ids[valid]])
+            continue
         if len(ids) <= lag:
             continue
         valid = np.ones(len(ids) - lag, bool)
+        if document is not None:
+            valid &= document[:-lag] == document[lag:]
         for j in range(lag):
             valid &= (ids[j:len(ids) - lag + j] != eos)
         if not valid.any():
@@ -110,6 +217,7 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         wts_l.append(np.full(len(r), weight, np.float32))
 
     R = 2 * V
+    has_signal = False
     if rows_l:
         cnt = csr_matrix(
             (np.concatenate(wts_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
@@ -133,6 +241,7 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         score = score.astype(np.float32)
         keep = score > 0
         if keep.any():
+            has_signal = True
             mat = csr_matrix((score[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
             mat_t = mat.T.tocsr()
             k_proj = min(R, V, L + 12)
@@ -171,12 +280,30 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         raw_x1 = rng.standard_normal((V, d_x))
         raw_x2 = rng.standard_normal((V, d_x))
 
+    if events is not None:
+        # A rank-deficient QR completion can leave nonzero coordinates on
+        # empty rows. The training frequencies, not roundoff, define support.
+        absent = counts == 0 if has_signal else np.ones(V, dtype=bool)
+        for raw in (raw_y, raw_x1, raw_x2):
+            raw[absent] = 0.
     nrm_y = np.linalg.norm(raw_y, axis=1, keepdims=True)
     u_y = np.where(nrm_y > 1e-8, raw_y / np.maximum(nrm_y, 1e-8), 0.0)
     u_y = (u_y - (pi[:, None] * u_y).sum(0, keepdims=True)).astype(np.float32)
 
     e_x1 = _normalize_center_std(raw_x1, pi)
     e_x2 = _normalize_center_std(raw_x2, pi)
+    if events is not None:
+        # Without evidence a category contributes no semantic prediction.
+        # Distinguish such inputs with the projection of their unit vectors
+        # only AFTER fitting the empirical axes. Never tilt their output
+        # probability using a direction the corpus did not support.
+        empty = ((np.linalg.norm(raw_x1, axis=1) <= 1e-8)
+                 & (np.linalg.norm(raw_x2, axis=1) <= 1e-8)
+                 & (nrm_y[:, 0] <= 1e-8))
+        if empty.any():
+            projection = np.random.default_rng(seed).standard_normal((int(empty.sum()), d_x))
+            e_x1[empty] = projection / np.linalg.norm(projection, axis=1, keepdims=True)
+
     gates = token_salience_gates(pi, eos=eos)
     return dict(
         target_embeddings=u_y,
@@ -197,14 +324,15 @@ class MultiViewTabularEncoder:
     2. exact predecessor lags ``E_x^(2)[w_{t-1}], ..., E_x^(2)[w_{t-m+1}]`` with presence masks,
     3. salience-gated exponential traces ``ema_h`` over ``E_x^(2)``,
     4. unbounded whole-prefix salience-weighted mean ``global_prefix`` over ``E_x^(2)``,
-    5. ``log(1 + t)`` and the current token's informational salience ``g(w_t)``.
+    5. current concept coordinates and their exclusive trace,
+    6. ``log(1 + t)`` and the current token's informational salience ``g(w_t)``.
 
     ``encode_table`` appends the ``L`` target columns ``Y_t = U_y[w_{t+1}]`` at the right end of
     every row. ``features_document`` and ``step`` agree causally at every position.
     """
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, far_embeddings=None,
-                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0):
+                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -230,6 +358,14 @@ class MultiViewTabularEncoder:
         self.salience = np.asarray(salience, np.float32)
         self.max_local_order = max(1, int(max_local_order))
         self.ema_horizons = tuple(sorted({int(h) for h in ema_horizons if int(h) >= 2}))
+        # Rows contain [T, R] for the training dictionary. A checkpoint
+        # predating composition has no such columns.
+        self.coordinates = (np.empty((self.vocabulary, 0), np.float32) if coordinates is None
+                            else np.asarray(coordinates, np.float32))
+        if (self.coordinates.ndim != 2 or self.coordinates.shape[0] != self.vocabulary
+                or (self.coordinates.shape[1] and self.coordinates.shape[1] <= self.context_dim)):
+            raise ValueError('Coordinate concettuali incompatibili.')
+        self.concept_dim = max(0, self.coordinates.shape[1] - self.context_dim)
         self._names, self._slices = self._build_schema()
 
     def _build_schema(self):
@@ -240,6 +376,10 @@ class MultiViewTabularEncoder:
         for lag in range(1, self.max_local_order):
             names += [f'local_lag{lag}_{j}' for j in range(self.context_dim)]
         names += [f'local_mask_{lag}' for lag in range(1, self.max_local_order)]
+        if self.concept_dim:
+            axes = ([f'concept_{j}' for j in range(self.concept_dim)]
+                    + [f'residual_{j}' for j in range(self.context_dim)])
+            names += axes + ['ema_8_' + name for name in axes]
         slices['local'] = (start, len(names))
 
         for h in self.ema_horizons:
@@ -281,45 +421,76 @@ class MultiViewTabularEncoder:
     def view_slices(self):
         return dict(self._slices)
 
-    def _segment_views(self, seg):
-        """Compute causal view arrays on a single EOS-free segment (or ending with EOS)."""
+    @staticmethod
+    def _trace(x, h, initial):
+        """Exclusive exponential trace and carry, in the same precision as step_views."""
+        alpha = 1. / h
+        initial = np.asarray(initial, np.float64).reshape(1, -1)
+        inclusive, _ = lfilter([alpha], [1., alpha - 1.], x, axis=0, zi=(1. - alpha) * initial)
+        return np.vstack((initial, inclusive[:-1])).astype(np.float32), inclusive[-1].copy()
+
+    def _segment_views(self, seg, state=None):
+        """Carry the sufficient statistics across blocks of an EOS-free segment."""
+        if state is None:
+            state = self.initial_state()
         T = len(seg)
-        ex1 = self.context_embeddings[seg]
         ex2 = self.far_embeddings[seg]
-        role0 = self.target_embeddings[seg, :self.role_dim]
         gs = self.salience[seg][:, None]
         w_ex2 = gs * ex2
-
-        lag_blocks = [ex1, role0]
-        mask_cols = []
+        pos = state['pos_in_doc']
+        history = state['history']
+        recent = np.concatenate((np.asarray(history, np.int64), seg))
+        lag_blocks = [self.context_embeddings[seg], self.target_embeddings[seg, :self.role_dim]]
+        masks = []
         for lag in range(1, self.max_local_order):
+            start = max(lag - len(history), 0)
             blk = np.zeros_like(ex2)
-            msk = np.zeros((T, 1), np.float32)
-            if T > lag:
-                blk[lag:] = ex2[:-lag]
-                msk[lag:, 0] = 1.0
+            mask = np.zeros((T, 1), np.float32)
+            if T > start:
+                blk[start:] = self.far_embeddings[recent[len(history) + start - lag:len(recent) - lag]]
+                mask[start:] = 1.
             lag_blocks.append(blk)
-            mask_cols.append(msk)
-        local_x = np.hstack(lag_blocks + mask_cols) if mask_cols else np.hstack(lag_blocks)
-
+            masks.append(mask)
+        state['history'] = recent[-self.max_local_order:].tolist()
+        lag_blocks.extend(masks)
+        if self.concept_dim:
+            z = self.coordinates[seg]
+            past, state['previous'] = self._trace(z, 8, state['previous'])
+            lag_blocks.extend((z, past))
         ema_views = {}
         for h in self.ema_horizons:
-            alpha = 1.0 / float(h)
-            ema_arr = np.zeros_like(ex2)
-            if T > 1:
-                num = lfilter([alpha], [1.0, -(1.0 - alpha)], w_ex2[:-1], axis=0).astype(np.float32)
-                den = lfilter([alpha], [1.0, -(1.0 - alpha)], gs[:-1], axis=0).astype(np.float32)
-                ema_arr[1:] = num / np.maximum(den, 1e-6)
-            ema_views[h] = ema_arr
+            num, state['ema_num'][h] = self._trace(w_ex2, h, state['ema_num'][h])
+            den, carry = self._trace(gs, h, state['ema_den'][h])
+            state['ema_den'][h] = float(carry[0])
+            ema_views[h] = num / np.maximum(den, 1e-6)
 
-        glob_arr = np.zeros_like(ex2)
-        if T > 1:
-            wc = np.cumsum(gs[:-1], axis=0, dtype=np.float32)
-            ec = np.cumsum(w_ex2[:-1], axis=0, dtype=np.float32)
-            glob_arr[1:] = ec / np.maximum(wc, 1e-6)
-        log_pos = np.log1p(np.arange(T, dtype=np.float32))[:, None]
+        wc = np.cumsum(np.vstack((state['glob_den'], gs)), axis=0, dtype=np.float32)
+        ec = np.cumsum(np.vstack((state['glob_num'], w_ex2)), axis=0, dtype=np.float32)
+        state.update(glob_den=wc[-1, 0], glob_num=ec[-1].copy(), pos_in_doc=pos + T)
+        glob_arr = ec[:-1] / np.maximum(wc[:-1], 1e-6)
+        log_pos = np.log1p(np.arange(pos, pos + T).astype(np.float32))[:, None]
         global_x = np.hstack([glob_arr, log_pos, gs])
-        return dict(local_x=local_x, ema_views=ema_views, global_x=global_x)
+        return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views, global_x=global_x)
+
+    def blocks(self, ids, size=8192):
+        """Yield (start, views) with bounded workspace. Only EOS resets the prefix."""
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        state = self.initial_state()
+        for start in range(0, len(ids), size):
+            block = ids[start:start + size]
+            if block.min() < 0 or block.max() >= self.vocabulary:
+                raise ValueError('Token fuori vocabolario nella sequenza.')
+            cuts = np.flatnonzero(block == self.eos) + 1
+            if not len(cuts):
+                yield start, self._segment_views(block, state)
+                continue
+            offset = 0
+            for stop in cuts:
+                yield start + offset, self._segment_views(block[offset:stop], state)
+                state = self.initial_state()
+                offset = stop
+            if offset < len(block):
+                yield start + offset, self._segment_views(block[offset:], state)
 
     def extract_views(self, ids):
         """Extract causal view arrays across ``ids``, resetting causal state right after every ``eos``."""
@@ -331,19 +502,9 @@ class MultiViewTabularEncoder:
                 ema_views={h: np.zeros((0, self.context_dim), np.float32) for h in self.ema_horizons},
                 global_x=np.zeros((0, self.context_dim + 2), np.float32),
             )
-        if ids.min() < 0 or ids.max() >= self.vocabulary:
-            raise ValueError('Token fuori vocabolario nella sequenza.')
-
-        cuts = np.flatnonzero(ids == self.eos)
-        bounds, st = [], 0
-        for c in cuts:
-            bounds.append((st, int(c) + 1))
-            st = int(c) + 1
-        if st < T:
-            bounds.append((st, T))
-        if len(bounds) == 1:
-            return self._segment_views(ids)
-        parts = [self._segment_views(ids[a:b]) for a, b in bounds]
+        parts = [views for _, views in self.blocks(ids)]
+        if len(parts) == 1:
+            return parts[0]
         return dict(
             local_x=np.vstack([p['local_x'] for p in parts]),
             ema_views={h: np.vstack([p['ema_views'][h] for p in parts]) for h in self.ema_horizons},
@@ -380,7 +541,15 @@ class MultiViewTabularEncoder:
         pos = pos[(pos >= 0) & (pos < T)]
         if not len(pos):
             return np.zeros((0, self.width), np.float32)
-        return self.compact_features_from_views(self.extract_views(ids), pos)
+        order = np.argsort(pos, kind='stable')
+        ordered = pos[order]
+        out = np.empty((len(pos), self.width), np.float32)
+        for start, views in self.blocks(ids[:pos.max() + 1]):
+            lo, hi = np.searchsorted(ordered, [start, start + len(views['local_x'])])
+            take = order[lo:hi]
+            if len(take):
+                out[take] = self.compact_features_from_views(views, pos[take] - start)
+        return out
 
     def encode(self, ids, position=None):
         ids = np.asarray(ids, np.int64).reshape(-1)
@@ -411,6 +580,7 @@ class MultiViewTabularEncoder:
     def initial_state(self):
         return dict(
             history=[],
+            previous=np.zeros(self.coordinates.shape[1], np.float64),
             ema_num={h: np.zeros(self.context_dim, np.float64) for h in self.ema_horizons},
             ema_den={h: 0.0 for h in self.ema_horizons},
             glob_num=np.zeros(self.context_dim, np.float32),
@@ -448,6 +618,12 @@ class MultiViewTabularEncoder:
                 masks.append(np.float32(0.0))
         local_x = np.concatenate(lag_blocks + ([np.asarray(masks, np.float32)] if masks else [])).astype(np.float32)
 
+        previous = state['previous']
+        if self.concept_dim:
+            z = self.coordinates[token]
+            local_x = np.concatenate((local_x, z, previous.astype(np.float32)))
+            previous = 0.875 * previous + 0.125 * z.astype(np.float64)
+
         # Match _segment_views at every rounding boundary. lfilter holds
         # float64 state, then casts each trace before the division. Prefix
         # sums and the salience-weighted input are float32 in the table.
@@ -470,6 +646,7 @@ class MultiViewTabularEncoder:
             glob_den = glob_den + np.float32(g_t)
             next_state = dict(
                 history=hist[-self.max_local_order:],
+                previous=previous,
                 ema_num=ema_num,
                 ema_den=ema_den,
                 glob_num=glob_num,

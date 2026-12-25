@@ -164,6 +164,8 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertIsNotNone(done['progress']['baseline_nll'])
             self.assertLess(done['progress']['validation_nll'], done['progress']['baseline_nll'])
             self.assertTrue(done['progress']['concepts_per_level'])
+            self.assertEqual(done['progress']['trace_kind'], 'calibration')
+            self.assertEqual(done['progress']['best_validation_nll'], done['progress']['validation_nll'])
 
             jdir = store.directory('jobs', job['id'])
             self.assertTrue((jdir / 'answers.jsonl').is_file())
@@ -201,6 +203,9 @@ class TabularNextTokenTest(unittest.TestCase):
             structure=dict(phase='scale', done=22_500_000, piece=45_000_000, speed=20_000.0,
                            live_nll=10.373, label='scala'),
         )
+        profiles = dict(prog_scale, structure=dict(prog_scale['structure'], phase='profiles'))
+        out_profiles = _tabular_summary(profiles, cfg, status='running')
+        self.assertEqual(float(out_profiles.children[0].value), 0.)
         out_scale = _tabular_summary(prog_scale, cfg, status='running')
         self.assertAlmostEqual(float(out_scale.children[0].value), 1.0, places=1)
         prog_learn = dict(
