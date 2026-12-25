@@ -616,7 +616,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
     concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
-    col_note = f"spazio bersaglio PMI-vMF esatto (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    col_note = f"spazio del bersaglio (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
@@ -795,27 +795,25 @@ def _tabular_footprint_view(item):
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.2)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.3)', className='mt-3 mb-1'),
         html.Ul([
-            html.Li([html.B('Codifica tabellare causale senza collisioni: '),
-                     f"una riga numerica per posizione ({horizons_txt}) costruita nello spazio semantico PMI-vMF a doppio ruolo "
-                     f"(contesto, contesto remoto, salienza e target di dimensione L = {target_dim}"
+            html.Li([html.B('Una riga per posizione. '),
+                     f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
+                     f"Il simbolo successivo è il bersaglio (L = {target_dim}"
                      + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
-            html.Li([html.B('Unico motore tabellare con morfogenesi online: '),
-                     'lo stesso algoritmo tabellare di ACAN scopre la gerarchia multi-strato dei concetti e la espande online in '
-                     'concetti e strati (split bayesiano + unioni per ridondanza validate paired 1-SE fuori campione), scalando '
-                     'automaticamente con la RAM disponibile senza tetti fissi.']),
-            html.Li([html.B('Testa gerarchica CSR e operatore condizionale locale: '),
-                     'ogni livello accumula conteggi sparsi CSR lungo il DAG dei concetti; all\'interno dei concetti l\'operatore '
-                     'condizionale in forma chiusa nel sottospazio predittivo affina la distribuzione senza tabelle n-gram né memoria episodica.']),
+            html.Li("Nei nuovi addestramenti ogni simbolo porta le sue appartenenze ai concetti "
+                    "e la parte del profilo che i centri dei concetti non spiegano."),
+            html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
+                    "Per prevedere combina le frequenze dei concetti generali e specifici "
+                    "con la posizione della riga nel concetto."),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 13.2 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 13.3 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
-            ('Colonne target PMI-vMF (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
+            ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
@@ -1276,9 +1274,9 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 13.2 · tabellare unificato a grafo di concetti (PMI-vMF + morfogenesi online)', value='tabular-next')]),
-             html.Small("Ogni posizione del testo diventa una riga numerica causale (lag locali, tracce esponenziali pesate per salienza e prefisso intero) nello spazio PMI-vMF a doppio ruolo, "
-                        "appresa direttamente dallo stesso ConceptModel tabellare con testa gerarchica CSR e operatore condizionale locale.", className='text-muted d-block mb-2'),
+                          options=[dict(label='ACAN 13.3 · tabellare unificato a grafo di concetti', value='tabular-next')]),
+             html.Small("Il testo diventa una tabella di profili, appartenenze, residui e tracce del prefisso. "
+                        "Lo stesso ConceptModel delle tabelle predice il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
@@ -1298,7 +1296,7 @@ layout = html.Div([
                               html.Small('Massima lunghezza di un singolo documento tra due EOS; le colonne di prefisso leggono l’intero documento in O(1).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Base rango semantico L'),
                               dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
-                              html.Small('Larghezza base dello spazio target PMI-vMF (si espande fino a L=128 su vocabolari grandi).', className='text-muted d-block')], md=4),
+                              html.Small('Larghezza base dello spazio del bersaglio (si espande fino a L=128 su vocabolari grandi).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Orizzonte compatibilità'),
                               dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
                               html.Small('Mantenuto per compatibilità con le configurazioni salvate precedenti.', className='text-muted d-block')], md=4),

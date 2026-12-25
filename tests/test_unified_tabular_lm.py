@@ -6,6 +6,7 @@ Text is only a particular table: geometry from ``fit_chunks``, lexical head from
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -133,9 +134,10 @@ class CodecTest(unittest.TestCase):
 
     def test_the_table_is_the_context_columns_and_the_next_symbol(self):
         model = self.model
+        self.assertGreater(model.encoder.concept_dim, 0)
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
-        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'ema_', 'global_prefix',
+        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'concept_', 'residual_', 'ema_', 'global_prefix',
                     'log_prefix_length', 'salience_0')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
@@ -180,9 +182,15 @@ class CodecTest(unittest.TestCase):
         self.assertTrue(ConceptModel._is_sparse_counts(head['counts']))
         expected = big.distribution(big_docs[15][:12])
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'sparse_v4.safetensors'
+            path = Path(folder) / 'sparse_v5.safetensors'
             big.save(path)
             loaded = UnifiedTabularLM.load(path)
+            with patch.object(ConceptModel, '_tile_width', return_value=67):
+                tiled = UnifiedTabularLM.load(path)
+                self.assertTrue(tiled.graph()['nodes'])
+                np.testing.assert_allclose(tiled.distribution(big_docs[15][:12]), expected,
+                                           rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(tiled.logp(big_docs[15]), big.logp(big_docs[15]), atol=1e-5)
         self.assertTrue(ConceptModel._is_sparse_counts(loaded.model.observed_targets['y']['counts']))
         np.testing.assert_allclose(loaded.distribution(big_docs[15][:12]), expected, rtol=1e-5, atol=1e-6)
 
@@ -301,6 +309,12 @@ class ResumableFitTest(unittest.TestCase):
         phases = []
         old.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
                 checkpoint=lambda phase, state: phases.append(state))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'legacy.safetensors'
+            old.save(path)
+            loaded = UnifiedTabularLM.load(path)
+            self.assertEqual(loaded.encoder.concept_dim, 0)
+            np.testing.assert_allclose(loaded.logp(self.docs[22]), old.logp(self.docs[22]), atol=1e-5)
         scale = next(st for st in phases if st['phase'] == 'scale')
         scale.pop('codec')  # state format before the change
         fresh = UnifiedTabularLM(self.vocab, **opts)

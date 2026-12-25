@@ -262,7 +262,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Row([
                 dbc.Col([html.H5('1 · Il tuo testo (facoltativo)'), html.Small('Carica i tuoi documenti al passo 1 della pagina, «I tuoi documenti».', className='text-muted d-block'), html.P('Testo (.txt, .md, .py), .jsonl con un campo «text» per riga, documenti e archivi (.docx, .pdf, .epub, .zip), immagini (.png, .jpg, .webp, .bmp), suoni (.wav, .mp3, .ogg, .flac, .m4a) e video (.gif, .mp4, .webm, .mov): tutto diventa token da solo; per audio e video compressi il worker scarica ffmpeg la prima volta che serve. Le immagini diventano 32×32 a 256 colori, i suoni 8 kHz, le animazioni 16×16 a 4 fotogrammi al secondo.', className='small text-muted'), dcc.Dropdown(id='lm-corpus', placeholder='Scegli un testo già caricato')], md=6),
                 dbc.Col([html.H5('2 · Il progetto'),
-                         html.Small('ACAN 13.2 unificato: lo stesso ConceptModel tabellare applicato alla tabella causale del testo.', className='text-muted d-block mb-2'),
+                         html.Small('ACAN 13.3 unificato: lo stesso ConceptModel tabellare applicato alla tabella causale del testo.', className='text-muted d-block mb-2'),
                          dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello tabellare'),
                          html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
@@ -271,7 +271,9 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 dbc.Row([dbc.Col([dbc.Label(label), dbc.Input(id=id, type='number', value=value, min=lo, max=hi),html.Small(TRAINING_HELP.get(id,''),className='text-muted')], md=4, className='mb-2')
                          for label,id,value,lo,hi in [('Lunghezza dei pezzi di prova (token)','lm-length',256,16,2048),
                              ('Salva il modello ogni … passi','lm-save',100,1,10000),('Pezzi di testo per ogni controllo','lm-validation',8,1,64)]]),
-                html.P('Il testo diventa una tabella causale numerica PMI-vMF a doppio ruolo (lag locali, tracce esponenziali pesate per salienza e prefisso intero) letta direttamente dallo stesso ConceptModel tabellare: testa gerarchica CSR e operatore condizionale locale nel sottospazio predittivo, con capacità adattata automaticamente alla RAM.', className='small text-muted'),
+                html.P("Ogni riga descrive il testo già letto. Contiene i profili dei simboli vicini, "
+                       "le appartenenze ai concetti, i residui e le medie del prefisso. "
+                       "Il grafo stima le probabilità del prossimo simbolo.", className='small text-muted'),
                 html.P("Il testo viene diviso in tre parti che non si mescolano: una per imparare, una per controllare i progressi e scegliere i pesi, una per la verifica finale. Viene conservata sempre la copia migliore.", className='small text-muted'),
                 html.P("Il lavoro viene salvato ogni 5 minuti e a ogni pausa: un arresto improvviso fa perdere al massimo i passi dall'ultimo salvataggio.", className='small text-muted'),
             ], title='Impostazioni avanzate')], start_collapsed=True, className='my-3'),
@@ -303,7 +305,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 
 
 def manual_config(corpus, name, steps, length, save_steps, validation):
-    """A project of the manual form: the unified ACAN 13.2 tabular model."""
+    """A project of the manual form: the unified ACAN 13.3 tabular model."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=int(validation or 8), device='auto', chat_probes=True,
