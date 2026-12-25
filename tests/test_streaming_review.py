@@ -72,15 +72,74 @@ class StreamingReviewTests(unittest.TestCase):
         t = np.tile([.9999, .0001], (1000, 1))
         p = np.eye(2)
         certain = np.zeros(len(t), dtype=int)
-        self.assertEqual(model._routing_power([(t, p, certain)]), 1.)
+        layers = [(p, *model._count_mass_distinct(p))]
+        prior = np.full(2, .5)
+        self.assertEqual(model._calibrate_graph(layers, prior, [(t, certain)], (0.,)), (0., 1.))
         uncertain = certain.copy()
         uncertain[::10] = 1
-        power = model._routing_power([(t, p, uncertain)])
+        _, power = model._calibrate_graph(layers, prior, [(t, uncertain)], (0.,))
         self.assertEqual(power, .25)
         weights = model._reading_weights(t, power)
         np.testing.assert_allclose(weights.sum(1), 1.)
         self.assertGreater(weights[0, 1], t[0, 1])
         np.testing.assert_array_equal(t[0], [.9999, .0001])
+
+    def test_parent_smoothing_and_confidence_minimize_one_loss(self):
+        m = ConceptModel()
+        m.projection = {}
+        m.levels = [dict(), dict(parents=np.ones((1, 2)))]
+        counts = sparse.csr_matrix([[80., 20.], [1., 99.]])
+        layers = [(c, *m._count_mass_distinct(c)) for c in (np.array([[81., 119.]]), counts)]
+        grid = (1., 8., 32., 64.)
+        t = np.tile([[.9999, .0001], [.15, .85]], (2000, 1))
+        prior = np.array([.4, .6])
+        target_probabilities = np.array([[80. + 8. * .4, 20. + 8. * .6],
+                                         [1. + 8. * .4, 99. + 8. * .6]]) / 108.
+        truth = m._reading_weights(t, .25) @ target_probabilities
+        y = (np.random.default_rng(42).random(len(t)) > truth[:, 0]).astype(int)
+        kappa, power = m._calibrate_graph(layers, prior, [(t, y)], grid)
+        self.assertEqual(power, .25)
+        self.assertLess(kappa, 32.)
+
+    def test_split_signal_discounts_accidental_grouping_and_unique_outcomes(self):
+        x = np.tile([[-1.], [1.]], (40, 1))
+        y = np.tile([0, 1], 40)
+        # Same entropy, different information in the predictors.
+        self.assertAlmostEqual(ConceptModel._split_signal(x, y, 80), 1. - 1. / 79)
+        self.assertEqual(ConceptModel._split_signal(x, np.repeat([0, 1], 40), 80), 0.)
+        self.assertEqual(ConceptModel._split_signal(x, np.arange(80), 80), 0.)
+        self.assertEqual(ConceptModel._split_signal(x, y - 1, 80), 0.)
+
+    def test_operator_prior_follows_fractional_paths(self):
+        m = ConceptModel()
+        m.outcome = dict(categories=300)
+        upper = np.array([[.25, 1., 0.], [.75, 0., 1.]])
+        lower = np.array([[.4, .2], [.4, .8], [.2, 0.]])
+        m.levels = [dict(), dict(parents=upper)]
+        candidate = dict(cond={}, parents=lower)
+        prior = np.arange(12, dtype=np.float32).reshape(2, 3, 2)
+        with patch.object(m, '_solve_conditional', return_value=dict(W=prior)):
+            m._inherit_operators(candidate, dict(level=0))
+        op = candidate['cond']
+        np.testing.assert_allclose(op['prior_W'][op['prior_map']],
+                                   np.einsum('ij,ikl->jkl', upper @ lower, prior), rtol=1e-6)
+
+    def test_review_scores_the_normalized_conditional_law_on_disjoint_rows(self):
+        rng = np.random.default_rng(16)
+        x = rng.normal(size=(2400, 4))
+        y = (x[:, 0] > 0).astype(int)
+        m = ConceptModel(max_concepts=4, covariance=False, refine_rows=100)
+        m.fit_chunks(lambda skip=0: iter([(x[skip:], y[skip:])]), outcome=2,
+                     calibration=x[:100], calibration_outcome=y[:100], embeddings=m._unit_simplex_basis(2))
+        held = rng.normal(size=(400, 4))
+        targets = (held[:, 0] > 0).astype(int)
+        m._outcome_live_nll(m.encoder.transform(held[:200]), targets[:200])
+        head = m._live_head
+        self.assertIsNotNone(head['conditional'])
+        data = m.encoder.transform(held[200:])
+        scored = m._reading_logp(head, m._live_reading(head), targets[200:], lambda sl: m._rows_at(data, sl))
+        p = m.predict_proba(held[200:], 'external')[0]
+        np.testing.assert_allclose(scored, np.log(p[np.arange(200), targets[200:]]), atol=1e-6)
 
     def test_one_informative_parent_can_use_the_last_free_slot(self):
         rng = np.random.default_rng(42)
@@ -133,11 +192,21 @@ class StreamingReviewTests(unittest.TestCase):
         np.testing.assert_allclose(cand['statistics']['C'].sum(), len(y))
         np.testing.assert_array_equal(cand['counts'].sum(axis=0), counts[1:].sum(axis=0))
         _, xn, yn = sample(1600)
-        m._add_outcome(m.encoder.transform(xn), yn, identity=False)
+        old_stat = cand['statistics']
+        batch = m.encoder.transform(xn)
+        post = m._route(old_stat, batch, m._weights(0.))[0]
+        expected = m._statistics(post, batch)
+        m._add_outcome(batch, yn, identity=False)
+        for key in ('C', 'U', 'Q'):
+            np.testing.assert_allclose(cand['statistics'][key], old_stat[key] + expected[key])
         _, xc, yc = sample(300)
         # Reversed held-out evidence must not install even the donor merge.
         wrong = yc.copy()
         wrong[:300] = 1 - wrong[:300]
+        # Keep all calibration targets identical. Only independent rows
+        # can distinguish these two decisions.
+        fit = np.linspace(0, len(yc) - 1, 512, dtype=int)
+        wrong[fit] = yc[fit]
         self.assertFalse(m._outcome_review(m.encoder.transform(xc), wrong))
         self.assertEqual(len(m.levels), 1)
         self.assertIsNot(m.statistics, cand['statistics'])
