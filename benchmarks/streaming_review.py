@@ -1,7 +1,7 @@
 """Reproduce the streaming review benchmarks in separate Linux processes.
 
 Run with OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 and PYTHONPATH pointing at
-the checkout under test. Data are local files only. See acan/MODEL.md §7.
+the checkout under test. Data are local files only. Use --data for the corpus directory.
 """
 import argparse
 from collections import Counter

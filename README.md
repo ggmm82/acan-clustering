@@ -21,7 +21,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algorit
   instradamento a blocchi in singola precisione con propagazione d'albero
   $\mathcal{O}(N)$, conteggi sparsi compressi (CSR) per vocabolari estesi e
   capacità di concetti, strati e operatori condizionali derivata automaticamente
-  dalla RAM disponibile (`tabular_max_concepts=0`, nessun tetto fisso);
+  dalla RAM disponibile (`tabular_max_concepts=0`, limite automatico);
 - lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
   combinata con un operatore condizionale lineare intra-concetto in forma chiusa
   empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$, che scala
@@ -45,54 +45,44 @@ colonna mancante, il simbolo successivo. In generazione si aggiorna la
 stessa riga via via che il testo cresce. C'è un solo grafo predittivo.
 Le tabelle senza ordine continuano a usare i propri attributi.
 
-Lo stesso `ConceptModel` può proporre la divisione di una singola regione
-informativa. La accetta se migliora la lettura sulle righe di calibrazione.
-Quando il livello è pieno può unire due concetti fratelli e usare lo spazio
-liberato per dividere un altro concetto. L'intero scambio deve migliorare la
-previsione sulle righe di calibrazione. La fusione ordinaria continua a
-esaminare tutte le coppie a blocchi.
+### Quando il grafo cresce
 
-Quando nasce un livello, il modello misura su quali righe coincidono i
-concetti vecchi e quelli nuovi. Ogni figlio può avere più genitori in
-proporzione alle osservazioni condivise. Il grafo interattivo distingue
-le diramazioni dalle continuazioni di un ramo.
+Dentro ogni concetto il modello cerca differenze tra le righe che aiutino a
+distinguere gli esiti. Sottrae la separazione attesa per caso. Un gruppo
+molto eterogeneo può restare intero se gli attributi disponibili spiegano
+poco della sua variabilità.
 
-La proiezione iniziale può perdere differenze che diventano utili più
-avanti. Se la tabella numerica viene compressa e il budget lo consente,
-il modello accumula anche le somme per categoria e le correlazioni fra
-le colonne originali. Le direzioni complementari entrano nella stessa
-probabilità solo se migliorano la previsione su righe riservate.
+Durante la valutazione, il grafo corrente e la divisione proposta aggiornano
+centri, dispersioni e conteggi sugli stessi blocchi di apprendimento. I figli
+possono condividere più genitori in proporzione alle righe riconosciute in
+comune. Al limite di capacità il grafo può unire fratelli simili per liberare
+un posto. Una continuazione del ramo conserva un concetto già appreso.
 
-In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
-agli operatori che leggono il contesto. La calibrazione finale confronta
-le correzioni su un massimo di 4.096 righe, a blocchi di 256. Nella coda
-standard queste righe provengono da un massimo di 128 blocchi distribuiti
-sul testo riservato. La validazione finale usa blocchi separati. La NLL live
-usa un campione più piccolo, uguale per tutte le alternative. Il grafico
-mostra separatamente la calibrazione durante la crescita e la validazione
-del checkpoint.
+Il modello calibra insieme il peso dei genitori e quello dei concetti vicini.
+Usa le stesse probabilità per leggere i conteggi e correggerli in base al
+contesto. Se la proiezione comprime la tabella e la memoria lo consente,
+anche le direzioni complementari possono contribuire alla previsione.
 
-**Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
-originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
-la nuova codifica occorre avviare una nuova coda. I modelli completati
-continuano a usare i vettori salvati. Il lettore apre i formati da v4 a v7.
-Quando la calibrazione congiunta migliora la previsione oltre la soglia
-statistica, i suoi pesi vengono salvati in v6 oppure in v7 se sono state
-selezionate anche le coordinate complementari. Le vecchie code già oltre
-il prefisso iniziale non hanno le somme necessarie per ricostruirle.
-Per apprenderle dall’inizio serve una coda nuova. Aggiornare anche il server
-di destinazione prima di trasferire il modello.
+La scelta tra le strutture usa altre righe riservate. Si confrontano le
+probabilità assegnate all’esito corretto, incluse le correzioni locali. Il
+guadagno medio deve superare un errore standard delle differenze. Il numero
+di concetti misura la capacità del grafo. L’utilità di un nuovo livello
+dipende dall’informazione che aggiunge alla previsione.
 
-**Risultati locali.** Su WikiText-2 con 32.000 voci e 450.000 parole
-di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8357.
-Sulle 16.384 posizioni successive scende da 5,9029 a 5,8396.
-Su Letter l'accuratezza resta al 97,75%. [Protocollo, prove di memoria
-e risultati](acan/MODEL.md#75--verifica-di-acan-133).
+### Come leggere la NLL e riprendere una coda
 
-La documentazione matematica, informatica (incluse le modalità ottimali di
-esecuzione e dimensionamento hardware) e le verifiche sperimentali aggiornate ad
-ACAN 13.3 sono raccolte in un solo documento: [acan/MODEL.md](acan/MODEL.md)
-(visualizzato anche nelle schede Matematica e Informatica dell'interfaccia).
+La curva durante l’addestramento misura la perdita di calibrazione. La
+validazione del checkpoint usa blocchi separati quando disponibili.
+Per confrontare code diverse servono lo stesso vocabolario, gli stessi
+prefissi e le stesse posizioni di valutazione. Una NLL più bassa indica
+una probabilità media geometrica maggiore per gli esiti osservati.
+
+Riprendere una coda conserva la sua codifica e le somme accumulate. Per
+applicare il procedimento fin dalla prima divisione si avvia una coda nuova.
+Il checkpoint completato conserva i parametri necessari a generare testo.
+
+La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
+Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
@@ -147,7 +137,7 @@ Aprire `http://localhost:4000`.
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
    scala, crescita morfogenetica multi-strato adattiva alla RAM, telemetria e
    aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` (formato v5 con coordinate e conteggi sparsi CSR), pausa/ripresa continua
+   `.safetensors` con coordinate e conteggi sparsi CSR, pausa/ripresa continua
    con conservazione della curva NLL e generazione tramite cursore causale in
    memoria costante.
 
