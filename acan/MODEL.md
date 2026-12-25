@@ -94,18 +94,17 @@ Due simboli possono svolgere lo stesso ruolo e avere continuazioni diverse. Usar
 
 Prepariamo una tabella di profili osservati $a_v=[E_x^{(1)}[v],u_v[1:d_x]]$. Il primo livello di concetti si impara con la stessa regola delle tabelle, senza etichetta. Dato il profilo $a_v$, il peso di un concetto $k$ è proporzionale alla sua massa $M_k$ e alla verosimiglianza del profilo secondo quel concetto. Le appartenenze morbide $T_{vk}$ sommano a uno. Per descrivere i dettagli usiamo la seconda vista $f_v=E_x^{(2)}[v]$ e la frequenza di addestramento $n_v$.
 
-$$T_{vk}=\frac{M_k\,p(a_v\mid k)}{\sum_j M_j\,p(a_v\mid j)},\qquad
-\mu_k=\frac{\sum_v n_v T_{vk} f_v}{\sum_v n_v T_{vk}},\qquad
-R_v=f_v-\sum_k T_{vk}\mu_k.$$
+$$T_{vk}=\frac{M_k\,p(a_v\mid k)}{\sum_j M_j\,p(a_v\mid j)}.$$
+
+$$\mu_k=\frac{\sum_v n_v T_{vk} f_v}{\sum_v n_v T_{vk}},\qquad R_v=f_v-\sum_k T_{vk}\mu_k.$$
 
 Il centro è la media che minimizza la somma degli scarti quadratici pesati per quel gruppo. Una massa nulla dà centro zero. A centri fissati vale $F=T\mu+R$. Un simbolo può appartenere a più gruppi e conserva lo scarto dalla loro media. Questa identità riguarda il profilo compresso $F$. Non implica che la SVD sia invertibile o che il grafo conservi ogni dettaglio del testo.
 
 Il codec conserva $z_v=[T_v,R_v]$. Le righe di un documento hanno un ordine, quindi possiamo anche riassumere le coordinate già viste. L'aggiornamento usa l'orizzonte breve di otto passi.
 
-$$h_0=0,\qquad X_t\supset [z_{w_t},h_t],\qquad
-h_{t+1}=\frac{7}{8} h_t+\frac{1}{8} z_{w_t}.$$
+$$h_0=0,\qquad h_{t+1}=\frac{7}{8} h_t+\frac{1}{8} z_{w_t}.$$
 
-La riga osserva la traccia **prima** di inserirvi il simbolo corrente. Per esempio, alla seconda posizione la traccia contiene un ottavo delle coordinate della prima. Il bersaglio è ancora assente. Le medie più lunghe usano i profili descritti sotto. Una tabella senza ordine non riceve tracce temporali.
+La riga contiene $[z_{w_t},h_t]$ e osserva la traccia **prima** di inserirvi il simbolo corrente. Per esempio, alla seconda posizione la traccia contiene un ottavo delle coordinate della prima. Il bersaglio è ancora assente. Le medie più lunghe usano i profili descritti sotto. Una tabella senza ordine non riceve tracce temporali.
 
 #### 3.3 · Una singola riga numerica causale per ogni posizione del testo
 
@@ -170,9 +169,7 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
    **Come il contesto risale dai particolari al generale.** Una riga può appartenere per il 70% a una foglia e per il 30% a un'altra. Se entrambe hanno lo stesso unico padre, quel padre riceve il 100%. Se la seconda ha due padri in parti uguali, ne trasmette il 15% a ciascuno. Con $q^{(L)}=q$ e con le colonne della matrice dei legami $P$ normalizzate, la legge della probabilità totale dà
    $$q^{(l-1)}=P^{(l)}q^{(l)},\qquad \sum_c q_c^{(l-1)}=1.$$
    Così i conteggi della foglia e gli operatori dei suoi antenati interpretano la stessa riga. Quando gli operatori risiedono a un livello più generale $h<L$, si sottrae al predittore la media delle foglie, pesata con le stesse probabilità. Per un operatore nella foglia stessa si usano la sua media e la responsabilità locale $T_c^{(L)}$ con cui viene riconosciuta la riga. In quel caso non occorre risalire il grafo.
-   $$m_c(x)=\begin{cases}\sum_k q_k^{(L)}(x)\,\tilde\mu_k^{(L)} & h<L,\\ \mu_{x,c} & h=L,\end{cases}\qquad
-   r_c=\begin{cases}q_c^{(h)} & h<L,\\T_c^{(L)} & h=L,\end{cases}\qquad
-   \theta(x)=\sum_c r_c(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
+   $$m_c(x)=\begin{cases}\sum_k q_k^{(L)}(x)\,\tilde\mu_k^{(L)} & h<L,\\ \mu_{x,c} & h=L,\end{cases}\qquad r_c=\begin{cases}q_c^{(h)} & h<L,\\T_c^{(L)} & h=L,\end{cases}\qquad \theta(x)=\sum_c r_c(x) W_c^\top\big(\tilde x-m_c(x)\big).$$
    In assenza di legami fra due livelli si conserva la lettura indipendente. Anche i checkpoint precedenti mantengono le probabilità con cui erano stati calibrati.
 3. **Famiglia esponenziale esatta normalizzata.** La distribuzione predittiva finale inclina esponenzialmente la base gerarchica $p_{\mathrm{base}}$ lungo il parametro naturale $\theta(x)$ nella base bersaglio $U_y$:
    $$p(v \mid x) = \frac{p_{\mathrm{base}}(v \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_v \rangle\big)}{\sum_{v'=1}^{V} p_{\mathrm{base}}(v' \mid x)\,\exp\!\big(\beta\,\langle \theta(x),\, u_{v'} \rangle\big)}$$
