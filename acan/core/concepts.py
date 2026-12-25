@@ -1655,16 +1655,27 @@ class ConceptModel:
         return np.delete(arr, j, axis=0)
 
     @staticmethod
+    def _parent_operator(parents):
+        """Compile a fixed parent matrix once per reading, before tiling."""
+        from scipy import sparse
+        mat = np.asarray(parents)
+        nonzero = np.count_nonzero(mat)
+        if nonzero == mat.shape[1] and mat.shape[0]:
+            ids = mat.argmax(axis=0)
+            if np.all(mat[ids, np.arange(len(ids))] == 1.):
+                return ids
+        if mat.size > 4096 and nonzero < mat.size // 4:
+            return sparse.csc_matrix(mat)
+        return mat
+
+    @staticmethod
     def _apply_parents(p_mat, reading, dt):
-        p_arr = np.asarray(p_mat)
-        if p_arr.ndim == 2 and p_arr.shape[0] > 0 and p_arr.shape[1] > 0:
-            idx = p_arr.argmax(axis=0)
-            if np.count_nonzero(p_arr) == len(idx) and np.all(p_arr[idx, np.arange(len(idx))] == 1.):
-                return np.asarray(reading[idx], dtype=dt)
-            if p_arr.size > 4096 and np.count_nonzero(p_arr) < p_arr.size // 4:
-                from scipy import sparse
-                return sparse.csr_matrix(p_arr.T, dtype=dt) @ np.asarray(reading, dtype=dt)
-        return np.asarray(p_arr, dtype=dt).T @ reading
+        from scipy import sparse
+        if sparse.issparse(p_mat):
+            return p_mat.T.astype(dt, copy=False) @ np.asarray(reading, dtype=dt)
+        if p_mat.ndim == 1:
+            return np.asarray(reading[p_mat], dtype=dt)
+        return np.asarray(p_mat, dtype=dt).T @ reading
 
     @staticmethod
     def _add_counts_into(c, dest, dt):
@@ -1738,18 +1749,21 @@ class ConceptModel:
         if not width:
             return self._head_read(head)
         reading = _TiledReading(head, width)
+        reading.parents = ([self._parent_operator(p) for p in self._head_parents()]
+                           if head.get('shallow') and head.get('graph', True) else None)
         if (head.get('target_sum') is not None and head.get('embeddings') is not None
                 and head.get('semantic_weight', 1.) > 0):
             # One partition function over ALL categories, never a softmax per tile.
             z = np.zeros((reading.shape[0], 1))
             for cols in reading.tiles():
-                z += self._head_read(head, cols, normalizing=True)
+                z += self._head_read(head, cols, parents=reading.parents, normalizing=True)
             reading.normalizer = np.maximum(z, 1e-30)
         return reading
 
     def _reading_columns(self, probability, columns):
         if isinstance(probability, _TiledReading):
-            return self._head_read(probability.head, columns, normalizer=probability.normalizer)
+            return self._head_read(probability.head, columns, parents=probability.parents,
+                                   normalizer=probability.normalizer)
         return probability[:, columns]
 
     def _active_reading(self, head, active):
@@ -1834,7 +1848,8 @@ class ConceptModel:
         shallow = head.get('shallow') or []
         graph = bool(head.get('graph', True)) if graph is None else bool(graph)
         if shallow and graph:
-            parents = self._head_parents() if parents is None else parents
+            parents = ([self._parent_operator(p) for p in self._head_parents()]
+                       if parents is None else parents)
             for i, part in enumerate(shallow):
                 c_part = part['counts']
                 m_part = np.asarray(part['mass'], dt)
@@ -3275,13 +3290,14 @@ class ConceptModel:
             lv_sub = [(self._count_slice_cols(c_raw, uniq_y, dt_k),
                        mass.astype(dt_k), distinct.astype(dt_k))
                       for c_raw, mass, distinct in lv_stats]
+            operators = [self._parent_operator(p) if p is not None else None for p in parents]
             for kappa in eval_grid:
                 p_sub = None
                 kf_k = dt_k(kappa)
                 for l, (c_s, mk, dk) in enumerate(lv_sub):
                     w = kf_k * dk
                     if l < len(parents) and parents[l] is not None:
-                        base_sub = self._apply_parents(parents[l], p_sub, dt_k)
+                        base_sub = self._apply_parents(operators[l], p_sub, dt_k)
                     else:
                         base_sub = np.broadcast_to(prior_sub, (c_s.shape[0], prior_sub.size))
                     p_sub = (c_s + w[:, None] * base_sub) / (mk + w)[:, None]
@@ -3391,6 +3407,7 @@ class ConceptModel:
             return False
         t_cand = self._route(cand['statistics'], view, weights)[0]
         parents = [level.get('parents') for level in self.levels] + [self._measured_parents(cand)]
+        parents = [self._parent_operator(p) if p is not None else None for p in parents]
         lv_sub = []
         for c_raw in [*out['counts'], cand['counts']]:
             mass, distinct = self._count_mass_distinct(c_raw)

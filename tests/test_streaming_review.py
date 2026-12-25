@@ -196,7 +196,11 @@ class StreamingReviewTests(unittest.TestCase):
         matrix[:2, :3] = links
         matrix[2, 2] = 0.
         values = np.arange(128 * 7).reshape(128, 7).astype(float)
-        np.testing.assert_allclose(m._apply_parents(matrix, values, np.float32), matrix.T @ values)
+        operator = m._parent_operator(matrix)
+        self.assertTrue(sparse.issparse(operator))
+        np.testing.assert_allclose(m._apply_parents(operator, values, np.float32), matrix.T @ values)
+        single = m._parent_operator(np.eye(3)[:, [1, 0, 0, 2]])
+        np.testing.assert_array_equal(single, [1, 0, 0, 2])
 
     def test_incremental_parent_estimates_use_actual_routes_not_the_split_seed(self):
         m = ConceptModel(covariance=False)
@@ -282,8 +286,10 @@ class StreamingReviewTests(unittest.TestCase):
                     lv_stats=stats, sem_basis=rng.normal(size=(v, 3)).astype('f'), cache={})
         weights = m._live_weights(np.eye(k))
         expected = m._live_mixture(weights, head)
-        with patch.object(m, '_tile_width', return_value=7):
+        with patch.object(m, '_tile_width', return_value=7), \
+                patch.object(m, '_parent_operator', wraps=m._parent_operator) as compile_links:
             tiled = m._live_mixture(weights, head)
+        self.assertEqual(compile_links.call_count, 1)
         np.testing.assert_allclose(tiled, expected, rtol=2e-5, atol=1e-7)
         np.testing.assert_allclose(tiled.sum(1), 1., atol=1e-6)
 
