@@ -71,6 +71,23 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(with_prompt[:12], list(doc[:12]))
         self.assertEqual(len(with_prompt), 15)
 
+    def test_calibrated_weights_survive_export_and_invalid_weights_are_rejected(self):
+        model = self.fitted()
+        conditional = model.model.observed_targets['y']['conditional']
+        conditional['powers'] = (.85, 1.15)
+        doc = self.corpus(np.random.default_rng(42), docs=1)[0]
+        expected = model.logp(doc)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'model.safetensors'
+            model.save(path)
+            loaded = TabularNextTokenModel.load(path)
+            self.assertEqual(list(loaded.model.observed_targets['y']['conditional']['powers']), [.85, 1.15])
+            np.testing.assert_allclose(loaded.logp(doc), expected, atol=1e-5)
+            conditional['powers'] = (0., 1.)
+            model.save(path)
+            with self.assertRaisesRegex(ValueError, 'Pesi di calibrazione'):
+                TabularNextTokenModel.load(path)
+
     def test_graph_and_explain_show_the_concept_level(self):
         model = self.fitted()
         rng = np.random.default_rng(5)
@@ -164,8 +181,11 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertIsNotNone(done['progress']['baseline_nll'])
             self.assertLess(done['progress']['validation_nll'], done['progress']['baseline_nll'])
             self.assertTrue(done['progress']['concepts_per_level'])
+            self.assertEqual(done['progress']['trace_kind'], 'calibration')
+            self.assertEqual(done['progress']['best_validation_nll'], done['progress']['validation_nll'])
 
             jdir = store.directory('jobs', job['id'])
+            self.assertEqual(done['progress']['tokens_trained'], (jdir / 'train.bin').stat().st_size // 4)
             self.assertTrue((jdir / 'answers.jsonl').is_file())
             self.assertTrue((jdir / 'answer_paths.json').is_file())
 
@@ -201,6 +221,9 @@ class TabularNextTokenTest(unittest.TestCase):
             structure=dict(phase='scale', done=22_500_000, piece=45_000_000, speed=20_000.0,
                            live_nll=10.373, label='scala'),
         )
+        profiles = dict(prog_scale, structure=dict(prog_scale['structure'], phase='profiles'))
+        out_profiles = _tabular_summary(profiles, cfg, status='running')
+        self.assertEqual(float(out_profiles.children[0].value), 0.)
         out_scale = _tabular_summary(prog_scale, cfg, status='running')
         self.assertAlmostEqual(float(out_scale.children[0].value), 1.0, places=1)
         prog_learn = dict(

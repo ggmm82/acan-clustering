@@ -81,11 +81,12 @@ def test_error(store, job, model, tokenizer_dir, limit=64):
     from .media import error_by_kind, token_kinds
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
+    pieces = (np.asarray(blocks._block('test', index), np.int64)
+              for index in blocks.evaluation_indices('test', limit))
     values, targets = [], []
-    for index in blocks.evaluation_indices('test', limit):
-        piece = np.asarray(blocks._block('test', index), np.int64)
-        values.append(model.logp(piece, np.arange(1, len(piece))))
-        targets.append(piece[1:])
+    for logp, y in model.score_documents(pieces):
+        values.append(logp)
+        targets.append(y)
     if not values:
         return None
     every = np.concatenate(values)
@@ -107,12 +108,10 @@ def tabular_card(job, state, config, texts, licence, test):
     nll = state.get('validation_nll')
     levels = config.get('concepts_per_level') or []
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
-             '# ACAN 13.2 unified tabular next-token model (ConceptModel)', '',
-             'A unified tabular language model: every text position is encoded solely as a pure numeric causal tabular row',
-             '(exact dual-role PMI-vMF local lags, salience-weighted temporal traces, and unbounded document prefix)',
-             'whose target basis is the bounded unit-sphere PMI-vMF vector of the next token, learned directly by',
-             'ACAN ConceptModel as a multi-layer directed acyclic graph of general and fine concepts with closed-form',
-             'within-concept conditional operators.', '',
+             '# ACAN 13.3 unified tabular next-token model (ConceptModel)', '',
+             'The checkpoint stores the coordinates used to encode each prefix as a numeric row.',
+             'New training runs include concept memberships, reconstruction residuals and their causal trace.',
+             'The tabular ConceptModel reads the next token through its hierarchy and local operators.', '',
              '## Files', '', '- `model.pkl`: the fitted ConceptModel tabular checkpoint (safetensors).',
              '- `tokenizer/`: the tokenizer learned on the training text.',
              '- `acan/`: the standalone ACAN tabular runtime modules.',
