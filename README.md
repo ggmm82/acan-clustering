@@ -54,7 +54,9 @@ esaminare tutte le coppie a blocchi.
 
 In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
 agli operatori che leggono il contesto. La calibrazione finale confronta
-le correzioni su tutte le righe riservate, a blocchi di 256. La NLL live
+le correzioni su un massimo di 4.096 righe, a blocchi di 256. Nella coda
+standard queste righe provengono da un massimo di 128 blocchi distribuiti
+sul testo riservato. La validazione finale usa blocchi separati. La NLL live
 usa un campione più piccolo, uguale per tutte le alternative. Il grafico
 mostra separatamente la calibrazione durante la crescita e la validazione
 del checkpoint.

@@ -159,7 +159,7 @@ def _training_pieces(train, total, eos, seed, max_context, steps, legacy=False):
     return pieces
 
 
-def _fit_whole_corpus(store, identifier, config, directory, identity, train, total,
+def _fit_whole_corpus(store, identifier, config, directory, identity, train, total, blocks,
                       eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
                       pause_requested, budget=None):
     """One fit over the whole corpus: bounded warmup + single streaming pass, resumable.
@@ -169,7 +169,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
     rows. The state saved after each phase lets the next run go on from there.
     """
-    from .concept_trainer import record_answers
+    from .concept_trainer import calibration_pieces, record_answers
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
@@ -183,10 +183,11 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             if cleaned:
                 state['network_trace'] = cleaned
     limit = int(config.get('tabular_max_rows') or 0) or None
-    pieces = _training_pieces(train, total, eos, int(config.get('seed', 42)), max_context, steps,
-                              legacy=bool(resume and resume.get('codec') != 'profiles'))
+    legacy = bool(resume and resume.get('codec') != 'profiles')
+    pieces = _training_pieces(train, total, eos, int(config.get('seed', 42)), max_context, steps, legacy)
+    if not legacy:
+        calibration = calibration_pieces(blocks, config['validation_batches']) or calibration
     counted = {'rows': 0}
-
 
     def documents():
         # the documents of the corpus, bundle by bundle: the corpus is never held whole in memory
@@ -456,7 +457,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if model is not None:
         raise ValueError('Checkpoint del vecchio protocollo a passi: il modello ora si addestra in un solo fit '
                          'a blocchi sul corpus; avvia un nuovo progetto.')
-    return _fit_whole_corpus(store, identifier, config, directory, identity, train, total,
+    return _fit_whole_corpus(store, identifier, config, directory, identity, train, total, blocks,
                              eos, max_context, vocab_size, calibration, evaluation, state, steps,
                              tokenizer, kinds, pause_requested, budget=budget)
 

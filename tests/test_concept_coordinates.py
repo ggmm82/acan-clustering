@@ -95,6 +95,24 @@ class ProfileSamplingTest(unittest.TestCase):
             for actual, expected in zip(sorted(seen, key=lambda a: a[0]), docs):
                 np.testing.assert_array_equal(actual, expected)
 
+    def test_spread_calibration_excludes_every_judge_without_joining_prefixes(self):
+        from acan.lm.concept_trainer import calibration_pieces, judged_pieces
+        from acan.lm.corpus_data import Blocks
+        blocks = object.__new__(Blocks)
+        blocks.length = 5
+        for n in (1, 2, 31, 32, 33, 161, 1975):
+            blocks.counts = {'validation': n}
+            blocks.tokens = {'validation': np.repeat(np.arange(n), 6)}
+            tune, judge = judged_pieces(blocks, 16, disjoint=True)
+            selected = calibration_pieces(blocks, 16)
+            if n == 1:
+                self.assertIsNone(selected)
+                self.assertEqual(len(tune[0]) + len(judge[0]), 6)
+                continue
+            pool = np.setdiff1d(np.arange(n), [doc[0] for doc in judge])
+            want = pool[np.linspace(0, len(pool) - 1, min(len(pool), 128), dtype=int)]
+            np.testing.assert_array_equal(np.array(selected), np.repeat(want[:, None], 6, axis=1))
+
     def test_population_includes_rare_tail_and_preserves_real_contexts(self):
         from acan.lm.tabular_text import profile_events
         docs = [np.tile([1, 2, 1, 3], 100), np.arange(4, 25), np.array([4, 0, 7])]
