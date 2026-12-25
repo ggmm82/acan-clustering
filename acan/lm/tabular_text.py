@@ -70,7 +70,93 @@ def _positive_deviance(observed, expected):
     return np.where(delta > 0, np.sqrt(np.maximum(2 * divergence, 0.)), 0.)
 
 
-def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False, starts=None):
+def profile_events(documents, vocabulary, eos, seed, limit=2_000_000, progress=None):
+    """Sample real training positions, with at least one per observed symbol.
+
+    A row holds the target and its four predecessors (nearest first). Keep the
+    lowest random priorities overall, plus the minimum within each symbol not
+    retained. Conditional on the sample size per symbol, its observations are
+    exchangeable. No transition is ever formed between sampled rows.
+    """
+    if limit < 1:
+        raise ValueError('Il campione deve contenere almeno una posizione.')
+    rng = np.random.default_rng(seed)
+    mass = np.zeros(vocabulary, np.int64)
+    best = np.full(vocabulary, np.inf)
+    examples = np.zeros((vocabulary, 5), np.int32)
+    rows = np.empty((0, 5), np.int32)
+    keys = np.empty(0)
+    threshold = np.inf
+    # Stage many small documents together. No buffer references a source
+    # document after it has been consumed, even when documents are views.
+    capacity = min(65536, limit)
+    buffer = np.empty((capacity, 5), np.int32)
+    pending_rows, pending_keys = [], []
+    total = used = pending = 0
+
+    def compact():
+        nonlocal rows, keys, threshold, pending
+        if not pending:
+            return
+        rows = np.concatenate([rows] + pending_rows)
+        keys = np.concatenate([keys] + pending_keys)
+        pending_rows.clear()
+        pending_keys.clear()
+        pending = 0
+        if len(keys) > limit:
+            keep = np.argpartition(keys, limit - 1)[:limit]
+            rows, keys = rows[keep], keys[keep]
+            threshold = keys.max()
+
+    def collect(batch):
+        nonlocal total, pending
+        labels = batch[:, 0]
+        total += len(batch)
+        mass[:] += np.bincount(labels, minlength=vocabulary)
+        priorities = rng.random(len(batch))
+        np.minimum.at(best, labels, priorities)
+        chosen = priorities == best[labels]
+        examples[labels[chosen]] = batch[chosen]
+        take = priorities < threshold
+        if take.any():
+            pending_rows.append(batch[take])
+            pending_keys.append(priorities[take])
+            pending += len(pending_keys[-1])
+            if pending >= limit:
+                compact()
+        if progress is not None:
+            progress(total)
+
+    for doc in documents:
+        ids = np.asarray(doc).reshape(-1)
+        if not len(ids):
+            continue
+        if ids.min() < 0 or ids.max() >= vocabulary:
+            raise ValueError('Simbolo fuori vocabolario nella base dei profili.')
+        start = 0
+        while start < len(ids):
+            n = min(capacity - used, len(ids) - start)
+            for lag in range(5):
+                pad = min(n, max(0, lag - start))
+                buffer[used:used + pad, lag] = eos
+                if pad < n:
+                    buffer[used + pad:used + n, lag] = ids[start + pad - lag:start + n - lag]
+            used += n
+            start += n
+            if used == capacity:
+                collect(buffer)
+                used = 0
+    if used:
+        collect(buffer[:used])
+    compact()
+    represented = np.bincount(rows[:, 0], minlength=vocabulary)
+    missing = (mass > 0) & (represented == 0)
+    if missing.any():
+        rows = np.vstack((rows, examples[missing]))
+    return rows, mass
+
+
+def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eos=0, seed=42, *, legacy=False, starts=None, events=None):
     """Build target vectors and dual context bases from evidence above independence.
 
     The historical function name is public. Only a pre-change partial fit needs
@@ -84,9 +170,17 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
     """
     V = max(int(vocabulary), 2)
     eos = int(eos)
-    ids = np.asarray(ids, np.int64).reshape(-1)
-    ids = ids[(ids >= 0) & (ids < V)]
-    counts = np.bincount(ids, minlength=V).astype(np.float64) if len(ids) else np.zeros(V, np.float64)
+    if events is None:
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        ids = ids[(ids >= 0) & (ids < V)]
+        counts = np.bincount(ids, minlength=V).astype(np.float64)
+    else:
+        windows, counts = events
+        ids = windows[:, 0]
+        included = np.bincount(ids, minlength=V)
+        # Reconstruct the mass of each stratum, at the common sample scale.
+        ratio = len(ids) / max(float(counts.sum()), 1.)
+        multiplier = (ratio * counts / np.maximum(included, 1)).astype(np.float32)
     total = max(float(counts.sum()), 1.0)
     pi = (counts + 0.5) / (total + 0.5 * V)
 
@@ -97,7 +191,16 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
     # A sampled corpus may contain several separate documents without EOS.
     document = None if starts is None else np.cumsum(starts, dtype=np.int32)
     rows_l, cols_l, wts_l = [], [], []
+    if events is not None:
+        valid = np.ones(len(ids), bool)
     for lag, weight, blk in ((1, 1.0, 0), (2, 0.5, 1), (3, 0.25, 1), (4, 0.15, 1)):
+        if events is not None:
+            valid &= windows[:, lag] != eos
+            if valid.any():
+                rows_l.append(blk * V + windows[valid, lag])
+                cols_l.append(ids[valid])
+                wts_l.append(weight * multiplier[ids[valid]])
+            continue
         if len(ids) <= lag:
             continue
         valid = np.ones(len(ids) - lag, bool)
@@ -114,6 +217,7 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         wts_l.append(np.full(len(r), weight, np.float32))
 
     R = 2 * V
+    has_signal = False
     if rows_l:
         cnt = csr_matrix(
             (np.concatenate(wts_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
@@ -137,6 +241,7 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         score = score.astype(np.float32)
         keep = score > 0
         if keep.any():
+            has_signal = True
             mat = csr_matrix((score[keep], (coo.row[keep], coo.col[keep])), shape=(R, V), dtype=np.float32)
             mat_t = mat.T.tocsr()
             k_proj = min(R, V, L + 12)
@@ -175,12 +280,30 @@ def build_pmi_semantic_space(ids, vocabulary, embed_dim=64, context_dim=None, eo
         raw_x1 = rng.standard_normal((V, d_x))
         raw_x2 = rng.standard_normal((V, d_x))
 
+    if events is not None:
+        # A rank-deficient QR completion can leave nonzero coordinates on
+        # empty rows. The training frequencies, not roundoff, define support.
+        absent = counts == 0 if has_signal else np.ones(V, dtype=bool)
+        for raw in (raw_y, raw_x1, raw_x2):
+            raw[absent] = 0.
     nrm_y = np.linalg.norm(raw_y, axis=1, keepdims=True)
     u_y = np.where(nrm_y > 1e-8, raw_y / np.maximum(nrm_y, 1e-8), 0.0)
     u_y = (u_y - (pi[:, None] * u_y).sum(0, keepdims=True)).astype(np.float32)
 
     e_x1 = _normalize_center_std(raw_x1, pi)
     e_x2 = _normalize_center_std(raw_x2, pi)
+    if events is not None:
+        # Without evidence a category contributes no semantic prediction.
+        # Distinguish such inputs with the projection of their unit vectors
+        # only AFTER fitting the empirical axes. Never tilt their output
+        # probability using a direction the corpus did not support.
+        empty = ((np.linalg.norm(raw_x1, axis=1) <= 1e-8)
+                 & (np.linalg.norm(raw_x2, axis=1) <= 1e-8)
+                 & (nrm_y[:, 0] <= 1e-8))
+        if empty.any():
+            projection = np.random.default_rng(seed).standard_normal((int(empty.sum()), d_x))
+            e_x1[empty] = projection / np.linalg.norm(projection, axis=1, keepdims=True)
+
     gates = token_salience_gates(pi, eos=eos)
     return dict(
         target_embeddings=u_y,

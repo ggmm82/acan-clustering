@@ -101,6 +101,8 @@ def queue_table(items):
                 sub_txt = (f", blocco {structure['sub_step']}/{structure['sub_total']}"
                            if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
                 label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
+            elif phase == 'profiles':
+                label = f'profili dei simboli · {done:,} di {piece:,} token letti'
             elif phase in ('scale', 'levels', 'learn', 'head'):
                 names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
                          'head': 'conteggio della testa'}
@@ -515,7 +517,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     ready = bool(reading(progress))
     piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
     structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
-    fit_phases = ('network', 'scale', 'levels', 'learn', 'head')
+    fit_phases = ('network', 'profiles', 'scale', 'levels', 'learn', 'head')
     network_live = structure if structure.get('phase') in fit_phases else None
     speed = progress.get('tokens_per_second')
     live_speed = (network_live.get('speed') if network_live and network_live.get('speed') else None) or speed
@@ -526,6 +528,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     if status == 'completed':
         share = 100.0
         remaining = 0.0
+    elif phase_live == 'profiles':
+        share = 0.
+        remaining = None
     elif phase_live in ('scale', 'levels', 'learn', 'head'):
         done_r = int(network_live.get('done') or 0)
         piece_r = max(int(network_live.get('piece') or 0), 1)
@@ -574,6 +579,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
             adv_note = f"lettura testo: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
         else:
             adv_note = f"documento ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
+    elif phase_live == 'profiles':
+        adv_val = 'Profili dei simboli'
+        adv_note = f"{int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,} token letti"
     elif structure and structure.get('phase') in ('scale', 'levels', 'learn', 'head'):
         adv_val = structure.get('label') or structure.get('phase')
         if structure.get('piece'):
@@ -600,6 +608,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
                 if live_nll is not None else 'NLL di validazione')
     err_note += (f' · prima di leggere {before:.3f}' if before is not None else '') + _by_kind(progress.get('nll_by_kind'))
 
+    if progress.get('trace_kind') == 'calibration' and live_nll is not None:
+        err_note = 'NLL provvisoria sul campione di calibrazione'
     n_layers = len(c_levels)
     layers_val = f"{n_layers} {'strato' if n_layers == 1 else 'strati'}" if n_layers else 'in scoperta'
     layers_note = (
@@ -791,7 +801,7 @@ def _tabular_footprint_view(item):
     levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
     gates_txt = ' · '.join(f'{g:.2f}' for g in layer_gates) if layer_gates else '—'
     phase_txt = (f"{live.get('label') or phase_live} ({int(live.get('done') or 0):,} di {int(live.get('piece') or 0):,} righe)"
-                 if phase_live in ('scale', 'levels', 'learn', 'head') and live.get('piece')
+                 if phase_live in ('profiles', 'scale', 'levels', 'learn', 'head') and live.get('piece')
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
@@ -801,7 +811,7 @@ def _tabular_footprint_view(item):
                      f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
                      f"Il simbolo successivo è il bersaglio (L = {target_dim}"
                      + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
-            html.Li("Nei nuovi addestramenti ogni simbolo porta le sue appartenenze ai concetti "
+            html.Li("I profili coprono tutti i documenti di addestramento. Ogni simbolo porta le appartenenze ai concetti "
                     "e la parte del profilo che i centri dei concetti non spiegano."),
             html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
                     "Per prevedere combina le frequenze dei concetti generali e specifici "

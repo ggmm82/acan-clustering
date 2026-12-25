@@ -81,11 +81,12 @@ def test_error(store, job, model, tokenizer_dir, limit=64):
     from .media import error_by_kind, token_kinds
     folder = store.directory('jobs', job['id'])
     blocks = Blocks(folder, job['config']['sequence_length'], job['config']['seed'], job['config']['validation_batches'])
+    pieces = (np.asarray(blocks._block('test', index), np.int64)
+              for index in blocks.evaluation_indices('test', limit))
     values, targets = [], []
-    for index in blocks.evaluation_indices('test', limit):
-        piece = np.asarray(blocks._block('test', index), np.int64)
-        values.append(model.logp(piece, np.arange(1, len(piece))))
-        targets.append(piece[1:])
+    for logp, y in model.score_documents(pieces):
+        values.append(logp)
+        targets.append(y)
     if not values:
         return None
     every = np.concatenate(values)

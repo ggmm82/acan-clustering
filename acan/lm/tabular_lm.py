@@ -18,6 +18,7 @@ from .tabular_text import (
     CausalTabularTextEncoder,
     build_pmi_semantic_space,
     token_salience_gates,
+    profile_events,
 )
 
 STAT_KEYS = ('C', 'Cm', 'U', 'Q', 'PV', 'PP', 'PG')
@@ -158,16 +159,34 @@ class TabularNextTokenModel:
             self._doc_p90 = float(np.percentile(lengths, 90))
         return sample[:total], starts[:total]
 
-    def _ensure_causal_encoder(self, sequences, *, legacy=False, compose=True):
+    def _ensure_causal_encoder(self, sequences, *, codec='profiles', progress=None):
         if self.causal_encoder is not None:
             return self.causal_encoder
         source = sequences if callable(sequences) else lambda: iter(sequences)
-        sample, starts = self._sample_tokens(source)
-        compose = compose and not legacy
+        legacy = codec == 'sppmi'
+        compose = codec in ('concepts', 'profiles')
+        events = None
+        if codec == 'profiles':
+            lengths = []
+
+            def documents():
+                for doc in source():
+                    if len(lengths) < 65536:
+                        lengths.append(len(doc))
+                    yield doc
+
+            events = profile_events(documents(), self.vocabulary, self.eos, self.seed, progress=progress)
+            if lengths:
+                self._doc_p90 = float(np.percentile(lengths, 90))
+            sample, starts = events[0][:, 0], None
+            mass = events[1]
+        else:
+            sample, starts = self._sample_tokens(source)
+            mass = np.bincount(sample, minlength=self.vocabulary)
         L = self._target_width()
         d_ctx = min(L, max(8, min(56, (L * 7) // 16 if L >= 32 else L)))
         if self.embeddings is not None:
-            counts = np.bincount(sample, minlength=self.vocabulary).astype(np.float64) if len(sample) else np.zeros(self.vocabulary)
+            counts = mass.astype(np.float64)
             pi = (counts + 0.5) / max(float(counts.sum()) + 0.5 * self.vocabulary, 1.0)
             raw = np.asarray(self.embeddings[:, :L], dtype=np.float64)
             norms = np.linalg.norm(raw, axis=1, keepdims=True)
@@ -178,7 +197,7 @@ class TabularNextTokenModel:
         else:
             space = build_pmi_semantic_space(
                 sample, self.vocabulary, embed_dim=L, context_dim=d_ctx, eos=self.eos, seed=self.seed,
-                legacy=legacy, starts=starts if compose else None,
+                legacy=legacy, starts=starts if compose else None, events=events,
             )
             e_y = space['target_embeddings']
             e_x = space['context_embeddings']
@@ -190,7 +209,6 @@ class TabularNextTokenModel:
                 # An externally supplied basis also uses the same profile map.
                 e_x = e_far = CausalTabularTextEncoder(self.vocabulary, e_y).context_embeddings
             profiles = np.hstack((e_x, e_y[:, :e_x.shape[1]]))
-            mass = np.bincount(sample, minlength=self.vocabulary)
             size = min(1024, len(sample))
             ids = np.random.default_rng(self.seed).choice(self.vocabulary, size, p=mass / mass.sum())
             training = profiles[ids]
@@ -251,8 +269,22 @@ class TabularNextTokenModel:
             block = np.vstack(mats)
             yield (block, np.concatenate(targets)) if with_targets else block
 
-    def _collect_calibration(self, validation, limit=4096):
+    def _collect_calibration(self, validation, limit=4096, distributed=True):
         """Collect up to ``limit`` held-out causal rows for structure review and head calibration."""
+        if distributed:
+            n = sum(max(0, len(doc) - 1) for doc in validation)
+            if n > limit:
+                pos = np.linspace(0, n - 1, limit, dtype=np.int64)
+                rows, targets, offset = [], [], 0
+                for doc in validation:
+                    end = offset + len(doc) - 1
+                    lo, hi = np.searchsorted(pos, [offset, end])
+                    if hi > lo:
+                        indices = pos[lo:hi] - offset
+                        rows.append(self._numeric_rows(doc, indices))
+                        targets.append(np.asarray(doc)[indices + 1])
+                    offset = end
+                return np.vstack(rows), np.concatenate(targets)
         parts_x, parts_y, total = [], [], 0
         for bx, by in self._numeric_batches(validation, with_targets=True):
             room = int(limit) - total
@@ -293,7 +325,7 @@ class TabularNextTokenModel:
     # ---- learning ------------------------------------------------------------------
     def fit(self, sequences, max_rows=None, progress=None, calibration_sequences=None, space_sequences=None,
             resume=None, checkpoint=None, checkpoint_rows=0, learned=None):
-        """Learn from a corpus through the unified tabular ``ConceptModel`` (bounded warmup + single stream)."""
+        """Learn from a corpus through ``ConceptModel`` after a bounded-memory pass for the text profiles."""
         source = self._source(sequences, max_rows)
         validation = self._documents(calibration_sequences)
         if not validation:
@@ -306,11 +338,25 @@ class TabularNextTokenModel:
             source = lambda: iter(documents)
         # A partial fit stores sums in a particular basis. Never change that
         # basis under a running job, including after a second pause.
-        codec = resume.get('codec', 'sppmi') if resume else 'concepts'
-        if codec not in ('concepts', 'deviance', 'sppmi'):
+        codec = resume.get('codec', 'sppmi') if resume else 'profiles'
+        if codec not in ('profiles', 'concepts', 'deviance', 'sppmi'):
             raise ValueError('Codifica dello stato di addestramento non supportata.')
+        # A completed profile pass is part of the coordinate system of
+        # every accumulated moment. Reuse it across any number of resumes.
+        frozen = resume.get('text_encoder') if resume and codec == 'profiles' else None
+        if frozen is not None:
+            if frozen.vocabulary != self.vocabulary or frozen.eos != self.eos:
+                raise ValueError('Dizionario incompatibile con lo stato di ripresa.')
+            self.causal_encoder = self.encoder = frozen
+            self._names = list(frozen.feature_names)
+            self._doc_p90 = float(resume.get('doc_p90', 0.))
+
+        def profile_progress(count):
+            if progress is not None:
+                progress(dict(phase='profiles', rows=count, total=0, label='profili dei simboli'))
+
         enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source,
-                                          legacy=codec == 'sppmi', compose=codec == 'concepts')
+                                          codec=codec, progress=profile_progress)
         if progress is not None:
             progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
                           horizons=[f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
@@ -321,7 +367,7 @@ class TabularNextTokenModel:
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
-        held = self._collect_calibration(validation, limit=4096)
+        held = self._collect_calibration(validation, limit=4096, distributed=codec == 'profiles')
         answered = {'rows': -10**12}
 
         def head_progress(event):
@@ -406,7 +452,10 @@ class TabularNextTokenModel:
                     pass
 
         def save_phase(phase, snapshot):
-            checkpoint(phase, dict(snapshot, codec=codec))
+            state = dict(snapshot, codec=codec)
+            if codec == 'profiles':
+                state.update(text_encoder=enc, doc_p90=self._doc_p90)
+            checkpoint(phase, state)
 
         model.report = learn_progress
         try:
@@ -482,14 +531,17 @@ class TabularNextTokenModel:
         ordered = pos[order]
         for start, views in self.causal_encoder.blocks(ids[:pos.max(initial=0)]):
             lo, hi = np.searchsorted(ordered, [start + 1, start + len(views['local_x']) + 1])
-            for i in range(lo, hi, 256):
-                idx = order[i:min(i + 256, hi)]
+            for i in range(lo, hi, 2048):
+                idx = order[i:min(i + 2048, hi)]
                 block = pos[idx]
                 rows = self.causal_encoder.compact_features_from_views(views, block - start - 1)
-                probability, _ = self.model.predict_proba(rows, 'y')
-                chosen = probability[np.arange(len(block)), ids[block]]
-                out[idx] = np.log(np.maximum(chosen, 1e-300))
+                out[idx] = self.model.observed_logp(rows, 'y', ids[block])
         return out
+
+    def score_documents(self, sequences):
+        """Share probability tiles between documents while keeping prefixes separate."""
+        for rows, y in self._numeric_batches(sequences, with_targets=True):
+            yield self.model.observed_logp(rows, 'y', y), y
 
     def prepare_eval_batch(self, sequences, limit=2048):
         documents = self._documents(sequences)
@@ -509,12 +561,7 @@ class TabularNextTokenModel:
         if self.model is None or not batch or not len(batch.get('y', [])):
             return float(math.log(max(self.vocabulary, 2)))
         frame, targets = batch['frame'], batch['y']
-        losses = np.empty(len(targets), np.float64)
-        for start in range(0, len(targets), 256):
-            part = frame[start:start + 256]
-            probability, _ = self.model.predict_proba(part, 'y')
-            chosen = probability[np.arange(len(probability)), targets[start:start + 256]]
-            losses[start:start + 256] = np.log(np.maximum(chosen, 1e-300))
+        losses = self.model.observed_logp(frame, 'y', targets)
         if kinds is not None and state is not None:
             from .media import error_by_kind
             state['nll_by_kind'] = error_by_kind(losses, targets, kinds)

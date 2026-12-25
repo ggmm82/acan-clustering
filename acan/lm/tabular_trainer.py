@@ -143,7 +143,23 @@ class _Paused(Exception):
     """The corpus fit stops at a chunk boundary: the state of the last pass is kept."""
 
 
-def _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets, total,
+def _training_pieces(train, total, eos, seed, max_context, steps, legacy=False):
+    """Yield the original bundle ranges once, in shuffled order, on each pass."""
+    from .concept_trainer import corpus_bundles, piece_from_bundles
+
+    spans, offsets = (corpus_bundles(train, total, eos, seed, document_limit=None if legacy else max_context)
+                      if steps > 1 else ([(0, total)], np.array([0, total])))
+
+    def pieces():
+        for a, b in spans:
+            # Old sums and resume offsets require replaying the old order.
+            # Only that format treated original offsets as shuffled offsets.
+            yield piece_from_bundles(train, spans, offsets, a, b) if legacy else train[a:b]
+
+    return pieces
+
+
+def _fit_whole_corpus(store, identifier, config, directory, identity, train, total,
                       eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
                       pause_requested, budget=None):
     """One fit over the whole corpus: bounded warmup + single streaming pass, resumable.
@@ -153,7 +169,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
     the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
     rows. The state saved after each phase lets the next run go on from there.
     """
-    from .concept_trainer import piece_from_bundles, record_answers
+    from .concept_trainer import record_answers
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
@@ -167,17 +183,15 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             if cleaned:
                 state['network_trace'] = cleaned
     limit = int(config.get('tabular_max_rows') or 0) or None
-    spans = [(int(a), int(b)) for a, b in (bundles or [(0, total)])]
+    pieces = _training_pieces(train, total, eos, int(config.get('seed', 42)), max_context, steps,
+                              legacy=bool(resume and resume.get('codec') != 'profiles'))
     counted = {'rows': 0}
 
 
     def documents():
         # the documents of the corpus, bundle by bundle: the corpus is never held whole in memory
         counted['rows'] = 0                                # a pass reads the corpus once, however many times it is walked
-        for a, b in spans:
-            if a >= total:
-                break
-            piece = piece_from_bundles(train, bundles, bundle_offsets, a, min(b, total))
+        for piece in pieces():
             for doc in _split_documents(np.asarray(piece, np.int32), eos, max_context):
                 if len(doc) < 2:
                     continue
@@ -187,7 +201,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
                 yield doc
     started = time.perf_counter()
     phase_clock = {'phase': None, 'started': started, 'rows': 0}
-    names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
+    names = {'profiles': 'profili dei simboli', 'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
              'head': 'conteggio della testa'}
 
     def answers(model, rows, live=None):
@@ -201,7 +215,13 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         if phase is None:                          # a step of the search, not a phase of the fit
             return
         rows, piece = int(event.get('rows') or 0), int(event.get('total') or 0)
-        if not piece and phase in ('scale', 'learn'):
+        if phase == 'profiles':
+            # The codec sees a leading EOS too. Report original token rows.
+            rows = counted['rows']
+            if time.perf_counter() - phase_clock.get('profile_report', 0.) < 1. and rows < total:
+                return
+            phase_clock['profile_report'] = time.perf_counter()
+        if not piece and phase in ('profiles', 'scale', 'learn'):
             piece = int(total or 0)                # the rows of the table are the tokens read
         now = time.perf_counter()
         if phase != phase_clock['phase']:
@@ -249,8 +269,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
             live_val = float(live)
             state['validation_nll'] = live_val
             state['validation_perplexity'] = float(math.exp(min(live_val, 700.0)))
-            best_prev = state.get('best_validation_nll')
-            state['best_validation_nll'] = live_val if best_prev is None else min(live_val, float(best_prev))
+            state['live_calibration_nll'] = live_val
             trace = list(state.get('network_trace') or [])
             at = float(steps) * min(1.0, float(rows) / max(float(total), 1.0)) if total else float(steps)
             trace.append([round(at, 4), round(live_val, 4)])
@@ -259,7 +278,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['memory_peak_bytes'] = max(int(state.get('memory_peak_bytes') or 0), mem_b)
         state['process_peak_rss_kib'] = max(int(state.get('process_peak_rss_kib') or 0), mem_kib)
         shown_live = float(live) if live is not None else state.get('validation_nll')
-        state['structure'] = dict(phase=phase, done=rows, piece=piece, learned=rows, sub_step=1, sub_total=1,
+        state['structure'] = dict(phase=phase, done=rows, piece=piece,
+                                  learned=rows if phase != 'profiles' else state.get('tokens_trained', 0), sub_step=1, sub_total=1,
                                   speed=speed, live_nll=shown_live, seconds=elapsed,
                                   concepts=event.get('concepts'), levels=levels,
                                   cond_concepts=event.get('cond_concepts'),
@@ -310,11 +330,12 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
         state['network_graph'] = graph
         state['has_graph'] = True
     trace = list(state.get('network_trace') or [])
-    trace.append([float(steps), round(nll, 4)])
+    # The final judge belongs to the checkpoint history. Joining it to
+    # provisional calibration scores would draw a spurious last jump.
+    state['trace_kind'] = 'calibration'
     rows = int(counted['rows'])
-    best_prev = state.get('best_validation_nll')
     state.update(step=steps, tokens_trained=rows, validation_nll=nll, validation_perplexity=ppl,
-                 best_validation_nll=nll if best_prev is None else min(nll, float(best_prev)),
+                 best_validation_nll=nll,
                  tokens_per_second=rows / max(time.perf_counter() - started, 1e-3),
                  memory_peak_bytes=max(int(state.get('memory_peak_bytes') or 0), mem_b),
                  process_peak_rss_kib=max(int(state.get('process_peak_rss_kib') or 0), mem_kib),
@@ -336,7 +357,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, bun
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
                          piece, budget, identity, previous=None, should_pause=None):
     """Learn the unified ``ConceptModel`` hierarchy piece by piece on causal tabular rows with exact additive statistics."""
-    from .concept_trainer import corpus_bundles, previous_checkpoint
+    from .concept_trainer import previous_checkpoint
     from .media import token_kinds
 
     eos = tokenizer.eos_token_id
@@ -354,13 +375,6 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if int(config.get('total_steps') or 0) != steps:
         config['total_steps'] = steps
         store.set_config(identifier, config)
-
-    seed = int(config.get('seed', 42))
-    bundles, bundle_offsets = (
-        corpus_bundles(train, total, eos, seed)
-        if steps > 1
-        else ([(0, total)], np.array([0, total], dtype=np.int64))
-    )
 
     evaluation = judge if judge else tune
     # Held-out rows: tune when judge exists, otherwise the evaluation slice itself. They never take
@@ -429,6 +443,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
 
     state.update(
         tabular_next=True,
+        trace_kind='calibration',
         total_steps=steps,
         reading=dict(profile=config['routing_profile'], vocabulary=vocab_size),
     )
@@ -441,8 +456,8 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     if model is not None:
         raise ValueError('Checkpoint del vecchio protocollo a passi: il modello ora si addestra in un solo fit '
                          'a blocchi sul corpus; avvia un nuovo progetto.')
-    return _fit_whole_corpus(store, identifier, config, directory, identity, train, bundles, bundle_offsets,
-                             total, eos, max_context, vocab_size, calibration, evaluation, state, steps,
+    return _fit_whole_corpus(store, identifier, config, directory, identity, train, total,
+                             eos, max_context, vocab_size, calibration, evaluation, state, steps,
                              tokenizer, kinds, pause_requested, budget=budget)
 
 

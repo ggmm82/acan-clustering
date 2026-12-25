@@ -30,8 +30,10 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algorit
 
 ### Dal testo al prossimo simbolo
 
-Nei nuovi addestramenti il codec stima i profili dei simboli sul solo testo
-di apprendimento. La devianza misura quanto le associazioni superano quelle
+Nei nuovi addestramenti il codec legge tutto il testo di apprendimento
+prima di fissare le coordinate. Conta ogni simbolo e campiona le posizioni
+lungo il corpus, conservando almeno un esempio per ogni simbolo osservato.
+La devianza misura quanto le associazioni superano quelle
 attese sotto indipendenza. La SVD ne ricava coordinate compatte.
 `ConceptModel` raggruppa questi profili senza bersagli. Per ogni simbolo
 il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
@@ -53,7 +55,9 @@ esaminare tutte le coppie a blocchi.
 In previsione i pesi delle foglie risalgono lungo gli archi del grafo fino
 agli operatori che leggono il contesto. La calibrazione finale confronta
 le correzioni su tutte le righe riservate, a blocchi di 256. La NLL live
-usa un campione più piccolo, uguale per tutte le alternative.
+usa un campione più piccolo, uguale per tutte le alternative. Il grafico
+mostra separatamente la calibrazione durante la crescita e la validazione
+del checkpoint.
 
 **Ripresa di una coda precedente.** Lo stato parziale conserva la codifica
 originaria per mantenere coerenti le statistiche già apprese. Per utilizzare
@@ -63,8 +67,8 @@ e v5. Per trasferire un nuovo modello v5 occorre aggiornare anche il
 server di destinazione.
 
 **Risultati locali.** Su WikiText-2 con 32.000 voci e 450.000 parole
-di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8963.
-Sulle 16.384 posizioni successive scende da 5,9029 a 5,8830.
+di addestramento la NLL su 8.192 posizioni scende da 5,9317 a 5,8967.
+Sulle 16.384 posizioni successive scende da 5,9029 a 5,8829.
 Su Letter l'accuratezza resta al 97,75%. [Protocollo, prove di memoria
 e risultati](acan/MODEL.md#75--verifica-di-acan-133).
 

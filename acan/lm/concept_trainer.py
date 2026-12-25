@@ -72,10 +72,14 @@ def decision_text(blocks, limit, max_blocks=128, eos=None):
     return np.concatenate(kept) if kept else None
 
 
-def corpus_bundles(train, read, eos, seed, bundle_tokens=4096):
+def corpus_bundles(train, read, eos, seed, bundle_tokens=4096, *, document_limit=None):
     """Deterministic permutation of document-aligned bundles across ``train[:read]``."""
     spans, start = [], 0
-    max_bundle = 4 * bundle_tokens
+    # The open bundle contains fewer than bundle_tokens rows at each
+    # document start. Leave space for an entire permitted document even
+    # across a scan boundary. Keep historical spans for old partial fits.
+    max_bundle = (4 * bundle_tokens if document_limit is None else
+                  bundle_tokens + max(1, int(document_limit)))
     chunk = 4_000_000
     for offset in range(0, read, chunk):
         part = np.asarray(train[offset:min(offset + chunk, read)])

@@ -83,7 +83,110 @@ class CompositionTest(unittest.TestCase):
         self.assertEqual(list(zip(left, right)), [(2, 3), (4, 5)])
 
 
+class ProfileSamplingTest(unittest.TestCase):
+    def test_queue_shuffles_original_ranges_once_and_keeps_long_documents_intact(self):
+        from acan.lm.tabular_trainer import _training_pieces, _split_documents
+        docs = [np.r_[np.full(n, i + 1), 0] for i, n in enumerate((4096, 301000, 5678, 8200, 153))]
+        stream = np.concatenate(docs)
+        pieces = _training_pieces(stream, len(stream), 0, 42, 400000, 2)
+        for _ in range(2):
+            seen = [doc[1:] for part in pieces() for doc in _split_documents(part, 0, 400000)]
+            self.assertEqual(len(seen), len(docs))
+            for actual, expected in zip(sorted(seen, key=lambda a: a[0]), docs):
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_population_includes_rare_tail_and_preserves_real_contexts(self):
+        from acan.lm.tabular_text import profile_events
+        docs = [np.tile([1, 2, 1, 3], 100), np.arange(4, 25), np.array([4, 0, 7])]
+        windows, mass = profile_events(iter(docs), 28, 0, 11, limit=9)
+        np.testing.assert_array_equal(mass, np.bincount(np.concatenate(docs), minlength=28))
+        self.assertSetEqual(set(windows[:, 0]), set(np.flatnonzero(mass)))
+        self.assertLessEqual(len(windows), 9 + np.count_nonzero(mass))
+        self.assertEqual(len(windows[windows[:, 0] == 24]), 1)
+        np.testing.assert_array_equal(windows[windows[:, 0] == 24][0], [24, 23, 22, 21, 20])
+        np.testing.assert_array_equal(windows[windows[:, 0] == 4][:, 1:], 0)
+        again = profile_events(iter(docs), 28, 0, 11, limit=9)
+        np.testing.assert_array_equal(windows, again[0])
+
+    def test_exact_when_all_positions_fit_and_no_pairs_cross_boundaries(self):
+        from acan.lm.tabular_text import profile_events, build_pmi_semantic_space
+        docs = [np.array([1, 2, 0, 3, 4]), np.array([5, 6, 7, 8, 9])]
+        events = profile_events(docs, 10, 0, 10, limit=10)
+        with patch('acan.lm.tabular_text.csr_matrix', wraps=sparse.csr_matrix) as build:
+            build_pmi_semantic_space([], 10, events=events)
+        weights, (left, right) = build.call_args_list[0].args[0]
+        self.assertEqual(list(zip(left, right)), [(1, 2), (2, 0), (3, 4), (5, 6), (6, 7),
+                                                   (7, 8), (8, 9), (11, 0), (15, 7), (16, 8),
+                                                   (17, 9), (15, 8), (16, 9), (15, 9)])
+        np.testing.assert_allclose(weights, [1.] * 7 + [.5] * 4 + [.25] * 2 + [.15])
+
+    def test_missing_evidence_has_distinct_inputs_and_no_spurious_target_preference(self):
+        from acan.lm.tabular_text import profile_events, build_pmi_semantic_space
+        docs = [np.tile([1, 2, 3, 2, 1, 5], 30)]
+        events = profile_events(docs, 80, 0, 10, limit=16)
+        space = build_pmi_semantic_space([], 80, events=events, seed=10, embed_dim=8)
+        x, y = space['context_embeddings'][6:], space['target_embeddings'][6:]
+        self.assertEqual(len(np.unique(x, axis=0)), len(x))
+        np.testing.assert_allclose(y, np.broadcast_to(y[0], y.shape), atol=1e-6)
+
+    def test_no_associations_do_not_generate_artificial_targets(self):
+        from acan.lm.tabular_text import profile_events, build_pmi_semantic_space
+        events = profile_events([[1], [2], [3]], 8, 0, 10)
+        space = build_pmi_semantic_space([], 8, events=events)
+        np.testing.assert_array_equal(space['target_embeddings'], 0)
+        self.assertEqual(len(np.unique(space['context_embeddings'], axis=0)), 8)
+
+    def test_calibration_spans_the_held_documents_and_never_uses_a_target_in_its_row(self):
+        model = TabularNextTokenModel(20)
+        model.causal_encoder = CompositionTest.codec()
+        docs = [np.arange(1, 13), np.arange(5, 20)]
+        x, y = model._collect_calibration(docs, limit=5)
+        indices = np.linspace(0, 24, 5, dtype=np.int64)
+        expected = np.vstack([model.causal_encoder.features_document(doc[:-1]) for doc in docs])
+        np.testing.assert_array_equal(x, expected[indices])
+        np.testing.assert_array_equal(y, np.concatenate([d[1:] for d in docs])[indices])
+
+    def test_sampling_weights_reconstruct_the_relative_mass_of_each_symbol(self):
+        from acan.lm.tabular_text import build_pmi_semantic_space
+        windows = np.array([[1, 2, 0, 0, 0], [1, 3, 0, 0, 0], [3, 4, 0, 0, 0]], np.int32)
+        counts = np.array([0, 99, 0, 1, 0])
+        with patch('acan.lm.tabular_text.csr_matrix', wraps=sparse.csr_matrix) as build:
+            build_pmi_semantic_space([], 5, events=(windows, counts))
+        weights, (_, right) = build.call_args_list[0].args[0]
+        np.testing.assert_allclose(np.bincount(right, weights, minlength=5), 3 * counts / 100)
+
+
 class TiledReadingTest(unittest.TestCase):
+    def test_scoring_reuses_each_tile_across_contexts_including_the_global_normalizer(self):
+        rng = np.random.default_rng(42)
+        k, v = 7, 29
+        x = rng.normal(size=(520, 3))
+        y = rng.integers(v, size=len(x))
+        model = ConceptModel()
+        model.encoder = Encoder().fit_chunks([x])
+        model.labels = []
+        counts = sparse.csr_matrix(rng.poisson(.5, (k, v)).astype(np.float32))
+        mass, distinct = model._count_mass_distinct(counts)
+        head = dict(counts=counts, mass=mass[:, None], distinct=distinct[:, None],
+                    prior=rng.dirichlet(np.ones(v)), kappa=2., categories=np.arange(v))
+        model.observed_targets = {'y': head}
+        with patch.object(model, '_tile_width', return_value=8):
+            head['probability'] = model._prepare_reading(head)
+        def route(data, head):
+            return np.full((len(data[0]), k), 1. / k), data[0].astype(np.float32)
+        for beta in (0., 8.):
+            head['conditional'] = dict(beta=beta, basis=rng.normal(size=(v, 3)).astype(np.float32))
+            with patch.object(model, '_conditional_route', side_effect=route), \
+                    patch.object(model, '_route', side_effect=lambda _, data, w: (route(data, head)[0],)), \
+                    patch.object(model, '_seen', side_effect=lambda data: (data,)), \
+                    patch.object(model, '_weights', return_value=None):
+                model.statistics = {}
+                expected = np.log(model.predict_proba(x, 'y')[0][np.arange(len(x)), y])
+                with patch.object(model, '_reading_columns', wraps=model._reading_columns) as read:
+                    actual = model.observed_logp(x, 'y', y)
+                self.assertEqual(read.call_count, 4)
+                np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
     def test_one_partition_across_tiles_including_empty_leaves_and_many_parents(self):
         rng = np.random.default_rng(9)
         k, v = 75, 309

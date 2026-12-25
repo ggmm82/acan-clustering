@@ -297,7 +297,9 @@ class ResumableFitTest(unittest.TestCase):
         self.assertIn('learn', states)
         for phase in ('scale', 'learn'):
             again = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
-            again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
+            self.assertIn('text_encoder', states[phase])
+            with patch('acan.lm.tabular_lm.profile_events', side_effect=AssertionError('profiles already frozen')):
+                again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
             nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))
             self.assertEqual(again.concepts(), model.concepts())
             self.assertAlmostEqual(nll, fresh, places=6)
@@ -305,7 +307,7 @@ class ResumableFitTest(unittest.TestCase):
     def test_legacy_partial_fit_keeps_its_coordinates_on_repeated_resume(self):
         opts = dict(embed_dim=12, max_concepts=24, seed=5, refine_rows=200, chunk_rows=150)
         old = UnifiedTabularLM(self.vocab, **opts)
-        old._ensure_causal_encoder(self.docs[:18], legacy=True)
+        old._ensure_causal_encoder(self.docs[:18], codec='sppmi')
         phases = []
         old.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
                 checkpoint=lambda phase, state: phases.append(state))

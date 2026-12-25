@@ -75,6 +75,14 @@ L'intera matrice $K \times K$ dei costi di fusione si calcola così con un singo
 
 Due parole rare comparse insieme una sola volta possono avere un rapporto osservato/atteso molto alto. Per decidere quali associazioni rappresentare nello spazio limitato delle colonne, conta anche quante volte le osserviamo. Usiamo due blocchi di righe, uno per il predecessore immediato (peso 1) e uno per le distanze 2, 3 e 4 (pesi 0,5, 0,25 e 0,15). Le colonne corrispondono ai possibili simboli successivi. Un fine documento interrompe le coppie.
 
+**Come rappresentare anche i simboli che compaiono tardi.** Prima di fissare gli assi contiamo le $N$ posizioni di addestramento e le $n_v$ occorrenze di ciascun simbolo. Assegniamo a ogni posizione una priorità casuale indipendente, con seme riproducibile. Teniamo i due milioni di valori più bassi o tutte le posizioni se sono meno. Per ogni simbolo mancante aggiungiamo la sua posizione di priorità minima. Ogni esempio conserva i propri predecessori reali nel documento. La vicinanza nel campione non crea associazioni.
+
+Se restano $S$ esempi, di cui $s_v$ con simbolo finale $v$, il peso di ciascuno, prima del fattore di distanza, è
+
+$$w_v=\frac{S}{N}\frac{n_v}{s_v},\qquad s_v w_v=S\frac{n_v}{N}.$$
+
+A parità di $s_v$ le occorrenze di $v$ hanno la stessa probabilità di entrare. La seconda uguaglianza spiega perché garantire un esempio anche ai simboli rari conserva le proporzioni originali. Se $S=N$ ogni esempio pesa uno. Le frequenze di base provengono sempre dal conteggio completo. L'approssimazione riguarda la distribuzione dei contesti di ciascun simbolo.
+
 Chiamiamo $n_{rv}$ il conteggio pesato. Se riga e simbolo fossero indipendenti ci aspetteremmo $e_{rv}=n_{r\cdot}n_{\cdot v}/n_{\cdot\cdot}$. Per le celle con $n_{rv}>e_{rv}$ calcoliamo la radice della devianza di Poisson
 $$M_{rv}=\sqrt{2\left[n_{rv}\log(n_{rv}/e_{rv})-n_{rv}+e_{rv}\right]}.$$
 Tutte le altre celle valgono zero, incluse quelle assenti. A parità di rapporto, moltiplicare entrambi i conteggi per nove triplica il peso. Con frequenze frazionarie questa quantità misura una divergenza e non dà un valore di significatività. La matrice resta sparsa. Una SVD troncata approssimata per iterazione di sottospazio, $M\approx U_s\Sigma_sV_s^\top$, fornisce tre rappresentazioni. Indichiamo con $\pi$ le frequenze dei simboli regolarizzate con mezzo conteggio per simbolo.
@@ -85,6 +93,8 @@ Tutte le altre celle valgono zero, incluse quelle assenti. A parità di rapporto
 2. **Base di contesto immediato ($E_x^{(1)} \in \mathbb{R}^{V \times d_x}$):** estratta dalle prime $V$ righe dei vettori singolari sinistri $U_s \Sigma_s^{1/2}$, proiettata sulla sfera, centrata e standardizzata in $L^2(\pi)$. Cattura il ruolo sintattico e lessicale di transizione immediata del simbolo $w_t$ verso $w_{t+1}$.
 3. **Base di contesto ampio ($E_x^{(2)} \in \mathbb{R}^{V \times d_x}$):** estratta dalle seconde $V$ righe dei vettori singolari sinistri $U_s \Sigma_s^{1/2}$, normalizzata e standardizzata allo stesso modo. Cattura l'informazione contestuale e tematica dei simboli precedenti a distanza $\delta \ge 2$ e delle tracce di lungo raggio.
 4. **Salienza informativa ($g_{\mathrm{sal}}(v) \in [0{,}05,\, 1]$):** funzione monotona crescente dell'autoinformazione $-\log \pi_v$ ancorata tra il simbolo più frequente e il novantacinquesimo percentile, con $g_{\mathrm{sal}}(\langle\mathrm{eos}\rangle) = 0$.
+
+Se tutte le direzioni di un simbolo sono vuote, il codec ne distingue l'identità in ingresso con un vettore unitario ottenuto da una proiezione gaussiana a seme fisso. Un simbolo assente dal training ha la stessa coordinata bersaglio degli altri simboli assenti. La proiezione serve a distinguere ingressi privi di evidenza e non assegna loro una continuazione preferita.
 
 Per i dataset tabulari relazionali con $C$ classi discrete, il ruolo della base bersaglio $U_y$ è svolto senza alcuna modifica dall'esatto **simplesso regolare centrato di norma unitaria** $U_y \in \mathbb{R}^{C \times (C-1)}$ ottenuto per ortogonalizzazione di Helmert normalizzata ($\|u_c\|_2 = 1$, $\sum_{c=1}^C u_c = 0$), che nel caso binario ($C = 2$) coincide con $u_0 = -1$, $u_1 = +1$.
 
@@ -204,7 +214,7 @@ Per qualunque tabella grande — relazionale o testuale — il modello esegue un
    - confronta il grafo corrente e il candidato sulle stesse righe escluse dai conteggi. Per ciascun grafo si cerca un singolo $\kappa$ per tutta la catena, sulla stessa griglia. Con $g_i=\log p_{\mathrm{cand}}(y_i\mid x_i)-\log p_{\mathrm{corr}}(y_i\mid x_i)$ si promuove il candidato solo se $\bar g$ supera un errore standard accoppiato. Il confronto riguarda la lettura categoriale gerarchica prima del raffinamento condizionale. La regola è un criterio di selezione, non una garanzia sul test futuro.
    - in assenza di una crescita attiva, la coppia di concetti più ridondante sullo strato di lavoro può essere **unita** additivamente solo se non peggiora la log-verosimiglianza di calibrazione oltre un decimo dell'errore standard accoppiato.
 
-Sul testo si riservano fino a 4.096 righe di calibrazione. Con più di 256 esiti la lettura live usa al massimo 512 posizioni equidistanti tra quelle valide, scelte prima di confrontare le alternative. A parità di rilevamento tutte predicono gli stessi esiti. La testa finale usa una griglia più ampia. La NLL di test richiede un ulteriore insieme disgiunto. Sulle piccole tabelle il quinto riservato per calibrare la lettura rientra nei conteggi finali dopo la scelta dei parametri.
+Sul testo si riservano fino a 4.096 righe equidistanti lungo la sequenza di calibrazione. Ogni riga viene calcolata sul proprio prefisso originale. Con più di 256 esiti la lettura live usa al massimo 512 posizioni equidistanti tra quelle valide, scelte prima di confrontare le alternative. A parità di rilevamento tutte predicono gli stessi esiti. La lettura finale usa una griglia più ampia. Il grafico distingue la curva provvisoria di calibrazione dalla validazione del checkpoint. Se manca una partizione di validazione separata la misura finale riusa il campione riservato. La NLL di test richiede un ulteriore insieme disgiunto. Sulle piccole tabelle il quinto riservato per calibrare la lettura rientra nei conteggi finali dopo la scelta dei parametri.
 
 ---
 
@@ -245,7 +255,7 @@ Il sistema è strutturato in due componenti disaccoppiati comunicanti via HTTP a
 #### Tipizzazione tabulare e preparazione del corpus
 
 1. **Tabelle strutturate.** File CSV, fogli di calcolo, JSON, Parquet e ARFF vengono normalizzati separando attributi numerici e categoriali; statistiche di scala e dizionari vengono stimati esclusivamente sui dati di addestramento, preservando le omissioni come maschere esplicite senza imputazioni arbitrarie.
-2. **Corpus testuali e fasci documentali.** I documenti vengono tokenizzati su un vocabolario tipico di $V = 32.000$ simboli addestrato sul solo corpus di addestramento, separando ciascun documento con $\langle\mathrm{eos}\rangle$ affinché nessuna traccia temporale attraversi i confini di documento. Il flusso è raggruppato in fasci documentali permutati deterministicamente con seme fisso, mantenendo rigorosamente disgiunti addestramento, calibrazione e verifica.
+2. **Corpus testuali e fasci documentali.** I documenti vengono tokenizzati su un vocabolario tipico di $V = 32.000$ simboli addestrato sul solo corpus di addestramento, separando ciascun documento con $\langle\mathrm{eos}\rangle$ affinché nessuna traccia temporale attraversi i confini di documento. La coda mescola con seme fisso gli intervalli originali del training. Ogni intervallo viene letto una sola volta per passata. Un documento che rientra nel limite di contesto rimane intero anche se supera il normale blocco di lettura. I blocchi numerici trasferiscono lo stato del prefisso al blocco successivo. Oltre il limite configurato il documento viene suddiviso.
 
 ---
 
@@ -262,10 +272,10 @@ Su qualunque tabella — relazionale o causale da testo — l'unico motore conce
 
 ### 3 · Addestramento su un testo
 
-1. **Dal corpus al dizionario.** Il codec stima i profili su un massimo di due milioni di simboli di addestramento. Le coppie rispettano anche i confini dei documenti privi di marcatore finale. Dal dizionario estrae con reinserimento fino a 1.024 profili, con probabilità proporzionali alle frequenze. Applica la scoperta tabulare con un budget di 32 concetti per questa rappresentazione. Il criterio di generalizzazione determina il taglio entro il budget. Il grafo predittivo ha capacità separata e può apprendere molte più foglie.
+1. **Dal corpus al dizionario.** Una passata iniziale raccoglie i conteggi esatti e un campione distribuito su tutto il training. Con budget $B=2.000.000$ e vocabolario di dimensione $V$, il campione ha al massimo $B+V$ posizioni. Le priorità vengono confrontate a blocchi. Lo spazio per il campionamento è $O(B+V)$, indipendente dalla lunghezza del testo. Le coppie rispettano anche i confini dei documenti privi di marcatore finale. Dal dizionario estrae con reinserimento fino a 1.024 profili, con probabilità proporzionali alle frequenze. Applica la scoperta tabulare con un budget di 32 concetti per questa rappresentazione. Il criterio di generalizzazione determina il taglio entro il budget. Il grafo predittivo ha capacità separata e può apprendere molte più foglie.
 2. **Dal dizionario alle righe.** Le appartenenze del livello generale e i residui sono calcolati una volta per tutto il vocabolario. Il codec conserva la matrice delle coordinate. Il grafo temporaneo dei profili può essere liberato. Per ogni documento si producono a blocchi le righe del §3, con il prossimo simbolo come esito categoriale. Il prefisso iniziale stima scala e proiezioni predittive. Le somme, le tracce e i pochi predecessori attraversano i confini dei blocchi. Un nuovo documento azzera lo stato.
 3. **Dalle righe al grafo.** Il prefisso iniziale, di norma 20.000 righe, definisce la prima gerarchia. I blocchi successivi aggiornano statistiche, conteggi e momenti. A intervalli di circa 200.000 righe si valutano le modifiche della struttura e la lettura live. Lo stato parziale viene scritto con sostituzione atomica. Un'interruzione può richiedere la rilettura dei blocchi successivi all'ultimo salvataggio.
-4. **Dal grafo al checkpoint.** Sulle righe di calibrazione il modello sceglie quanto affidarsi ai genitori, come pesare le foglie e quanto correggere la distribuzione in funzione della posizione nella foglia. Il checkpoint v5 conserva coordinate, proiezioni, grafo, conteggi e operatori. Il lettore riconosce anche v4. Uno stato parziale precedente mantiene la propria codifica in ogni ripresa, perché le somme già raccolte dipendono dalle vecchie colonne. Per usare i nuovi attributi si avvia una coda nuova.
+4. **Dal grafo al checkpoint.** Sulle righe di calibrazione il modello sceglie quanto affidarsi ai genitori, come pesare le foglie e quanto correggere la distribuzione in funzione della posizione nella foglia. Il checkpoint v5 conserva coordinate, proiezioni, grafo, conteggi e operatori. Il lettore riconosce anche v4. Dalla fine della fase di scala i nuovi stati parziali conservano anche il dizionario già calcolato. Uno stato parziale precedente mantiene la propria codifica in ogni ripresa, perché le somme già raccolte dipendono dalle vecchie colonne. Per usare i nuovi attributi si avvia una coda nuova.
 
 
 ---
@@ -276,7 +286,7 @@ Il tokenizer dell'addestramento converte il prompt in identificatori. Il cursore
 
 La riga standardizzata attraversa le proiezioni apprese. I concetti generali danno una distribuzione iniziale. I figli la affinano con i propri conteggi. L'operatore locale usa la posizione della riga rispetto al centro per correggere le probabilità. La normalizzazione considera tutti i simboli. La generazione sceglie il massimo oppure campiona dalla distribuzione secondo la temperatura e immette il simbolo scelto nel cursore.
 
-Quando la matrice delle probabilità delle foglie supererebbe il minore tra 64 MiB e un sedicesimo del budget interno, la lettura finale dei conteggi sparsi procede per gruppi di colonne. Se la correzione semantica è attiva, una prima passata somma per ogni foglia $k$ i contributi di **tutto** il vocabolario al denominatore $Z_k=\sum_v p_{\mathrm{sopra}}(v\mid k)\exp(s_{kv})$. Ogni blocco usa lo stesso $Z_k$. Con poche foglie attive si può leggere direttamente la loro ascendenza. Questa scelta riduce la memoria persistente e può richiedere più calcolo per previsione. I conteggi sparsi, gli archi e i momenti locali continuano a occupare memoria.
+Quando la matrice delle probabilità delle foglie supererebbe il minore tra 64 MiB e un sedicesimo del budget interno, la lettura finale dei conteggi sparsi procede per gruppi di colonne. Se la correzione semantica è attiva, una prima passata somma per ogni foglia $k$ i contributi di **tutto** il vocabolario al denominatore $Z_k=\sum_v p_{\mathrm{sopra}}(v\mid k)\exp(s_{kv})$. Ogni blocco usa lo stesso $Z_k$. Con poche foglie attive si può leggere direttamente la loro ascendenza. In validazione ed esportazione, più righe condividono la stessa lettura di ciascun blocco di colonne. Per ogni riga sommiamo in scala logaritmica i contributi di tutti i blocchi e conserviamo il punteggio del simbolo atteso. In questo modo la NLL usa la stessa probabilità della generazione senza tenere in memoria tutte le distribuzioni. I documenti mantengono prefissi separati. I conteggi sparsi, gli archi e i momenti locali continuano a occupare memoria.
 
 ---
 
@@ -414,12 +424,12 @@ Il confronto usa come riferimento il commit `72a64b8`. Si mantengono vocabolario
 
 | Corpus | Vocabolario | Addestramento | Posizioni di test | 13.2 | 13.3 |
 |---|---:|---:|---:|---:|---:|
-| WikiText-2, parole | 32.000 | 450.000 | 8.192 | 5,9317 | 5,8963 |
-| WikiText-2, seconda porzione | 32.000 | 450.000 | 16.384 | 5,9029 | 5,8830 |
+| WikiText-2, parole | 32.000 | 450.000 | 8.192 | 5,9317 | 5,8967 |
+| WikiText-2, seconda porzione | 32.000 | 450.000 | 16.384 | 5,9029 | 5,8829 |
 | WikiText-2, massimo 32 foglie | 4.096 | 1.200.000 | 8.192 | 4,4026 | 4,3870 |
 | Tiny Shakespeare, caratteri | 61 | 50.000 | 8.192 | 2,1945 | 2,1818 |
 
-Con 32.000 voci entrambe le versioni finiscono con 128 foglie. Il miglioramento medio di 0,0355 nat corrisponde a circa il 3,5% in meno di perplessità. La differenza a favore della 13.3 compare in 56 blocchi su 64 di 128 posizioni contigue. L'intervallo descrittivo al 95% da 10.000 ricampionamenti dei blocchi con seme 42 è [0,0280, 0,0434] nat. Il confronto include la correzione dei confini fra documenti. È una misura dell'intera modifica. La NLL live può ancora salire tra due revisioni e usa una lettura diversa da quella calibrata a fine coda.
+Con 32.000 voci entrambe le versioni finiscono con 128 foglie. Il miglioramento medio di 0,0350 nat corrisponde a circa il 3,4% in meno di perplessità. La differenza a favore della 13.3 compare in 56 blocchi su 64 di 128 posizioni contigue. L'intervallo descrittivo al 95% da 10.000 ricampionamenti dei blocchi con seme 42 è [0,0275, 0,0431] nat. Il confronto include la correzione dei confini fra documenti. È una misura dell'intera modifica. La NLL live può ancora salire tra due revisioni e usa una lettura diversa da quella calibrata a fine coda.
 
 Per una verifica successiva alla scelta delle colonne, il caso `extra` ripete l'addestramento e legge una porzione disgiunta del file di test. Scarta le prime 8.193 parole e legge le 16.385 successive in quattro blocchi da 4.096 previsioni. Il vantaggio è di 0,0199 nat e compare in 95 blocchi su 128. Con lo stesso ricampionamento l'intervallo descrittivo va da 0,0127 a 0,0274 nat. I due campioni appartengono allo stesso corpus.
 

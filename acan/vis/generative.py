@@ -798,7 +798,9 @@ def register(app):
         points = [point for point in trace if len(point) <= 2 or point[2] is None]
         if points:                                              # the network inside the steps; the races are in «Dentro il passo»
             xs, ys = _trace_segments(points)
-            figure.add_scatter(x=xs, y=ys, mode='lines+markers', name='Validazione mentre impara',
+            label = ('Calibrazione durante la crescita' if metrics.get('trace_kind') == 'calibration'
+                     else 'Validazione mentre impara')
+            figure.add_scatter(x=xs, y=ys, mode='lines+markers', name=label,
                                marker=dict(size=5), line=dict(width=1.5))
         figure.update_layout(title='Errore di previsione · più basso è meglio', xaxis_title='Passi', yaxis_title='NLL',uirevision=f'{selected}:{history_mode}:{history_start if history_mode=="window" else 0}',xaxis={'rangeslider':{'visible':True}})
         max_x = max([row['step'] for row in history if 'step' in row] + [point[0] for point in trace] + [0.])

@@ -4007,6 +4007,87 @@ class ConceptModel:
         self.category_regions = {**getattr(self, 'category_regions', {}), label: reading}
         return {**report, 'applied': choice is not None}
 
+    def _conditional_route(self, data, head):
+        """Share the exact same responsibilities between prediction and held-out scoring."""
+        cond = head['conditional']
+        if cond.get('transport'):
+            # One recognition of the context. The same posterior drives
+            # the counts, the local centring and the ancestor operators.
+            t = self._route(self.statistics, self._seen(data)[0], self._weights(0.))[0]
+            predictive = self._reading_weights(t, head.get('routing_power', 1.))
+            t_cond = self._ancestor_weights(predictive, cond['level'], cond.setdefault('_edges', {}))
+            t_work = predictive
+        else:
+            # Local operators and earlier checkpoints retain their own responsibilities.
+            memberships = self._memberships_data(data)
+            t_work = memberships[-1]
+            predictive = self._reading_weights(t_work, head.get('routing_power', 1.))
+            t_cond = memberships[cond['level']] if cond['level'] < len(memberships) else None
+        theta = self._conditional_theta(cond, data, t_cond, t_work=t_work) if t_cond is not None else None
+        return predictive, theta
+
+    def observed_logp(self, frame, label, indices):
+        """Log probability of observed category indices on numeric rows, with bounded temporaries.
+
+        A validation block can reuse each vocabulary tile over many contexts.
+        Accumulate a single partition per context, including all categories.
+        """
+        head = getattr(self, 'observed_targets', {}).get(label)
+        probability = head.get('probability') if head else None
+        if (not isinstance(probability, _TiledReading) or hasattr(frame, 'drop') or head.get('identity') is not None
+                or getattr(self, 'category_regions', {}).get(label) is not None):
+            out = []
+            for start in range(0, len(indices), 256):
+                sl = slice(start, start + 256)
+                p = self.predict_proba(frame[sl], label)[0]
+                out.append(np.log(np.maximum(p[np.arange(len(p)), indices[sl]], 1e-300)))
+            return np.concatenate(out) if out else np.empty(0)
+        cond = head.get('conditional')
+        y = np.asarray(indices, dtype=np.int64)
+        n, k = len(y), probability.shape[0]
+        if len(frame) != n or (y < 0).any() or (y >= probability.shape[1]).any():
+            raise ValueError('Indici di categoria incompatibili con la tabella.')
+        budget = min(64 << 20, self._memory_budget_bytes() // 16)
+        batch = max(1, min(2048, budget // (8 * k), budget // (16 * probability.width)))
+        out = np.empty(n)
+        for start in range(0, n, batch):
+            stop = min(start + batch, n)
+            target = y[start:stop]
+            weights = np.empty((stop - start, k))
+            directions = []
+            for i in range(start, stop, 256):
+                data = self.encoder.transform(frame[i:min(i + 256, stop)])
+                if cond and cond.get('beta', 0.) > 0.:
+                    w, theta = self._conditional_route(data, head)
+                    if theta is not None:
+                        directions.append(theta)
+                else:
+                    t = self._route(self.statistics, self._seen(data)[0], self._weights(0.))[0]
+                    w = self._reading_weights(t, head.get('routing_power', 1.))
+                weights[i - start:i - start + len(w)] = w
+            tilt = np.vstack(directions) if directions else None
+            scores = out[start:stop]
+            norm = np.full(len(scores), -np.inf)
+            for cols in probability.tiles():
+                tile = self._reading_columns(probability, cols)
+                rows = np.flatnonzero((target >= cols[0]) & (target <= cols[-1]))
+                if tilt is None:
+                    chosen = tile[:, target[rows] - cols[0]]
+                    scores[rows] = np.log(np.maximum(np.einsum('ij,ji->i', weights[rows], chosen), 1e-300))
+                    continue
+                basis = np.ascontiguousarray(cond['basis'][cols].T, dtype=np.float32)
+                logits = weights @ tile
+                self._log_base_inplace(logits)
+                logits += cond['beta'] * (tilt @ basis)
+                scores[rows] = logits[rows, target[rows] - cols[0]]
+                top = logits.max(axis=1)
+                logits -= top[:, None]
+                np.exp(logits, out=logits)
+                norm = np.logaddexp(norm, top + np.log(logits.sum(axis=1)))
+            if tilt is not None:
+                scores -= norm
+        return np.maximum(out, np.log(1e-300))
+
     def predict_proba(self, frame, label):
         head = getattr(self, 'observed_targets', {}).get(label)
         if head is None and label not in getattr(self.encoder, 'categorical', ()):
@@ -4022,22 +4103,9 @@ class ConceptModel:
 
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             identity = head.get('identity')
-            if cond.get('transport'):
-                # One recognition of the context. The same posterior drives
-                # the counts, the local centring and the ancestor operators.
-                t = self._route(self.statistics, self._seen(data)[0], self._weights(0.))[0]
-                predictive = self._reading_weights(t, head.get('routing_power', 1.))
-                t_cond = self._ancestor_weights(predictive, cond['level'], cond.setdefault('_edges', {}))
-                t_work = predictive
-            else:
-                # Local operators and earlier checkpoints retain their own responsibilities.
-                memberships = self._memberships_data(data)
-                t_work = memberships[-1]
-                predictive = self._reading_weights(t_work, head.get('routing_power', 1.))
-                t_cond = memberships[cond['level']] if cond['level'] < len(memberships) else None
+            predictive, theta = self._conditional_route(data, head)
             probability = _mix_head_prob(predictive, head)
-            if t_cond is not None:
-                theta = self._conditional_theta(cond, data, t_cond, t_work=t_work)
+            if theta is not None:
                 probability = self._apply_conditional(probability, theta, cond)
             categories = head['categories']
         else:
