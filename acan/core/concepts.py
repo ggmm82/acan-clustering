@@ -1,7 +1,7 @@
 """The concept graph on tables (profile ``concept-graph-v1``).
 
-One model, defined in acan/concept_algebra.py and acan/MODEL.md, shared with the
-attention layer (acan/lm/concept_attention.py):
+One model, defined in acan/concept_algebra.py and acan/MODEL.md,
+shared with the causal text table (acan/lm/tabular_lm.py).
 
 * a concept is a node holding additive statistics of its members;
 * membership is mass times expected similarity, on the observed attributes only;
@@ -140,6 +140,20 @@ def _softmax(logits):
     e = np.exp(logits-top)
     total = e.sum(axis=1, keepdims=True)
     return e/total, (top+np.log(total))[:, 0]
+
+
+class _TiledReading:
+    """A factored categorical reading: sparse evidence plus one normalizer per leaf."""
+
+    def __init__(self, head, width):
+        self.head = {k: v for k, v in head.items() if k != 'probability'}
+        self.shape = head['counts'].shape
+        self.width = width
+        self.normalizer = None
+
+    def tiles(self):
+        for start in range(0, self.shape[1], self.width):
+            yield np.arange(start, min(start + self.width, self.shape[1]))
 
 
 class ConceptModel:
@@ -1386,7 +1400,8 @@ class ConceptModel:
         """Compare every ridge and tilt on all held events with one tiled normalization."""
         base = np.empty(len(y))
         scores = {(lam, beta): np.empty(len(y)) for lam in directions for beta in betas}
-        prob = np.asarray(probability, dtype=np.float32)
+        prob = (probability if isinstance(probability, _TiledReading)
+                else np.asarray(probability, dtype=np.float32))
         basis_t = np.ascontiguousarray(basis.T, dtype=np.float32)
         for start in range(0, len(y), 256):
             sl = slice(start, start + 256)
@@ -1394,12 +1409,12 @@ class ConceptModel:
             # Prevent subnormal BLAS inputs. For exceptionally rare targets
             # recover the log score from the original double precision weights.
             w[w < np.finfo(np.float32).tiny] = 0.
-            p = w @ prob
+            p = self._mix_reading(w, prob)
             rows = np.arange(len(p))
             rare = p[rows, y[sl]] < np.finfo(np.float32).tiny
             self._log_base_inplace(p)
             if rare.any():
-                exact = np.einsum('ij,ji->i', weights[sl][rare], probability[:, y[sl][rare]])
+                exact = np.einsum('ij,ji->i', weights[sl][rare], self._reading_columns(probability, y[sl][rare]))
                 p[rows[rare], y[sl][rare]] = np.log(np.maximum(exact, 1e-300))
             base[sl] = p[rows, y[sl]]
             for lam, theta in directions.items():
@@ -1571,7 +1586,72 @@ class ConceptModel:
         return [np.asarray(level.get('parents'), np.float64)
                 for level in (getattr(self, 'levels', None) or ())[1:]]
 
-    def _head_read(self, head, columns=None, graph=None, parents=None):
+    def _tile_width(self, head):
+        """Keep small dense caches. Bound the scratch space of a large sparse reading."""
+        if not self._is_sparse_counts(head['counts']):
+            return 0
+        k, v = head['counts'].shape
+        budget = min(64 << 20, self._memory_budget_bytes() // 16)
+        if 4 * k * v <= budget:
+            return 0
+        largest = max([k] + [part['counts'].shape[0] for part in head.get('shallow', ())])
+        return max(1, budget // (16 * largest))
+
+    def _prepare_reading(self, head):
+        width = self._tile_width(head)
+        if not width:
+            return self._head_read(head)
+        reading = _TiledReading(head, width)
+        if (head.get('target_sum') is not None and head.get('embeddings') is not None
+                and head.get('semantic_weight', 1.) > 0):
+            # One partition function over ALL categories, never a softmax per tile.
+            z = np.zeros((reading.shape[0], 1))
+            for cols in reading.tiles():
+                z += self._head_read(head, cols, normalizing=True)
+            reading.normalizer = np.maximum(z, 1e-30)
+        return reading
+
+    def _reading_columns(self, probability, columns):
+        if isinstance(probability, _TiledReading):
+            return self._head_read(probability.head, columns, normalizer=probability.normalizer)
+        return probability[:, columns]
+
+    def _active_reading(self, head, active):
+        """For a short prompt or an inspected node, read just its exact ancestry."""
+        def rows(part, ids):
+            return {key: part[key][ids] for key in ('counts', 'mass', 'distinct')}
+
+        sub = dict(head, **rows(head, active))
+        if head.get('target_sum') is not None:
+            sub['target_sum'] = head['target_sum'][active]
+        shallow = head.get('shallow') or []
+        parents = []
+        if shallow and head.get('graph', True):
+            sub['shallow'] = []
+            for part, parent in zip(reversed(shallow), reversed(self._head_parents())):
+                incoming = parent[:, active]
+                active = np.flatnonzero(incoming.any(axis=1))
+                if len(active) > 64:
+                    return None  # dense ancestry, use column tiles
+                parents.insert(0, incoming[active])
+                sub['shallow'].insert(0, rows(part, active))
+        return self._head_read(sub, parents=parents)
+
+    def _mix_reading(self, weights, probability):
+        if not isinstance(probability, _TiledReading):
+            return weights @ probability
+        active = np.flatnonzero(weights.any(axis=0))
+        if 0 < len(active) <= 64:
+            rows = self._active_reading(probability.head, active)
+            if rows is not None:
+                return weights[:, active] @ rows
+        result = np.empty((len(weights), probability.shape[1]), dtype=weights.dtype)
+        for cols in probability.tiles():
+            tile = self._reading_columns(probability, cols)
+            result[:, cols[0]:cols[-1] + 1] = weights @ tile
+        return result
+
+    def _head_read(self, head, columns=None, graph=None, parents=None, *, normalizing=False, normalizer=None):
         """Read the target along the graph: every level leans on the reading of the level above.
 
         Level 1 leans on the frequency of the table; a concept of a deeper level leans on the
@@ -1591,12 +1671,16 @@ class ConceptModel:
         semantic, embeddings = head.get('target_sum'), head.get('embeddings')
         weight = float(head.get('semantic_weight', 1.))
         use_semantic = semantic is not None and embeddings is not None and weight > 0.
-        if columns is not None and use_semantic:
+        tiled = normalizing or normalizer is not None
+        if columns is not None and use_semantic and not tiled:
+            if self._tile_width(head) and parents is None:
+                reading = self._prepare_reading(head if graph is None else dict(head, graph=graph))
+                return self._reading_columns(reading, columns)
             return self._head_read(head, columns=None, graph=graph, parents=parents)[:, np.asarray(columns, np.int64)]
         c_head = head['counts']
         is_sparse = self._is_sparse_counts(c_head)
         f32 = ((is_sparse or np.asarray(c_head).dtype == np.float32) and columns is None)
-        dt = np.float32 if f32 else np.float64
+        dt = np.float32 if f32 or tiled else np.float64
         col_inv = None
         if columns is None:
             prior = np.asarray(head['prior'], dt)
@@ -1609,7 +1693,7 @@ class ConceptModel:
                     columns = uniq_cols
                 else:
                     col_inv = None
-            prior = np.asarray(head['prior'], np.float64)[columns]
+            prior = np.asarray(head['prior'], dt)[columns]
             n_cols = int(len(columns))
         shallow = head.get('shallow') or []
         graph = bool(head.get('graph', True)) if graph is None else bool(graph)
@@ -1640,7 +1724,13 @@ class ConceptModel:
             # exponential-family distribution over the whole vocabulary, then counts refine it.
             basis = np.asarray(embeddings, dt)
             sem_mu = np.asarray(semantic, dt) / np.maximum(np.asarray(head['mass'], dt), dt(1e-12))
-            if f32 and columns is None:
+            if tiled:
+                score = np.clip(dt(weight) * (sem_mu @ basis[columns].T), -30., 30.)
+                prior = prior * np.exp(score)
+                if normalizing:
+                    return prior.sum(axis=1, keepdims=True, dtype=np.float64)
+                prior /= normalizer
+            elif f32 and columns is None:
                 k_sem = sem_mu.shape[0]
                 if prior.ndim == 1 or prior.shape[0] != k_sem or not prior.flags.writeable:
                     prior = np.broadcast_to(prior, (k_sem, n_cols)).astype(np.float32, copy=True)
@@ -1667,7 +1757,7 @@ class ConceptModel:
             self._add_counts_into(c_head, out, np.float32)
             out /= (m_last + w_last)
             return out
-        c_last = (self._count_slice_cols(c_head, columns, np.float64) if columns is not None
+        c_last = (self._count_slice_cols(c_head, columns, dt) if columns is not None
                   else np.asarray(c_head, np.float64))
         res = categorical_reading(c_last, m_last, d_last, prior, kappa, np)
         return res[:, col_inv] if col_inv is not None else res
@@ -2929,7 +3019,7 @@ class ConceptModel:
         for t, p, y in batches:
             for start in range(0, len(y), 256):
                 sl = slice(start, start + 256)
-                selected = p[:, y[sl]]
+                selected = self._reading_columns(p, y[sl])
                 scores.append([np.einsum('ij,ji->i', self._reading_weights(t[sl], power), selected)
                                for power in (1., .5, .25)])
         if not scores:
@@ -3463,6 +3553,30 @@ class ConceptModel:
         centre = self._above(self.above, rdata, self._weights(0.))[1]
         return self._context(self.above, rdata, self._weights(0.)), centre
 
+    def concept_coordinates(self, frame, values, mass):
+        """Compile a finite training dictionary as (general responsibilities, residuals).
+
+        Each row of frame is an observed profile, values its numeric view to
+        reconstruct and mass its training frequency. Compile once, never
+        re-estimate the centres on a prediction batch. No order or labels
+        participate in the transformation.
+        """
+        values = np.asarray(values, np.float32)
+        mass = np.asarray(mass, np.float64)
+        if (values.ndim != 2 or len(values) != len(frame) or mass.shape != (len(frame),)
+                or not np.isfinite(values).all() or not np.isfinite(mass).all()
+                or (mass < 0).any() or mass.sum() <= 0):
+            raise ValueError("Servono profili finiti e masse non negative con somma positiva.")
+        data = self.encoder.transform(frame)
+        general = self._graph_levels()
+        if general:
+            q = self._route(general[0], self._project(data), self._weights(0.))[0]
+        else:
+            q = self.assignments(frame)
+        q = q.astype(np.float32)
+        mu = ((q.T * mass) @ values) / np.maximum((mass @ q)[:, None], 1e-12)
+        return q, (values - q @ mu).astype(np.float32)
+
     def assignments(self, frame, observed_only=True):
         data = self._seen(self.encoder.transform(frame))[0]
         weights = self._weights(0.) if observed_only else self.train_weights
@@ -3582,6 +3696,16 @@ class ConceptModel:
         if chosen is None:
             def score(graph):
                 head['graph'] = graph
+                if self._tile_width(head):
+                    reading = self._prepare_reading(head)
+                    loss = 0.
+                    for shares, targets, _ in held:
+                        for start in range(0, len(targets), 256):
+                            sl = slice(start, start + 256)
+                            columns = self._reading_columns(reading, targets[sl])
+                            p = np.einsum('ij,ji->i', shares[-1][sl], columns)
+                            loss -= float(np.log(np.maximum(p, 1e-300)).sum())
+                    return loss
                 return sum(float(-np.log(np.maximum(np.einsum('ij,ji->i', shares[-1],
                                                                self._head_read(head, targets)), 1e-300)).sum())
                            for shares, targets, _ in held)
@@ -3611,7 +3735,7 @@ class ConceptModel:
         head['semantic_weight'] = float(chosen.get('semantic_weight', 1.))
         if shallow:
             head['graph'] = bool(chosen.get('graph', True))
-        head['probability'] = self._head_read(head)
+        head['probability'] = self._prepare_reading(head)
         power = chosen.get('routing_power', 1.) if user_chosen else self._routing_power(
             (shares[-1], head['probability'], targets) for shares, targets, _ in held)
         head['routing_power'] = power
@@ -3820,7 +3944,7 @@ class ConceptModel:
         best = max(candidates, key=lambda candidate: float(scores[candidate].mean()))
         if best != current and self._paired_accepts(scores[best] - scores[current], tolerance):
             head['kappa'], head['graph'] = best
-        head['probability'] = self._head_read(head)
+        head['probability'] = self._prepare_reading(head)
         return self
 
     def refine_category(self, label):
@@ -3894,7 +4018,7 @@ class ConceptModel:
             if head_obj.get('lazy'):
                 w = self._live_weights(t_mat)
                 return self._live_mixture(w, head_obj).astype(np.float64, copy=False)
-            return t_mat @ head_obj['probability']
+            return self._mix_reading(t_mat, head_obj['probability'])
 
         if cond is not None and float(cond.get('beta', 0.)) > 0.:
             identity = head.get('identity')
