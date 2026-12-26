@@ -6,6 +6,7 @@ Text is only a particular table: geometry from ``fit_chunks``, lexical head from
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -133,9 +134,10 @@ class CodecTest(unittest.TestCase):
 
     def test_the_table_is_the_context_columns_and_the_next_symbol(self):
         model = self.model
+        self.assertGreater(model.encoder.concept_dim, 0)
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
-        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'ema_', 'global_prefix',
+        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'concept_', 'residual_', 'ema_', 'global_prefix',
                     'log_prefix_length', 'salience_0')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
@@ -149,6 +151,19 @@ class CodecTest(unittest.TestCase):
         np.testing.assert_allclose(self.model.cursor(self.ids[:16]).distribution(), distribution,
                                    rtol=1e-6, atol=1e-9)
         self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
+
+    def test_probe_explanation_reuses_the_actual_autoregressive_predictions(self):
+        prompt = self.ids[:16]
+        evidence = []
+        expected = self.model.generate(prompt, 8, temperature=.7, seed=3)
+        produced = self.model.generate(prompt, 8, temperature=.7, seed=3, evidence=evidence)
+        self.assertEqual(expected, produced)
+        self.assertEqual(len(evidence), len(produced))
+        with patch.object(self.model.model, 'predict_proba', side_effect=AssertionError('second pass')):
+            path = self.model.explain(prompt, produced, str, evidence=evidence)
+        for step, (p, leaders) in zip(path['steps'], evidence, strict=True):
+            self.assertAlmostEqual(step['logp'], np.log(p))
+            self.assertEqual(step['levels'][0]['says'], [(str([i]), prob) for i, prob in leaders])
 
     def test_the_model_saves_and_loads_the_same_reading(self):
         expected = self.model.logp(self.ids)
@@ -180,9 +195,15 @@ class CodecTest(unittest.TestCase):
         self.assertTrue(ConceptModel._is_sparse_counts(head['counts']))
         expected = big.distribution(big_docs[15][:12])
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'sparse_v4.safetensors'
+            path = Path(folder) / 'sparse_v5.safetensors'
             big.save(path)
             loaded = UnifiedTabularLM.load(path)
+            with patch.object(ConceptModel, '_tile_width', return_value=67):
+                tiled = UnifiedTabularLM.load(path)
+                self.assertTrue(tiled.graph()['nodes'])
+                np.testing.assert_allclose(tiled.distribution(big_docs[15][:12]), expected,
+                                           rtol=1e-5, atol=1e-6)
+                np.testing.assert_allclose(tiled.logp(big_docs[15]), big.logp(big_docs[15]), atol=1e-5)
         self.assertTrue(ConceptModel._is_sparse_counts(loaded.model.observed_targets['y']['counts']))
         np.testing.assert_allclose(loaded.distribution(big_docs[15][:12]), expected, rtol=1e-5, atol=1e-6)
 
@@ -289,7 +310,9 @@ class ResumableFitTest(unittest.TestCase):
         self.assertIn('learn', states)
         for phase in ('scale', 'learn'):
             again = UnifiedTabularLM(self.vocab, embed_dim=12, max_concepts=24, seed=5)
-            again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
+            self.assertIn('text_encoder', states[phase])
+            with patch('acan.lm.tabular_lm.profile_events', side_effect=AssertionError('profiles already frozen')):
+                again.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=states[phase])
             nll = float(np.mean([-again.logp(d).mean() for d in self.docs[22:]]))
             self.assertEqual(again.concepts(), model.concepts())
             self.assertAlmostEqual(nll, fresh, places=6)
@@ -297,10 +320,16 @@ class ResumableFitTest(unittest.TestCase):
     def test_legacy_partial_fit_keeps_its_coordinates_on_repeated_resume(self):
         opts = dict(embed_dim=12, max_concepts=24, seed=5, refine_rows=200, chunk_rows=150)
         old = UnifiedTabularLM(self.vocab, **opts)
-        old._ensure_causal_encoder(self.docs[:18], legacy=True)
+        old._ensure_causal_encoder(self.docs[:18], codec='sppmi')
         phases = []
         old.fit(self.docs[:18], calibration_sequences=self.docs[18:22],
                 checkpoint=lambda phase, state: phases.append(state))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'legacy.safetensors'
+            old.save(path)
+            loaded = UnifiedTabularLM.load(path)
+            self.assertEqual(loaded.encoder.concept_dim, 0)
+            np.testing.assert_allclose(loaded.logp(self.docs[22]), old.logp(self.docs[22]), atol=1e-5)
         scale = next(st for st in phases if st['phase'] == 'scale')
         scale.pop('codec')  # state format before the change
         fresh = UnifiedTabularLM(self.vocab, **opts)

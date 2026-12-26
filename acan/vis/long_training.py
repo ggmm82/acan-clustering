@@ -101,6 +101,8 @@ def queue_table(items):
                 sub_txt = (f", blocco {structure['sub_step']}/{structure['sub_total']}"
                            if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
                 label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
+            elif phase == 'profiles':
+                label = f'profili dei simboli · {done:,} di {piece:,} token letti'
             elif phase in ('scale', 'levels', 'learn', 'head'):
                 names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
                          'head': 'conteggio della testa'}
@@ -515,7 +517,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     ready = bool(reading(progress))
     piece = max(1, int(config.get('concept_piece') or config.get('tabular_step_rows') or 200_000))
     structure = (progress.get('structure') or {}) if status in ('running', 'pausing') else {}
-    fit_phases = ('network', 'scale', 'levels', 'learn', 'head')
+    fit_phases = ('network', 'profiles', 'scale', 'levels', 'learn', 'head')
     network_live = structure if structure.get('phase') in fit_phases else None
     speed = progress.get('tokens_per_second')
     live_speed = (network_live.get('speed') if network_live and network_live.get('speed') else None) or speed
@@ -526,6 +528,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     if status == 'completed':
         share = 100.0
         remaining = 0.0
+    elif phase_live == 'profiles':
+        share = 0.
+        remaining = None
     elif phase_live in ('scale', 'levels', 'learn', 'head'):
         done_r = int(network_live.get('done') or 0)
         piece_r = max(int(network_live.get('piece') or 0), 1)
@@ -574,6 +579,9 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
             adv_note = f"lettura testo: {int(structure.get('read_offset') or 0)/1048576:,.1f} MB"
         else:
             adv_note = f"documento ({int(structure.get('document_bytes') or 0)/1048576:,.1f} MB): tokenizzazione"
+    elif phase_live == 'profiles':
+        adv_val = 'Profili dei simboli'
+        adv_note = f"{int(structure.get('done') or 0):,} di {int(structure.get('piece') or 0):,} token letti"
     elif structure and structure.get('phase') in ('scale', 'levels', 'learn', 'head'):
         adv_val = structure.get('label') or structure.get('phase')
         if structure.get('piece'):
@@ -600,6 +608,8 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
                 if live_nll is not None else 'NLL di validazione')
     err_note += (f' · prima di leggere {before:.3f}' if before is not None else '') + _by_kind(progress.get('nll_by_kind'))
 
+    if progress.get('trace_kind') == 'calibration' and live_nll is not None:
+        err_note = 'NLL provvisoria sul campione di calibrazione'
     n_layers = len(c_levels)
     layers_val = f"{n_layers} {'strato' if n_layers == 1 else 'strati'}" if n_layers else 'in scoperta'
     layers_note = (
@@ -616,7 +626,7 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
     concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
-    col_note = f"spazio bersaglio PMI-vMF esatto (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    col_note = f"spazio del bersaglio (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
@@ -791,31 +801,29 @@ def _tabular_footprint_view(item):
     levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
     gates_txt = ' · '.join(f'{g:.2f}' for g in layer_gates) if layer_gates else '—'
     phase_txt = (f"{live.get('label') or phase_live} ({int(live.get('done') or 0):,} di {int(live.get('piece') or 0):,} righe)"
-                 if phase_live in ('scale', 'levels', 'learn', 'head') and live.get('piece')
+                 if phase_live in ('profiles', 'scale', 'levels', 'learn', 'head') and live.get('piece')
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.2)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.3)', className='mt-3 mb-1'),
         html.Ul([
-            html.Li([html.B('Codifica tabellare causale senza collisioni: '),
-                     f"una riga numerica per posizione ({horizons_txt}) costruita nello spazio semantico PMI-vMF a doppio ruolo "
-                     f"(contesto, contesto remoto, salienza e target di dimensione L = {target_dim}"
+            html.Li([html.B('Una riga per posizione. '),
+                     f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
+                     f"Il simbolo successivo è il bersaglio (L = {target_dim}"
                      + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
-            html.Li([html.B('Unico motore tabellare con morfogenesi online: '),
-                     'lo stesso algoritmo tabellare di ACAN scopre la gerarchia multi-strato dei concetti e la espande online in '
-                     'concetti e strati (split bayesiano + unioni per ridondanza validate paired 1-SE fuori campione), scalando '
-                     'automaticamente con la RAM disponibile senza tetti fissi.']),
-            html.Li([html.B('Testa gerarchica CSR e operatore condizionale locale: '),
-                     'ogni livello accumula conteggi sparsi CSR lungo il DAG dei concetti; all\'interno dei concetti l\'operatore '
-                     'condizionale in forma chiusa nel sottospazio predittivo affina la distribuzione senza tabelle n-gram né memoria episodica.']),
+            html.Li("I profili coprono tutti i documenti di addestramento. Ogni simbolo porta le appartenenze ai concetti "
+                    "e la parte del profilo che i centri dei concetti non spiegano."),
+            html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
+                    "Per prevedere combina le frequenze dei concetti generali e specifici "
+                    "con la posizione della riga nel concetto."),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 13.2 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 13.3 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
-            ('Colonne target PMI-vMF (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
+            ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
@@ -981,12 +989,9 @@ MAX_GRAPH_CONCEPTS_PER_LEVEL = 8
 
 
 def _level_label(layer, total):
-    # Level 1 reads multi-scale token context; each deeper level reads the standardized residual of the level above.
-    if total <= 1:
-        return f'Strato {layer} · legge i token'
     if layer == 1:
-        return 'Strato 1 · legge i token'
-    return f'Strato {layer} · legge lo scarto dello strato {layer - 1}'
+        return 'Livello 1 · generale'
+    return f'Livello {layer}' + (' · foglie' if layer == total else '')
 
 
 def _short_word(words):
@@ -1003,7 +1008,8 @@ def _concept_name(n):
 
 def _node_badge(n, show_head=False):
     prefix = f"V{n['group']}·C{n['concept']}" if show_head else f"C{n['concept']}"
-    return f"{prefix} ({n['mass']:.0%})<br>{_short_word(n.get('enters'))} → {_short_word(n.get('follows'))}"
+    mass = f"{n['mass']:.2%}" if n['mass'] < .01 else f"{n['mass']:.1%}"
+    return f"{prefix} ({mass})<br>{_short_word(n.get('enters'))} → {_short_word(n.get('follows'))}"
 
 
 def network_graph_view(graph):
@@ -1021,12 +1027,11 @@ def network_graph_view(graph):
     ], className='align-items-center mb-1') if len(heads) > 1 else
         html.Div(dbc.RadioItems(id='lm-network-head', options=[dict(label='Vista 1', value=default_head)],
                                 value=default_head, style={'display': 'none'})))
-    note = html.P("Dall'alto verso il basso, gli strati nell'ordine in cui il modello li attraversa: il primo legge il contesto "
-                  "multi-scala dei token, ogni strato successivo legge lo scarto standardizzato non spiegato dallo strato precedente. "
-                  "Quanti concetti ha ogni strato e quanti livelli residui servono emerge automaticamente dai dati quando la NLL "
-                  "fuori campione migliora oltre un errore standard. Ogni nodo indica «contesto riconosciuto → token predetto» e la sua quota di massa. "
-                  "Le linee blu legano un concetto ai concetti dello strato successivo in cui cadono le stesse posizioni (anche da più genitori); "
-                  "le linee tratteggiate indicano affinità contestuale nello stesso strato. Clicca su un nodo per ispezionarne i legami.",
+    note = html.P(f"Sono visibili {len(graph['nodes'])} nodi su {graph.get('total', len(graph['nodes']))}. "
+                  "Il campione segue i rami dal generale al particolare. Le linee blu collegano i livelli. "
+                  "Il grigio indica un solo figlio principale con un unico padre. "
+                  "Due nodi possono avere le stesse parole più frequenti e distribuzioni diverse. "
+                  "Seleziona un nodo per vedere i legami e la quota dei genitori rappresentata.",
                   className='small text-muted mt-1')
     return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
                      selector,
@@ -1108,14 +1113,15 @@ def network_graph_figure(graph, selected=None, head=1):
         inside = e['kind'] == 'legge'
         xs = [x0, (x0 + x1) / 2., x1]
         ys = [y0, y0 - .22, y1] if inside else [y0, (y0 + y1) / 2., y1]
-        rel = 'legge nel contesto' if inside else 'specializza in'
+        rel = 'legge nel contesto' if inside else ('continuità' if e.get('continuation') else 'specializza in')
         pshare = f" · quota padre {e['parent_share']:.0%}" if not inside and 'parent_share' in e else ''
         strength = e.get('parent_share', e['weight']) if not inside else e['weight']
         figure.add_scatter(x=xs, y=ys, mode='lines', showlegend=False, hoverinfo='text',
                            hovertext=f"{e['source']} → {e['target']} ({rel}) · peso {e['weight']:.2f}{pshare}",
                            line=dict(width=1.3 + 4. * min(float(strength), 1.),
                                      dash='dot' if inside else 'solid',
-                                     color='rgba(217,72,15,.65)' if inside else 'rgba(44,111,187,.52)'))
+                                     color=('rgba(217,72,15,.65)' if inside else
+                                            '#adb5bd' if e.get('continuation') else 'rgba(44,111,187,.52)')))
 
     faded = lambda n: near is not None and n['id'] not in near
     level_palette = {1: '#1c7ed6', total_layers: '#0ca678'}
@@ -1185,15 +1191,17 @@ def network_graph_info(graph, selected):
                            else f"{e['weight']:.2f}")
     rows = [html.Tr([html.Td(in_label(e)), html.Td(f"{e['source']} · {_concept_name(by[e['source']])}"), html.Td(in_metric(e))])
             for e in into if e['source'] in by] + \
-           [html.Tr([html.Td(out_label(e)), html.Td(f"{e['target']} · {_concept_name(by[e['target']])}"), html.Td(f"{e['weight']:.2f}")])
+           [html.Tr([html.Td(out_label(e)), html.Td(f"{e['target']} · {_concept_name(by[e['target']])}"), html.Td(f"{e['weight']:.3%}")])
             for e in out if e['target'] in by]
     role_title = n.get('role', 'concetto').capitalize()
-    return html.Div([html.P([html.B(f"{role_title} {n['id']}"),
+    coverage = (f" · {n['parent_count']} genitori, quota visibile {n['displayed_share']:.1%}"
+                if n.get('parent_count') else '')
+    return html.Div([html.P([html.B(f"{role_title} {n['id']}"), coverage,
                              f" (livello {n['layer']}, punto di vista {n['group']}, {n['mass']:.1%} della vista) · "
                              f"contesto riconosciuto: {', '.join(n['enters'])} · token predetti: {', '.join(n['follows'])}"],
                             className='small mb-1'),
                      dbc.Table(html.Tbody(rows), size='sm', bordered=True, className='small') if rows else
-                     html.P('Nessun arco significativo sopra la media uniforme.', className='small text-muted')])
+                     html.P('Nessun altro collegamento nel campione visibile.', className='small text-muted')])
 
 
 def footprint_view(item):
@@ -1276,9 +1284,9 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 13.2 · tabellare unificato a grafo di concetti (PMI-vMF + morfogenesi online)', value='tabular-next')]),
-             html.Small("Ogni posizione del testo diventa una riga numerica causale (lag locali, tracce esponenziali pesate per salienza e prefisso intero) nello spazio PMI-vMF a doppio ruolo, "
-                        "appresa direttamente dallo stesso ConceptModel tabellare con testa gerarchica CSR e operatore condizionale locale.", className='text-muted d-block mb-2'),
+                          options=[dict(label='ACAN 13.3 · tabellare unificato a grafo di concetti', value='tabular-next')]),
+             html.Small("Il testo diventa una tabella di profili, appartenenze, residui e tracce del prefisso. "
+                        "Lo stesso ConceptModel delle tabelle predice il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
@@ -1298,7 +1306,7 @@ layout = html.Div([
                               html.Small('Massima lunghezza di un singolo documento tra due EOS; le colonne di prefisso leggono l’intero documento in O(1).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Base rango semantico L'),
                               dbc.Input(id='lm-long-tabular-dim', type='number', value=32, min=1),
-                              html.Small('Larghezza base dello spazio target PMI-vMF (si espande fino a L=128 su vocabolari grandi).', className='text-muted d-block')], md=4),
+                              html.Small('Larghezza base dello spazio del bersaglio (si espande fino a L=128 su vocabolari grandi).', className='text-muted d-block')], md=4),
                      dbc.Col([dbc.Label('Orizzonte compatibilità'),
                               dbc.Input(id='lm-long-tabular-segments', type='number', value=32, min=1),
                               html.Small('Mantenuto per compatibilità con le configurazioni salvate precedenti.', className='text-muted d-block')], md=4),
