@@ -13,7 +13,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from acan.core import perspectives
+from acan.core import discriminative, perspectives
 from acan.core.concepts import ConceptModel, Encoder
 from .tabular_text import (
     CausalTabularTextEncoder,
@@ -28,6 +28,7 @@ COORDINATE_FORMAT = 'acan-unified-tabular-concept-model/v5'
 CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
 CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
 PERSPECTIVE_FORMAT = 'acan-unified-tabular-concept-model/v8'
+DISCRIMINATIVE_FORMAT = 'acan-unified-tabular-concept-model/v9'
 
 
 def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
@@ -58,14 +59,36 @@ class _CausalTableCursor:
         self.encoder = model.causal_encoder
         self.state = self.encoder.initial_state() if self.encoder is not None else None
         self.snap = None
+        disc_head = model._active_disc_head()
+        if disc_head is not None and int(disc_head.get('k_lags', 0)) > 0:
+            self.disc_E = disc_head['E']
+            self.disc_state = discriminative.initial_trace_state(
+                int(disc_head['d']),
+                horizons=tuple(disc_head.get('horizons') or ()),
+                k_lags=int(disc_head['k_lags']),
+            )
+        else:
+            self.disc_E = None
+            self.disc_state = None
+        self.disc_sym = None
         for token in ids:
             self.observe(int(token), remember=True)
 
     def observe(self, token, remember=True):
-        self.snap, self.state = self.encoder.step_views(self.state, int(token), record=remember)
+        tok = int(token)
+        self.snap, self.state = self.encoder.step_views(self.state, tok, record=remember)
+        if self.disc_state is not None:
+            lags, traces, self.disc_state = discriminative.step_symbolic_state(
+                self.disc_state, tok, self.disc_E, self.encoder.salience, eos=self.encoder.eos,
+            )
+            self.disc_sym = dict(
+                lags=lags.reshape(1, -1),
+                traces=[tr.reshape(1, -1) for tr in traces],
+                salience=self.encoder.salience,
+            )
 
     def distribution(self):
-        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap))
+        return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap), sym_ctx=self.disc_sym)
 
 
 class TabularNextTokenModel:
@@ -244,9 +267,69 @@ class TabularNextTokenModel:
         numeric = self._numeric_rows(ids, positions=positions)
         return pd.DataFrame(numeric, columns=self._names[:numeric.shape[1]])
 
-    def _numeric_batches(self, documents, with_targets=False, skip=0):
+    SYMBOLIC_LAGS = 5
+
+    def _active_disc_head(self):
+        if self.model is None:
+            return None
+        head = (getattr(self.model, 'observed_targets', None) or {}).get('y')
+        if head is None:
+            head = getattr(self.model, '_live_head', None)
+        if not isinstance(head, dict):
+            return None
+        dh = head.get('discriminative')
+        return dh if (dh is not None and float(dh.get('s_disc', 0.)) > 0.) else None
+
+    def _doc_symbolic_lags(self, ids, positions=None, k_lags=None):
+        """Strictly causal lag matrix S in {-1, 0..V-1}^{P x k_lags} resetting strictly after eos."""
+        k_l = int(self.SYMBOLIC_LAGS if k_lags is None else k_lags)
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        t_len = len(ids)
+        if not t_len:
+            return np.zeros((0, k_l), dtype=np.int32), np.zeros(0, dtype=bool)
+        lags = np.full((t_len, k_l), -1, dtype=np.int32)
+        starts = np.zeros(t_len, dtype=bool)
+        starts[0] = True
+        cuts = np.flatnonzero(ids == self.eos) + 1
+        cuts = cuts[cuts < t_len]
+        if len(cuts):
+            starts[cuts] = True
+        bounds = np.r_[0, cuts, t_len]
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            a, b = int(a), int(b)
+            seg = ids[a:b]
+            n_seg = b - a
+            for lag in range(k_l):
+                if n_seg > lag:
+                    lags[a + lag:b, lag] = seg[:n_seg - lag].astype(np.int32)
+        if positions is not None:
+            pos = np.asarray(positions, dtype=np.int64)
+            return lags[pos], starts[pos]
+        return lags, starts
+
+    def _doc_sym_ctx(self, ids, positions=None):
+        """Build exact inference sym_ctx (lags + traces over current learned E) for a document."""
+        disc_head = self._active_disc_head()
+        if disc_head is None or int(disc_head.get('k_lags', 0)) <= 0 or self.causal_encoder is None:
+            return None
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        if not len(ids):
+            return None
+        k_l = int(disc_head['k_lags'])
+        horizons = tuple(disc_head.get('horizons') or ())
+        lags, traces, _ = discriminative.extract_symbolic_block(
+            ids, disc_head['E'], self.causal_encoder.salience,
+            horizons=horizons, k_lags=k_l, eos=self.eos,
+        )
+        if positions is not None:
+            pos = np.asarray(positions, dtype=np.int64)
+            lags = lags[pos]
+            traces = [arr[pos] for arr in traces]
+        return dict(lags=lags, traces=traces, salience=self.causal_encoder.salience)
+
+    def _numeric_batches(self, documents, with_targets=False, skip=0, with_symbolic=False):
         """Zero-overhead numeric array streaming for pure-numeric causal tables."""
-        mats, targets, pending, seen = [], [], 0, 0
+        mats, targets, lags_parts, starts_parts, pending, seen = [], [], [], [], 0, 0
         for ids in documents:
             rows = max(len(ids) - 1, 0)
             if seen + rows <= skip:
@@ -255,6 +338,9 @@ class TabularNextTokenModel:
             offset = max(int(skip) - seen, 0)
             seen += rows
             ids = np.asarray(ids, np.int64)
+            doc_lags = doc_starts = None
+            if with_symbolic:
+                doc_lags, doc_starts = self._doc_symbolic_lags(ids[:-1])
             for start, views in self.causal_encoder.blocks(ids[:-1], min(8192, self.chunk_rows)):
                 stop = start + len(views['local_x'])
                 if stop <= offset:
@@ -264,22 +350,39 @@ class TabularNextTokenModel:
                 mat = self.causal_encoder.compact_features_from_views(views, positions)
                 mats.append(mat)
                 targets.append(ids[first + 1:stop + 1])
+                if with_symbolic:
+                    lags_parts.append(doc_lags[first:stop])
+                    starts_parts.append(doc_starts[first:stop])
                 pending += len(mat)
                 if pending >= self.chunk_rows:
                     block = np.vstack(mats)
-                    yield (block, np.concatenate(targets)) if with_targets else block
-                    mats, targets, pending = [], [], 0
+                    if with_targets and with_symbolic:
+                        sym = dict(lags=np.vstack(lags_parts), doc_starts=np.concatenate(starts_parts),
+                                   salience=self.causal_encoder.salience)
+                        yield (block, np.concatenate(targets), sym)
+                    elif with_targets:
+                        yield (block, np.concatenate(targets))
+                    else:
+                        yield block
+                    mats, targets, lags_parts, starts_parts, pending = [], [], [], [], 0
         if mats:
             block = np.vstack(mats)
-            yield (block, np.concatenate(targets)) if with_targets else block
+            if with_targets and with_symbolic:
+                sym = dict(lags=np.vstack(lags_parts), doc_starts=np.concatenate(starts_parts),
+                           salience=self.causal_encoder.salience)
+                yield (block, np.concatenate(targets), sym)
+            elif with_targets:
+                yield (block, np.concatenate(targets))
+            else:
+                yield block
 
-    def _collect_calibration(self, validation, limit=4096, distributed=True):
+    def _collect_calibration(self, validation, limit=4096, distributed=True, with_symbolic=False):
         """Collect up to ``limit`` held-out causal rows for structure review and head calibration."""
         if distributed:
             n = sum(max(0, len(doc) - 1) for doc in validation)
             if n > limit:
                 pos = np.linspace(0, n - 1, limit, dtype=np.int64)
-                rows, targets, offset = [], [], 0
+                rows, targets, lags_l, src_docs, offset = [], [], [], [], 0
                 for doc in validation:
                     end = offset + len(doc) - 1
                     lo, hi = np.searchsorted(pos, [offset, end])
@@ -287,21 +390,47 @@ class TabularNextTokenModel:
                         indices = pos[lo:hi] - offset
                         rows.append(self._numeric_rows(doc, indices))
                         targets.append(np.asarray(doc)[indices + 1])
+                        if with_symbolic:
+                            arr_d = np.asarray(doc, dtype=np.int64)[:-1]
+                            dl, _ = self._doc_symbolic_lags(arr_d, indices)
+                            lags_l.append(dl)
+                            src_docs.append((arr_d, indices))
                     offset = end
-                return np.vstack(rows), np.concatenate(targets)
-        parts_x, parts_y, total = [], [], 0
-        for bx, by in self._numeric_batches(validation, with_targets=True):
+                bx, by = np.vstack(rows), np.concatenate(targets)
+                if with_symbolic:
+                    sym = dict(lags=np.vstack(lags_l), source_docs=src_docs,
+                               salience=self.causal_encoder.salience, eos=self.eos)
+                    return bx, by, sym
+                return bx, by
+        parts_x, parts_y, lags_l, starts_l, total = [], [], [], [], 0
+        for item in self._numeric_batches(validation, with_targets=True, with_symbolic=with_symbolic):
+            if with_symbolic:
+                bx, by, bs = item
+            else:
+                bx, by = item
+                bs = None
             room = int(limit) - total
             if room <= 0:
                 break
             if len(by) > room:
                 bx, by = bx[:room], by[:room]
+                if bs is not None:
+                    bs = dict(lags=bs['lags'][:room], doc_starts=bs['doc_starts'][:room], salience=bs['salience'])
             parts_x.append(bx)
             parts_y.append(by)
+            if bs is not None:
+                lags_l.append(bs['lags'])
+                starts_l.append(bs['doc_starts'])
             total += len(by)
         if not parts_x:
-            return next(self._numeric_batches(validation, with_targets=True))
-        return np.vstack(parts_x), np.concatenate(parts_y)
+            first = next(self._numeric_batches(validation, with_targets=True, with_symbolic=with_symbolic))
+            return first
+        bx, by = np.vstack(parts_x), np.concatenate(parts_y)
+        if with_symbolic:
+            sym = dict(lags=np.vstack(lags_l), doc_starts=np.concatenate(starts_l),
+                       salience=self.causal_encoder.salience, eos=self.eos)
+            return bx, by, sym
+        return bx, by
 
     @staticmethod
     def _trim_causal_sequences(sequences, max_rows):
@@ -371,7 +500,10 @@ class TabularNextTokenModel:
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
-        held = self._collect_calibration(validation, limit=4096, distributed=codec == 'profiles')
+        held_x, held_y, held_sym = self._collect_calibration(
+            validation, limit=4096, distributed=codec == 'profiles', with_symbolic=True,
+        )
+        held = (held_x, held_y)
         answered = {'rows': -10**12}
 
         def head_progress(event):
@@ -438,6 +570,13 @@ class TabularNextTokenModel:
                 c_p = int(cond_m['k']) * int(cond_m['d']) * int(cond_m['L'])
                 lv_p += c_p
                 lv_b += c_p * 4
+            disc_m = out_m.get('disc')
+            if disc_m is not None:
+                for attr in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma', 'G', 'B_concept'):
+                    arr = getattr(disc_m, attr, None)
+                    if arr is not None:
+                        lv_b += int(arr.nbytes)
+                        lv_p += int(arr.size)
             return enc_b + lv_b, enc_p + lv_p
 
         def learn_progress(event):
@@ -481,13 +620,17 @@ class TabularNextTokenModel:
 
         model.report = learn_progress
         try:
-            model.fit_chunks(lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip), labels=(),
-                             progress=learn_progress,
-                             resume=resume, checkpoint=save_phase if checkpoint else None, checkpoint_rows=checkpoint_rows,
-                             calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
-                             calibration_outcome=held[1], embeddings=enc.target_embeddings,
-                             scale_rows=self.scale_rows,
-                             live_head_rows=(self.ANSWERS_ROWS if self.answers is not None else 0))
+            model.fit_chunks(
+                lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip, with_symbolic=True),
+                labels=(),
+                progress=learn_progress,
+                resume=resume, checkpoint=save_phase if checkpoint else None, checkpoint_rows=checkpoint_rows,
+                calibration=held[0], review_rows=self.REVIEW_ROWS, outcome=self.vocabulary,
+                calibration_outcome=held[1], embeddings=enc.target_embeddings,
+                scale_rows=self.scale_rows,
+                live_head_rows=(self.ANSWERS_ROWS if self.answers is not None else 0),
+                calibration_symbolic=held_sym, salience=enc.salience,
+            )
             if len(model.encoder.numeric) == len(self._names):
                 model.encoder.numeric = list(self._names)
             categories = [f't{v}' for v in range(self.vocabulary)]
@@ -497,7 +640,7 @@ class TabularNextTokenModel:
                 ready = (counted and counted.get('counts') and counted.get('categories') == self.vocabulary
                          and float(sum(float(c.sum()) for c in counted['counts'])) > 0)
                 if ready:
-                    model.finish_outcome('y', categories, [held],
+                    model.finish_outcome('y', categories, [(held[0], held[1], held_sym)],
                                          embeddings=self.causal_encoder.target_embeddings)
                 else:
                     model.fit_observed_target('y', categories, self._numeric_batches(source(), with_targets=True),
@@ -519,17 +662,19 @@ class TabularNextTokenModel:
         return self
 
     # ---- reading & generation ------------------------------------------------------
-    def distribution_row(self, row, token=None):
+    def distribution_row(self, row, token=None, sym_ctx=None):
         arr = np.asarray(row, np.float32).reshape(1, -1)
-        probability, _ = self.model.predict_proba(arr, 'y')
+        probability, _ = self.model.predict_proba(arr, 'y', sym_ctx=sym_ctx)
         return np.asarray(probability[0], np.float64)
 
     def distribution(self, ids):
         ids = np.asarray(ids, np.int64).reshape(-1)
         if self.model is None or len(ids) < 1:
             return np.full(self.vocabulary, 1.0 / max(self.vocabulary, 1))
-        arr = self._numeric_rows(ids, positions=np.array([len(ids) - 1], np.int64))
-        probability, _ = self.model.predict_proba(arr, 'y')
+        pos_arr = np.array([len(ids) - 1], np.int64)
+        arr = self._numeric_rows(ids, positions=pos_arr)
+        sym = self._doc_sym_ctx(ids, positions=pos_arr)
+        probability, _ = self.model.predict_proba(arr, 'y', sym_ctx=sym)
         return np.asarray(probability[0], np.float64)
 
     def predict_proba(self, sequence):
@@ -549,21 +694,32 @@ class TabularNextTokenModel:
         out = np.empty(len(pos), np.float64)
         if self.model is None:
             return np.full(len(pos), -math.log(max(self.vocabulary, 2)))
+        if not len(pos):
+            return out
         order = np.argsort(pos, kind='stable')
         ordered = pos[order]
-        for start, views in self.causal_encoder.blocks(ids[:pos.max(initial=0)]):
+        max_p = int(pos.max())
+        full_sym = self._doc_sym_ctx(ids[:max_p])
+        for start, views in self.causal_encoder.blocks(ids[:max_p]):
             lo, hi = np.searchsorted(ordered, [start + 1, start + len(views['local_x']) + 1])
             for i in range(lo, hi, 2048):
                 idx = order[i:min(i + 2048, hi)]
                 block = pos[idx]
                 rows = self.causal_encoder.compact_features_from_views(views, block - start - 1)
-                out[idx] = self.model.observed_logp(rows, 'y', ids[block])
+                sym_b = ConceptModel._slice_sym_ctx(full_sym, block - 1) if full_sym is not None else None
+                out[idx] = self.model.observed_logp(rows, 'y', ids[block], sym_ctx=sym_b)
         return out
 
     def score_documents(self, sequences):
         """Share probability tiles between documents while keeping prefixes separate."""
-        for rows, y in self._numeric_batches(sequences, with_targets=True):
-            yield self.model.observed_logp(rows, 'y', y), y
+        disc_head = self._active_disc_head()
+        use_sym = disc_head is not None and int(disc_head.get('k_lags', 0)) > 0
+        if use_sym:
+            for rows, y, sym in self._numeric_batches(sequences, with_targets=True, with_symbolic=True):
+                yield self.model.observed_logp(rows, 'y', y, sym_ctx=sym), y
+        else:
+            for rows, y in self._numeric_batches(sequences, with_targets=True):
+                yield self.model.observed_logp(rows, 'y', y), y
 
     def prepare_eval_batch(self, sequences, limit=2048):
         documents = self._documents(sequences)
@@ -571,19 +727,25 @@ class TabularNextTokenModel:
             return None
         counts = [len(doc) - 1 for doc in documents]
         total = max(sum(counts), 1)
-        frames, targets = [], []
+        frames, targets, lags_l, src_docs = [], [], [], []
         for doc, count in zip(documents, counts):
             take = max(1, int(round(int(limit) * count / total)))
             positions = np.unique(np.linspace(1, len(doc) - 1, min(take, count)).round().astype(np.int64))
             frames.append(self._numeric_rows(doc, positions=positions - 1))
             targets.append(doc[positions])
-        return dict(frame=np.vstack(frames), y=np.concatenate(targets))
+            arr_d = np.asarray(doc, dtype=np.int64)[:-1]
+            dl, _ = self._doc_symbolic_lags(arr_d, positions - 1)
+            lags_l.append(dl)
+            src_docs.append((arr_d, positions - 1))
+        sym = dict(lags=np.vstack(lags_l), source_docs=src_docs,
+                   salience=self.causal_encoder.salience, eos=self.eos)
+        return dict(frame=np.vstack(frames), y=np.concatenate(targets), sym_ctx=sym)
 
     def eval_batch_nll(self, batch, kinds=None, state=None):
         if self.model is None or not batch or not len(batch.get('y', [])):
             return float(math.log(max(self.vocabulary, 2)))
         frame, targets = batch['frame'], batch['y']
-        losses = self.model.observed_logp(frame, 'y', targets)
+        losses = self.model.observed_logp(frame, 'y', targets, sym_ctx=batch.get('sym_ctx'))
         if kinds is not None and state is not None:
             from .media import error_by_kind
             state['nll_by_kind'] = error_by_kind(losses, targets, kinds)
@@ -665,6 +827,11 @@ class TabularNextTokenModel:
             live_cond = self.model.outcome.get('cond')
             if live_cond is not None:
                 cond_concepts = int(live_cond.get('k', 0))
+        disc = head.get('discriminative') if head else None
+        if disc is not None and float(disc.get('s_disc', 0.)) > 0.:
+            for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma', 'G', 'B_concept'):
+                if disc.get(key) is not None:
+                    head_params += int(np.asarray(disc[key]).size)
         concept_params = int(sum(c_list) * 2 * pred_cols)
         return dict(
             concepts_per_level=c_list,
@@ -1038,6 +1205,30 @@ class TabularNextTokenModel:
                 s_prior=float(persp_head['s_prior']),
                 items=p_meta_items,
             )
+        disc_head = head.get('discriminative')
+        if disc_head is not None and float(disc_head.get('s_disc', 0.)) > 0.:
+            meta['format'] = DISCRIMINATIVE_FORMAT
+            has_concept = (disc_head.get('G') is not None and disc_head.get('B_concept') is not None)
+            meta['discriminative'] = dict(
+                vocab=int(disc_head['vocab']),
+                d=int(disc_head['d']),
+                k_lags=int(disc_head['k_lags']),
+                horizons=[int(h) for h in (disc_head.get('horizons') or ())],
+                d_num=int(disc_head.get('d_num', 0)),
+                k_concepts=int(disc_head.get('k_concepts', 0)),
+                concept_level=int(disc_head.get('concept_level', -1)),
+                H=int(disc_head['H']),
+                num_scale=float(disc_head.get('num_scale', 1.0)),
+                s_prior=float(disc_head['s_prior']),
+                s_graph=float(disc_head['s_graph']),
+                s_disc=float(disc_head['s_disc']),
+                has_concept=bool(has_concept),
+            )
+            for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma'):
+                tensors[f'disc.{key}'] = np.ascontiguousarray(disc_head[key], np.float32)
+            if has_concept:
+                tensors['disc.G'] = np.ascontiguousarray(disc_head['G'], np.float32)
+                tensors['disc.B_concept'] = np.ascontiguousarray(disc_head['B_concept'], np.float32)
         for key in STAT_KEYS + ('N',):
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
@@ -1082,10 +1273,11 @@ class TabularNextTokenModel:
             raise ValueError('Checkpoint senza metadati del modello tabellare.')
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         fmt = meta.get('format')
-        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT, CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v8.')
+        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT,
+                       CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v9.')
         powers = (meta.get('conditional') or {}).get('powers')
-        if fmt != PERSPECTIVE_FORMAT:
+        if fmt not in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT):
             if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
                 raise ValueError('Componente residua incoerente con la versione del checkpoint.')
             if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
@@ -1099,11 +1291,20 @@ class TabularNextTokenModel:
                 if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
                         or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
                     raise ValueError('Pesi di calibrazione del checkpoint non validi.')
-            p_meta = meta.get('perspectives')
-            if (not isinstance(p_meta, dict) or not p_meta.get('items')
-                    or not math.isfinite(float(p_meta.get('s_base', 0.))) or float(p_meta.get('s_base', 0.)) <= 0.
-                    or not math.isfinite(float(p_meta.get('s_prior', 0.))) or float(p_meta.get('s_prior', 0.)) <= 0.):
-                raise ValueError('Prospettive concettuali del checkpoint non valide.')
+            if fmt == PERSPECTIVE_FORMAT or meta.get('perspectives') is not None:
+                p_meta = meta.get('perspectives')
+                if (not isinstance(p_meta, dict) or not p_meta.get('items')
+                        or not math.isfinite(float(p_meta.get('s_base', 0.))) or float(p_meta.get('s_base', 0.)) <= 0.
+                        or not math.isfinite(float(p_meta.get('s_prior', 0.))) or float(p_meta.get('s_prior', 0.)) <= 0.):
+                    raise ValueError('Prospettive concettuali del checkpoint non valide.')
+            if fmt == DISCRIMINATIVE_FORMAT:
+                d_meta = meta.get('discriminative')
+                if (not isinstance(d_meta, dict)
+                        or not math.isfinite(float(d_meta.get('s_prior', 0.))) or float(d_meta.get('s_prior', 0.)) <= 0.
+                        or not math.isfinite(float(d_meta.get('s_graph', -1.))) or float(d_meta.get('s_graph', -1.)) < 0.
+                        or not math.isfinite(float(d_meta.get('s_disc', 0.))) or float(d_meta.get('s_disc', 0.)) <= 0.
+                        or int(d_meta.get('d', 0)) <= 0 or int(d_meta.get('H', 0)) <= 0):
+                    raise ValueError('Testa discriminativa del checkpoint non valida.')
         obj = cls(
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 0),
@@ -1216,7 +1417,8 @@ class TabularNextTokenModel:
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
                 transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
-            if fmt == CHECKPOINT_FORMAT or (fmt == PERSPECTIVE_FORMAT and 'innovation_strength' in meta):
+            if (fmt == CHECKPOINT_FORMAT
+                    or (fmt in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT) and 'innovation_strength' in meta)):
                 strength = meta['innovation_strength']
                 if (b_proj is None or not isinstance(strength, (int, float))
                         or not math.isfinite(strength) or strength <= 0):
@@ -1229,7 +1431,7 @@ class TabularNextTokenModel:
                         raise ValueError('Coordinate residue del checkpoint non valide.')
                     residual[key] = arr.astype(np.float32, copy=False)
                 head['conditional']['innovation'] = residual
-        if fmt == PERSPECTIVE_FORMAT:
+        if fmt == PERSPECTIVE_FORMAT or (fmt == DISCRIMINATIVE_FORMAT and meta.get('perspectives')):
             p_meta = meta['perspectives']
             loaded_specs = []
             loaded_items = []
@@ -1270,6 +1472,43 @@ class TabularNextTokenModel:
                 s_prior=float(p_meta['s_prior']),
                 items=loaded_items,
             )
+        if fmt == DISCRIMINATIVE_FORMAT:
+            d_meta = meta['discriminative']
+            d_v = int(d_meta['vocab'])
+            d_dim = int(d_meta['d'])
+            d_k = int(d_meta['k_lags'])
+            d_horiz = tuple(int(h) for h in (d_meta.get('horizons') or ()))
+            d_num = int(d_meta.get('d_num', 0))
+            d_H = int(d_meta['H'])
+            d_kc = int(d_meta.get('k_concepts', 0))
+            D_u = (d_k + len(d_horiz)) * d_dim + d_num
+            if d_v != obj.vocabulary or D_u <= 0:
+                raise ValueError('Dimensioni della testa discriminativa incompatibili con il checkpoint.')
+            expected = {
+                'E': (d_v, d_dim),
+                'b': (d_v,),
+                'W_lin': (D_u, d_dim),
+                'W1': (D_u, d_H),
+                'b1': (d_H,),
+                'W2': (d_H, d_dim),
+                'gamma': (d_dim,),
+            }
+            if d_meta.get('has_concept'):
+                expected['G'] = (d_kc, d_H)
+                expected['B_concept'] = (d_kc, d_dim)
+            loaded_disc = dict(
+                vocab=d_v, d=d_dim, k_lags=d_k, horizons=d_horiz, d_num=d_num,
+                k_concepts=d_kc, concept_level=int(d_meta.get('concept_level', -1)),
+                H=d_H, num_scale=float(d_meta.get('num_scale', 1.0)),
+                s_prior=float(d_meta['s_prior']), s_graph=float(d_meta['s_graph']),
+                s_disc=float(d_meta['s_disc']), G=None, B_concept=None,
+            )
+            for key, shp in expected.items():
+                arr = tensors.get(f'disc.{key}')
+                if arr is None or tuple(arr.shape) != shp or not np.isfinite(arr).all():
+                    raise ValueError(f'Tensore discriminativo disc.{key} mancante o non valido.')
+                loaded_disc[key] = arr.astype(np.float32, copy=False)
+            head['discriminative'] = loaded_disc
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
