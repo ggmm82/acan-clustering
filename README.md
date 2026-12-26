@@ -28,7 +28,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algorit
   congiuntamente ai concetti del grafo conservando i momenti dei concetti non
   divisi;
 - sulle tabelle numeriche ampie ($D \ge 48$), scoperta agnostica al dominio di
-  fino a 3 **prospettive concettuali ortogonali complementari** tramite
+  fino a 2 **prospettive concettuali ortogonali complementari** tramite
   separazione $R^2$ di Otsu sulle colonne non spiegate dalla partizione primaria
   (`acan/core/perspectives.py`), accumulate in CSR e combinate in un prodotto di
   esperti log-lineare convesso a singola normalizzazione solo quando accettate

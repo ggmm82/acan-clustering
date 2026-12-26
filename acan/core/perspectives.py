@@ -340,15 +340,19 @@ def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024,
 def _project_rows(spec, x_std):
     """Project standardized rows x_std (N, D) into whitened perspective coordinates (N, r)."""
     x32 = np.asarray(x_std, dtype=np.float32)
-    w_full = spec.get('_w_full')
-    if w_full is None or w_full.shape[0] != x32.shape[1]:
-        w_full = np.zeros((x32.shape[1], spec['W'].shape[1]), dtype=np.float32)
-        w_full[spec['cols']] = spec['W']
-        spec['_w_full'] = w_full
+    cols = spec['cols']
     if len(x32) == 1:
-        z = x32[0, spec['cols']] @ spec['W']
+        z = x32[0, cols] @ spec['W']
         return ((z - spec['mean']) / spec['std'])[None, :]
-    z = x32 @ w_full
+    if len(cols) * 10 <= x32.shape[1] * 6:
+        z = np.ascontiguousarray(x32[:, cols], dtype=np.float32) @ spec['W']
+    else:
+        w_full = spec.get('_w_full')
+        if w_full is None or w_full.shape[0] != x32.shape[1]:
+            w_full = np.zeros((x32.shape[1], spec['W'].shape[1]), dtype=np.float32)
+            w_full[cols] = spec['W']
+            spec['_w_full'] = w_full
+        z = x32 @ w_full
     z -= spec['mean']
     z /= spec['std']
     return z
@@ -535,8 +539,18 @@ def prepare_tile_reader(spec, head_p, routed):
         ids = act[lv]
         w = (kf * distinct[ids]).astype(dt, copy=False)
         denom = (mass[ids] + w).astype(dt, copy=False)
-        c_sub = c_mat[ids].tocsc() if is_sparse else np.asarray(c_mat[ids], dtype=dt)
-        levels.append((c_sub, w, denom))
+        inv_denom = (dt(1.0) / np.maximum(denom, dt(1e-30))).astype(dt, copy=False)
+        alpha_par = (w * inv_denom).astype(dt, copy=False)
+        if is_sparse:
+            c_sub = c_mat[ids].astype(dt, copy=True)
+            # Pre-scale each sparse CSR row by inv_denom once before converting to CSC.
+            row_nnz = np.diff(c_sub.indptr)
+            if c_sub.nnz:
+                c_sub.data *= np.repeat(inv_denom, row_nnz)
+            c_sub = c_sub.tocsc()
+        else:
+            c_sub = np.asarray(c_mat[ids], dtype=dt) * inv_denom[:, None]
+        levels.append((c_sub, alpha_par))
     w_sp = (None if n == 1 else sparse.csr_matrix(
         (wt.ravel().astype(dt, copy=False), (np.repeat(np.arange(n, dtype=np.int32), k), inv_1d)),
         shape=(n, len(uniq_leaves)),
@@ -554,25 +568,23 @@ def read_tile_log_ratio(reader, cols, log_prior_cols, prior_cols, dtype=np.float
     dt = reader['dt']
     is_sparse = reader['is_sparse']
     prior_c = np.asarray(prior_cols, dtype=dt)
-    n_cols = int(prior_c.shape[0])
     col_sel = _col_selector(cols)
     rel_parent = reader['rel_parent']
     p_cur = None
-    for lv, (c_sub, w, denom) in enumerate(reader['levels']):
+    for lv, (c_sub, alpha_par) in enumerate(reader['levels']):
         if lv == 0:
-            base = np.broadcast_to(prior_c, (len(w), n_cols)).astype(dt, copy=True)
+            base = np.outer(alpha_par, prior_c).astype(dt, copy=False)
         else:
-            base = p_cur[rel_parent[lv - 1]].astype(dt, copy=True)
-        base *= w[:, None]
+            base = p_cur[rel_parent[lv - 1]] * alpha_par[:, None]
         if is_sparse:
             sub = c_sub if col_sel is None else c_sub[:, col_sel]
-            coo = sub.tocoo()
-            if coo.nnz:
-                base[coo.row, coo.col] += coo.data.astype(dt, copy=False)
+            if sub.nnz:
+                col_nnz = np.diff(sub.indptr)
+                col_ids = np.repeat(np.arange(sub.shape[1], dtype=np.int32), col_nnz)
+                base[sub.indices, col_ids] += sub.data
         else:
             sub = c_sub if col_sel is None else c_sub[:, col_sel]
             base += sub
-        base /= denom[:, None]
         p_cur = base
     if reader['n'] == 1:
         probs = (reader['wt0'] @ p_cur[reader['inv0']])[None, :]
