@@ -35,7 +35,8 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.0 esegue **un solo algorit
   (`acan/core/discriminative.py`): co-adatta in puro NumPy/SciPy una base canonica
   condivisa $E \in \mathbb{R}^{V \times d}$ (inizializzata dalla SVD iniziale sul
   testo o dal simplesso regolare sulle tabelle numeriche) modulata dalle
-  responsabilità del livello generale tramite Concept-FiLM, addestrata con
+  responsabilità del livello concettuale stabile più ricco (2–64 concetti) tramite
+  Concept-FiLM, addestrata con
   softmax esatto ($V \le 512$) o campionamento d'importanza non distorto di
   Bengio–Senécal con riduzione sparsa CSR ($V > 512$), fusa al grafo in un'unica
   normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre

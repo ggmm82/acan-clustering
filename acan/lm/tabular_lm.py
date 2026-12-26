@@ -492,7 +492,7 @@ class TabularNextTokenModel:
                                           codec=codec, progress=profile_progress)
         if progress is not None:
             progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
-                          horizons=[f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
+                          horizons=[f'lag_0..{enc.max_local_order - 1}'] + [f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
         model = learned if learned is not None else ConceptModel(
             max_concepts=self.max_concepts, seed=self.seed, covariance=self.covariance,
             memory_budget=self.memory_budget, **self.concept_options,
@@ -1619,7 +1619,7 @@ def train_tabular_next_token(sequences, vocabulary, embed_dim=32, max_rows=None,
                              progress=None, calibration_sequences=None, space_sequences=None,
                              resume=None, checkpoint=None, checkpoint_rows=0, decode=None, answers=None,
                              **options):
-    """Train the unified ACAN 13 tabular next-token model on a corpus: text is only a causal table."""
+    """Train the unified ACAN 14.0 tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
         vocabulary, embed_dim=embed_dim, eos=int(options.pop('eos', 0)),

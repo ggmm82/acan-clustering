@@ -199,6 +199,18 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TabularNextTokenModel.load(bad_path2)
 
+    def test_sparse_adam_legacy_state_and_concept_level_preservation(self):
+        opt = discriminative.SparseAdam((16, 4), lr=1e-2)
+        del opt._inv_bc1
+        del opt._inv_bc2
+        param = np.zeros((16, 4), dtype=np.float32)
+        u_ids = np.array([1, 5, 9], dtype=np.int32)
+        grad = np.ones((3, 4), dtype=np.float32)
+        opt.update(param, u_ids, grad, lr_scale=1.0)
+        self.assertTrue(hasattr(opt, '_inv_bc1'))
+        self.assertGreater(float(np.abs(param[u_ids]).min()), 1e-4)
+        self.assertEqual(float(np.abs(param[0]).max()), 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

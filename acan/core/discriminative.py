@@ -211,27 +211,36 @@ class SparseAdam:
         self.b2 = np.float32(beta2)
         self.eps = np.float32(eps)
         self.wd = np.float32(wd)
+        steps = np.arange(4097, dtype=np.float64)
+        self._inv_bc1 = (1.0 / np.maximum(1.0 - float(beta1) ** steps, 1e-12)).astype(np.float32)
+        self._inv_bc2 = (1.0 / np.maximum(1.0 - float(beta2) ** steps, 1e-12)).astype(np.float32)
 
     def update(self, param, u_ids, grad_u, lr_scale=1.0):
         if not len(u_ids):
             return
+        inv_bc1 = getattr(self, '_inv_bc1', None)
+        if inv_bc1 is None:
+            steps = np.arange(4097, dtype=np.float64)
+            inv_bc1 = (1.0 / np.maximum(1.0 - float(self.b1) ** steps, 1e-12)).astype(np.float32)
+            self._inv_bc1 = inv_bc1
+            self._inv_bc2 = (1.0 / np.maximum(1.0 - float(self.b2) ** steps, 1e-12)).astype(np.float32)
         self.step_id[u_ids] += 1
-        t = self.step_id[u_ids]
+        t_idx = np.minimum(self.step_id[u_ids], 4096)
         om1 = np.float32(1.0) - self.b1
         om2 = np.float32(1.0) - self.b2
         m_u = self.b1 * self.m[u_ids] + om1 * grad_u
         v_u = self.b2 * self.v[u_ids] + om2 * (grad_u * grad_u)
         self.m[u_ids] = m_u
         self.v[u_ids] = v_u
-        bc1 = (np.float32(1.0) - np.power(self.b1, t)).astype(np.float32)
-        bc2 = (np.float32(1.0) - np.power(self.b2, t)).astype(np.float32)
+        ibc1 = inv_bc1[t_idx]
+        ibc2 = self._inv_bc2[t_idx]
         if param.ndim == 2:
-            bc1 = bc1[:, None]
-            bc2 = bc2[:, None]
+            ibc1 = ibc1[:, None]
+            ibc2 = ibc2[:, None]
         eff_lr = np.float32(float(self.lr) * float(lr_scale))
         if self.wd > 0:
             param[u_ids] *= np.float32(1.0 - float(eff_lr) * float(self.wd))
-        param[u_ids] += eff_lr * (m_u / bc1) / (np.sqrt(v_u / bc2) + self.eps)
+        param[u_ids] += eff_lr * (m_u * ibc1) / (np.sqrt(v_u * ibc2) + self.eps)
 
 
 class DenseAdam:
@@ -265,8 +274,8 @@ class ConceptExponentialFamily:
     """Unified discriminative Concept-FiLM exponential-family operator (pure NumPy/SciPy)."""
 
     def __init__(self, vocab, d_emb, *, k_lags=0, horizons=(), d_num=0, k_concepts=0,
-                 h_dim=None, init_E=None, init_b=None, prior=None, salience=None,
-                 lr=4e-3, k_neg=384, seed=0):
+                 concept_level=-1, h_dim=None, init_E=None, init_b=None, prior=None,
+                 salience=None, lr=4e-3, k_neg=384, seed=0):
         rng = np.random.default_rng(int(seed))
         self.vocab = int(vocab)
         self.d = int(d_emb)
@@ -275,6 +284,7 @@ class ConceptExponentialFamily:
         self.n_traces = len(self.horizons)
         self.d_num = max(0, int(d_num))
         self.k_concepts = max(0, int(k_concepts))
+        self.concept_level = int(concept_level) if self.k_concepts > 0 else -1
         self.D_u = (self.k_lags + self.n_traces) * self.d + self.d_num
         if h_dim is None:
             h_dim = int(min(256, max(64, 2 * self.d)))
@@ -396,8 +406,8 @@ class ConceptExponentialFamily:
         return theta, (h_pre, sig, h, h_mod, g_row, q32, rms_inv, normed)
 
     def lr_scale(self):
-        """Smooth decay that stays responsive on 45M+ token streams without premature freezing."""
-        return float(max(0.25, 1.0 / np.sqrt(1.0 + self.rows_seen / 2_000_000.0)))
+        """Smooth decay that stays responsive on 45M+ token streams while annealing late-stage variance."""
+        return float(max(0.15, 1.0 / np.sqrt(1.0 + self.rows_seen / 2_000_000.0)))
 
     def step_batch(self, y, *, lags=None, traces=None, x_num=None, q_concept=None, lr_scale=None):
         """One exact or unbiased importance-sampled MLE step in float32 BLAS + CSR SpMM."""
@@ -513,14 +523,15 @@ class ConceptExponentialFamily:
             )
             dE_u = inc @ g_cat
 
-            # Fast vectorized bincount reduction for sparse bias gradients!
-            b_ids = np.concatenate([y_b, neg_ids])
-            ub_ids, binv = np.unique(b_ids, return_inverse=True)
+            # Reuse inv[:n + k_neg] from all_ids so bias reduction requires zero extra np.unique!
+            n_b = n + len(neg_ids)
             b_w = np.concatenate([err_p, -P_n.sum(axis=0)])
-            db_u = np.bincount(binv, weights=b_w, minlength=len(ub_ids)).astype(np.float32)
+            db_all = np.bincount(inv[:n_b], weights=b_w, minlength=len(u_ids)).astype(np.float32)
+            nz_b = np.flatnonzero(db_all != 0.0)
 
             self.opt_E.update(self.E, u_ids, dE_u, scale)
-            self.opt_b.update(self.b, ub_ids, db_u, scale)
+            if len(nz_b):
+                self.opt_b.update(self.b, u_ids[nz_b], db_all[nz_b], scale)
 
         self.opt_Wlin.update(self.W_lin, dW_lin, scale)
         self.opt_W1.update(self.W1, dW1, scale)
