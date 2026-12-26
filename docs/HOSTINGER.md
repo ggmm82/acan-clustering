@@ -46,7 +46,7 @@ cookie is marked Secure in this deployment, so use HTTPS.
 
 ## Operations
 
-- ACAN 13.2 executes both tabular discovery and generative streaming on CPU via
+- ACAN 13.3 executes both tabular discovery and generative streaming on CPU via
   OpenBLAS/NumPy/SciPy (a GPU is not required). The worker automatically scales
   its concept capacity, hierarchy depth, conditional operator resolution, and
   BLAS thread count (`OPENBLAS_NUM_THREADS`) to the container's cgroup RAM and
