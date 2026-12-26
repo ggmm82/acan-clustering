@@ -577,7 +577,7 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None):
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None, evidence=None):
         """Decode tokens directly from the model's predictive distribution (no external guards)."""
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
@@ -592,6 +592,8 @@ class TabularNextTokenModel:
             token = _draw_token(dist, temperature=temp, rng=rng)
             if stop_set and token in stop_set:
                 break
+            if evidence is not None:
+                evidence.append(self._token_evidence(dist, token))
             produced.append(token)
             cur.observe(token, remember=False)
         return (prompt_list + produced) if return_with_prompt else produced
@@ -821,7 +823,12 @@ class TabularNextTokenModel:
         total = sum(len(lv['mass']) for lv in lvs)
         return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total)
 
-    def explain(self, prompt_ids, produced_ids, decode):
+    @staticmethod
+    def _token_evidence(prob, token):
+        """Keep only the actual prediction and its three leading alternatives."""
+        return float(prob[token]), [(int(i), float(prob[i])) for i in np.argsort(-prob)[:3]]
+
+    def explain(self, prompt_ids, produced_ids, decode, *, evidence=None):
         """Trace each generated token through the tabular concept level that produced it."""
         if self.causal_encoder is None or self.model is None:
             return None
@@ -847,14 +854,17 @@ class TabularNextTokenModel:
             token = int(full[pos])
             row = enc.compact_features_from_views(views, np.array([src], np.int64))
             t = self.model.assignments(row)[0]
-            prob = np.asarray(self.model.predict_proba(row, 'y')[0][0], np.float64)
+            if evidence is None:
+                prob = np.asarray(self.model.predict_proba(row, 'y')[0][0], np.float64)
+                p_tok, leaders = self._token_evidence(prob, token)
+            else:
+                p_tok, leaders = evidence[step_idx]
             best_k = int(np.argmax(t))
             cid = f'L{layer}_C{best_k}'
             if cid not in names:
                 ent, fol = self._concept_token_labels(max(len(levels) - 1, 0), best_k, decode)
                 names[cid] = f"{', '.join(ent[:2])} → {', '.join(fol[:2])}"
-            says = [(str(decode([int(ti)])), float(prob[int(ti)])) for ti in np.argsort(-prob)[:3]]
-            p_tok = float(prob[token])
+            says = [(str(decode([ti])), value) for ti, value in leaders]
             reference = float(prior[token]) if token < len(prior) else 1e-300
             effect = float(math.log(max(p_tok, 1e-300)) - math.log(max(reference, 1e-300)))
             looked, total = [], 0.0

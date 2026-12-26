@@ -152,6 +152,19 @@ class CodecTest(unittest.TestCase):
                                    rtol=1e-6, atol=1e-9)
         self.assertAlmostEqual(float(distribution.sum()), 1.0, places=9)
 
+    def test_probe_explanation_reuses_the_actual_autoregressive_predictions(self):
+        prompt = self.ids[:16]
+        evidence = []
+        expected = self.model.generate(prompt, 8, temperature=.7, seed=3)
+        produced = self.model.generate(prompt, 8, temperature=.7, seed=3, evidence=evidence)
+        self.assertEqual(expected, produced)
+        self.assertEqual(len(evidence), len(produced))
+        with patch.object(self.model.model, 'predict_proba', side_effect=AssertionError('second pass')):
+            path = self.model.explain(prompt, produced, str, evidence=evidence)
+        for step, (p, leaders) in zip(path['steps'], evidence, strict=True):
+            self.assertAlmostEqual(step['logp'], np.log(p))
+            self.assertEqual(step['levels'][0]['says'], [(str([i]), prob) for i, prob in leaders])
+
     def test_the_model_saves_and_loads_the_same_reading(self):
         expected = self.model.logp(self.ids)
         with tempfile.TemporaryDirectory() as folder:

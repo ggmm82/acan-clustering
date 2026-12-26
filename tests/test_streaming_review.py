@@ -386,6 +386,42 @@ class StreamingReviewTests(unittest.TestCase):
         np.testing.assert_allclose(tiled, expected, rtol=2e-5, atol=1e-7)
         np.testing.assert_allclose(tiled.sum(1), 1., atol=1e-6)
 
+    def test_probe_snapshot_reuses_exact_tiles_only_until_training_resumes(self):
+        rng = np.random.default_rng(42)
+        m = ConceptModel()
+        v, k = 59, 11
+        x = rng.normal(size=(k, 2))
+        m.encoder = Encoder().fit(pd.DataFrame(x))
+        m.labels = []
+        m.above = None
+        m.levels = [{}]
+        m._roots(m.encoder.transform(x))
+        m.statistics = m._statistics(np.eye(k), m.encoder.transform(x))
+        c = sparse.csr_matrix(rng.poisson(.5, (k, v)).astype('f'))
+        live = dict(prior=rng.dirichlet(np.ones(v)).astype('f'), kappa=2., parents=[None],
+                    lv_stats=[(c, *m._count_mass_distinct(c))], sem_basis=rng.normal(size=(v, 3)).astype('f'),
+                    categories=list(range(v)), lazy=True)
+        with patch.object(m, '_tile_width', return_value=7):
+            final = dict(categories=live['categories'], probability=m._live_reading(live))
+            for head in (live, final):
+                m._live_head = live if head is live else None
+                m.observed_targets = {} if head is live else {'y': final}
+                expected = m.predict_proba(x, 'y')[0]
+                with patch.object(m, '_reading_columns', wraps=m._reading_columns) as read:
+                    with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                        with m.repeated_predictions('y', '.'):
+                            tiles = read.call_count
+                            self.assertEqual(tiles, 9)
+                            for _ in range(3):
+                                np.testing.assert_allclose(m.predict_proba(x, 'y')[0], expected, atol=1e-7)
+                            self.assertEqual(read.call_count, tiles)
+                            raise RuntimeError('cancelled')
+                self.assertNotIn('_fixed_mix', head)
+                with patch('acan.core.concepts.TemporaryFile', side_effect=OSError('disk full')):
+                    with m.repeated_predictions('y', '.'):
+                        self.assertNotIn('_fixed_mix', head)
+                        np.testing.assert_allclose(m.predict_proba(x, 'y')[0], expected)
+
     def test_many_active_leaves_are_mixed_in_bounded_blocks(self):
         rng = np.random.default_rng(42)
         m = ConceptModel()

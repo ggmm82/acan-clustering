@@ -19,7 +19,10 @@ shared with the causal text table (acan/lm/tabular_lm.py).
 
 The streaming predictor can also accumulate a shared quadratic feature moment.
 """
+from contextlib import contextmanager
 from copy import copy
+from shutil import disk_usage
+from tempfile import TemporaryFile
 
 import numpy as np
 import pandas as pd
@@ -1795,6 +1798,68 @@ class ConceptModel:
                 parents.insert(0, incoming[active])
                 sub['shallow'].insert(0, rows(part, active))
         return self._head_read(sub, parents=parents)
+
+    @contextmanager
+    def repeated_predictions(self, label, directory):
+        """Reuse the fixed categorical law for one read-only series of predictions.
+
+        Keep only one vocabulary tile in RAM. The temporary file is private to
+        this snapshot and is never part of a checkpoint. Without scratch space
+        we can still read the same law directly from the sufficient statistics.
+        """
+        head = getattr(self, 'observed_targets', {}).get(label) or getattr(self, '_live_head', None)
+        if not head or '_fixed_mix' in head:
+            yield
+            return
+        reading = head.get('probability')
+        if head.get('lazy') and self._tile_width(dict(counts=head['lv_stats'][-1][0])):
+            reading = self._live_reading(head)
+        if not isinstance(reading, _TiledReading):
+            yield
+            return
+
+        def mix(weights):
+            # Preserve the live reader's per-observation pruning and precision.
+            if head.get('lazy'):
+                from scipy import sparse
+                weights = self._live_weights(weights)
+                if np.count_nonzero(weights) < weights.size // 4:
+                    weights = sparse.csr_matrix(weights)
+            result = np.empty((weights.shape[0], reading.shape[1]), dtype=weights.dtype)
+            for start, offset, shape, dtype in panels:
+                tile = np.empty(shape, dtype=dtype)
+                stream.seek(offset)
+                if stream.readinto(tile) != tile.nbytes:
+                    raise OSError('Incomplete temporary categorical reading')
+                result[:, start:start + shape[1]] = weights @ tile
+                del tile
+            return result
+
+        stream = None
+        try:
+            try:
+                # Use the job volume. Container /tmp may be a small RAM disk.
+                if 8 * reading.shape[0] * reading.shape[1] > disk_usage(directory).free // 2:
+                    raise OSError('Insufficient scratch space')
+                stream = TemporaryFile(dir=directory, buffering=0)
+                panels = []
+                for cols in reading.tiles():
+                    tile = np.ascontiguousarray(self._reading_columns(reading, cols))
+                    panels.append((int(cols[0]), stream.tell(), tile.shape, tile.dtype))
+                    if stream.write(tile) != tile.nbytes:
+                        raise OSError('Incomplete temporary categorical reading')
+                    del tile
+                stream.flush()
+                head['_fixed_mix'] = mix
+            except OSError:
+                if stream is not None:
+                    stream.close()
+                    stream = None
+            yield
+        finally:
+            head.pop('_fixed_mix', None)
+            if stream is not None:
+                stream.close()
 
     def _mix_reading(self, weights, probability):
         if not isinstance(probability, _TiledReading):
@@ -4386,6 +4451,11 @@ class ConceptModel:
         data = self.encoder.transform(observed)
         cond = head.get('conditional') if head is not None else None
         def _mix_head_prob(t_mat, head_obj):
+            if '_fixed_mix' in head_obj:
+                try:
+                    return head_obj['_fixed_mix'](t_mat).astype(np.float64, copy=False)
+                except OSError:
+                    head_obj.pop('_fixed_mix')
             if head_obj.get('lazy'):
                 w = self._live_weights(t_mat)
                 return self._live_mixture(w, head_obj).astype(np.float64, copy=False)

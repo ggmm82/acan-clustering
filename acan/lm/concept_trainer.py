@@ -134,11 +134,13 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
     started = time.monotonic()
     stop = set(stop_tokens(tokenizer))
     answers, paths = [], []
-    for q_idx, question in enumerate(questions or QUESTIONS):
-        ids = tokenizer(chat_prompt(question))['input_ids']
-        produced = model.generate(ids, new_tokens, stop=stop, temperature=.7, seed=q_idx)
-        answers.append(dict(question=question, answer=readable(tokenizer, produced).strip()))
-        paths.append(answer_path(model, ids, produced, tokenizer, state))
+    with model.model.repeated_predictions('y', directory):
+        for q_idx, question in enumerate(questions or QUESTIONS):
+            ids = tokenizer(chat_prompt(question))['input_ids']
+            evidence = []
+            produced = model.generate(ids, new_tokens, stop=stop, temperature=.7, seed=q_idx, evidence=evidence)
+            answers.append(dict(question=question, answer=readable(tokenizer, produced).strip()))
+            paths.append(answer_path(model, ids, produced, tokenizer, state, evidence))
     entry = dict(step=state['step'], tokens_trained=state.get('tokens_trained'), validation_nll=state.get('validation_nll'),
                  seconds=time.monotonic() - started, answers=answers)
     if rows is not None:
@@ -156,12 +158,12 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
     return entry
 
 
-def answer_path(model, ids, produced, tokenizer, state):
+def answer_path(model, ids, produced, tokenizer, state, evidence=None):
     """Trace how the unified model wrote an answer, token by token, with concept labels."""
     if not produced or not hasattr(model, 'explain'):
         return None
     try:
-        path = model.explain(ids, produced, tokenizer.decode)
+        path = model.explain(ids, produced, tokenizer.decode, evidence=evidence)
     except Exception:
         return None
     if not path:
