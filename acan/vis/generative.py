@@ -262,7 +262,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
             dbc.Row([
                 dbc.Col([html.H5('1 · Il tuo testo (facoltativo)'), html.Small('Carica i tuoi documenti al passo 1 della pagina, «I tuoi documenti».', className='text-muted d-block'), html.P('Testo (.txt, .md, .py), .jsonl con un campo «text» per riga, documenti e archivi (.docx, .pdf, .epub, .zip), immagini (.png, .jpg, .webp, .bmp), suoni (.wav, .mp3, .ogg, .flac, .m4a) e video (.gif, .mp4, .webm, .mov): tutto diventa token da solo; per audio e video compressi il worker scarica ffmpeg la prima volta che serve. Le immagini diventano 32×32 a 256 colori, i suoni 8 kHz, le animazioni 16×16 a 4 fotogrammi al secondo.', className='small text-muted'), dcc.Dropdown(id='lm-corpus', placeholder='Scegli un testo già caricato')], md=6),
                 dbc.Col([html.H5('2 · Il progetto'),
-                         html.Small('ACAN 13.3 unificato: lo stesso ConceptModel tabellare applicato alla tabella causale del testo.', className='text-muted d-block mb-2'),
+                         html.Small('ACAN 14.0 unificato: lo stesso ConceptModel tabellare applicato alla tabella causale del testo.', className='text-muted d-block mb-2'),
                          dbc.Label('Nome del progetto'), dbc.Input(id='lm-name', value='Modello tabellare'),
                          html.Div(dbc.Input(id='lm-steps', type='number', value=1000), style={'display': 'none'})], md=6),
             ]),
@@ -305,7 +305,7 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
 
 
 def manual_config(corpus, name, steps, length, save_steps, validation):
-    """A project of the manual form: the unified ACAN 13.3 tabular model."""
+    """A project of the manual form: the unified ACAN 14.0 tabular model."""
     return dict(corpus_id=corpus, name=name, sequence_length=int(length or 256), save_steps=int(save_steps or 100),
                 protocol='controlled-v1', architecture='tabular-next', routing_profile='concept-pairs-v1', vocabulary=32000,
                 validation_batches=int(validation or 8), device='auto', chat_probes=True,

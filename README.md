@@ -1,4 +1,4 @@
-# ACAN clustering (ACAN 13.3)
+# ACAN clustering (ACAN 14.0)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
@@ -7,9 +7,9 @@ testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
 e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
 OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 13.3)
+## Il modello unico (ACAN 14.0)
 
-Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 14.0 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -24,16 +24,51 @@ Nel dominio tabulare e nel dominio generativo ACAN 13.3 esegue **un solo algorit
   dalla RAM disponibile (`tabular_max_concepts=0`, limite automatico);
 - lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
   combinata con un operatore condizionale lineare intra-concetto in forma chiusa
-  empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$, che scala
-  congiuntamente ai concetti del grafo conservando i momenti dei concetti non
-  divisi;
+  empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$ e coordinate
+  residue ortogonali di innovazione (`acan/core/innovation.py`);
 - sulle tabelle numeriche ampie ($D \ge 48$), scoperta agnostica al dominio di
   fino a 2 **prospettive concettuali ortogonali complementari** tramite
   separazione $R^2$ di Otsu sulle colonne non spiegate dalla partizione primaria
   (`acan/core/perspectives.py`), accumulate in CSR e combinate in un prodotto di
-  esperti log-lineare convesso a singola normalizzazione solo quando accettate
-  dal test accoppiato 1-SE + penalità AIC (inattive con zero overhead sulle
-  tabelle relazionali compatte).
+  esperti log-lineare convesso a singola normalizzazione;
+- **operatore discriminativo unificato a famiglia esponenziale modulato dai concetti**
+  (`acan/core/discriminative.py`): co-adatta in puro NumPy/SciPy una base canonica
+  condivisa $E \in \mathbb{R}^{V \times d}$ (inizializzata dalla SVD iniziale sul
+  testo o dal simplesso regolare sulle tabelle numeriche) modulata dalle
+  responsabilità del livello generale tramite Concept-FiLM, addestrata con
+  softmax esatto ($V \le 512$) o campionamento d'importanza non distorto di
+  Bengio–Senécal con riduzione sparsa CSR ($V > 512$), fusa al grafo in un'unica
+  normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
+  la soglia accoppiata 1-SE + penalità AIC $3/n$.
+
+### Risultati verificati (ACAN 14.0)
+
+**Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
+
+| Dataset | Accuratezza 5-fold CV | NLL |
+|---|---|---|
+| Iris | 98.67% ± 2.67% | 0.0770 |
+| Wine | 98.89% ± 1.36% | 0.0296 |
+| BreastCancer | 94.56% ± 2.37% | 0.1866 |
+| Digits | 97.55% ± 1.70% | 0.2106 |
+| Gioco-XOR (`irr=0`) | **100.00% ± 0.00%** | 0.0001 |
+| Gioco-XOR (`irr=3`) | **100.00% ± 0.00%** | 0.0000 |
+
+**Dominio generativo (WikiText-2, vocabolario $V = 32.000$, singola passata streaming su CPU, stessa validazione disgiunta da 1.920 posizioni):**
+
+| Modello | Token letti | Val NLL (nat/tok) | Perplessità (PPL) |
+|---|---|---|---|
+| Unigramma | 2M | 7.4933 | 1796.0 |
+| Bigramma esatto | 2M | 5.4194 | 225.7 |
+| Trigramma esatto | 2M | 5.2005 | 181.4 |
+| ACAN 13.3 (`v8`, solo coordinate SVD statiche) | 2M | 5.1618 | 174.5 |
+| GRU-1L neurale (PyTorch, riferimento classico) | 2M / 4M / 6M | 5.1199 / 4.9647 / 4.8607 | 167.3 / 143.3 / 129.1 |
+| ACAN 14.0 (ablazione: solo grafo gerarchico + prospettive) | 2M | 5.1134 | 166.2 |
+| ACAN 14.0 (ablazione: solo operatore discriminativo) | 2M | 5.0921 | 162.7 |
+| **ACAN 14.0 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
+| **ACAN 14.0 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
+
+Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`).
 
 ### Dal testo al prossimo simbolo
 
@@ -48,9 +83,11 @@ parte del profilo che la media dei gruppi non spiega.
 
 Ogni riga combina queste coordinate con una traccia delle precedenti,
 i profili vicini e le medie del prefisso. Il grafo impara a prevedere la
-colonna mancante, il simbolo successivo. In generazione si aggiorna la
-stessa riga via via che il testo cresce. C'è un solo grafo predittivo.
-Le tabelle senza ordine continuano a usare i propri attributi.
+colonna mancante, il simbolo successivo, mentre l'operatore discriminativo
+modulato dai concetti affina la base canonica condivisa $E$ in parallelo
+lungo lo stesso flusso. In generazione si aggiorna lo stato del cursore
+via via che il testo cresce, in memoria costante. C'è un solo motore
+unificato: le tabelle senza ordine continuano a usare i propri attributi.
 
 ### Quando il grafo cresce
 
@@ -68,7 +105,8 @@ un posto. Una continuazione del ramo conserva un concetto già appreso.
 Il modello calibra insieme il peso dei genitori e quello dei concetti vicini.
 Usa le stesse probabilità per leggere i conteggi e correggerli in base al
 contesto. Se la proiezione comprime la tabella e la memoria lo consente,
-anche le direzioni complementari possono contribuire alla previsione.
+anche le direzioni complementari, le prospettive ortogonali e l'operatore
+discriminativo contribuiscono alla previsione in un'unica normalizzazione.
 
 La scelta tra le strutture usa altre righe riservate. Si confrontano le
 probabilità assegnate all’esito corretto, incluse le correzioni locali. Il
@@ -84,22 +122,24 @@ Per confrontare code diverse servono lo stesso vocabolario, gli stessi
 prefissi e le stesse posizioni di valutazione. Una NLL più bassa indica
 una probabilità media geometrica maggiore per gli esiti osservati.
 
-Riprendere una coda conserva la sua codifica e le somme accumulate. Per
-applicare il procedimento fin dalla prima divisione si avvia una coda nuova.
-Il checkpoint completato conserva i parametri necessari a generare testo.
+Riprendere una coda conserva la sua codifica, le somme accumulate e lo stato
+dell'operatore discriminativo. Per applicare il procedimento fin dalla prima
+divisione si avvia una coda nuova. Il checkpoint completato (`v9`) conserva i
+parametri di inferenza necessari a generare testo senza stato dell'ottimizzatore.
 
 La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
 Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 13.3 è un motore algebrico **interamente su CPU** (algebra lineare densa e
-sparsa OpenBLAS/NumPy/SciPy, senza backpropagation né grafo autodiff): **una GPU
-non accelera il motore unificato**; le prestazioni e la capacità del modello
-dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM disponibile**.
-Il worker adatta automaticamente thread BLAS (`OPENBLAS_NUM_THREADS`, fino a 8
-thread per processo in base alla quota cgroup CPU o a `ACAN_LM_THREADS`) e
-capacità concettuale al budget di memoria (`ACAN_LM_MEMORY`).
+ACAN 14.0 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+sparsa OpenBLAS/NumPy/SciPy, senza dipendenza da PyTorch né framework autodiff):
+**una GPU non accelera il motore unificato**; le prestazioni e la capacità del
+modello dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM
+disponibile**. Il worker adatta automaticamente thread BLAS
+(`OPENBLAS_NUM_THREADS`, fino a 8 thread per processo in base alla quota cgroup
+CPU o a `ACAN_LM_THREADS`) e capacità concettuale al budget di memoria
+(`ACAN_LM_MEMORY`).
 
 | Profilo macchina | Risorse consigliate | Corpus consigliato | Configurazione Docker |
 |---|---|---|---|
@@ -140,13 +180,14 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 13.3
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.0
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
-   scala, crescita morfogenetica multi-strato adattiva alla RAM, telemetria e
+   scala, crescita morfogenetica multi-strato adattiva alla RAM, operatore
+   discriminativo Concept-FiLM su base condivisa adattiva, telemetria e
    aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` con coordinate e conteggi sparsi CSR, pausa/ripresa continua
-   con conservazione della curva NLL e generazione tramite cursore causale in
-   memoria costante.
+   `.safetensors` (`v9`) con coordinate e conteggi sparsi CSR, pausa/ripresa
+   continua con conservazione della curva NLL e generazione tramite cursore
+   causale in memoria costante.
 
 Per avviarla senza il debugger di Dash:
 
@@ -163,7 +204,7 @@ tabulare) allegato a un rilascio verificato: [docs/HOSTINGER.md](docs/HOSTINGER.
 
 ## Contenuto del repository
 
-- `acan/core/`: motore concettuale unificato (`concepts.py`, `perspectives.py`, `innovation.py`, `scan.py`) e moduli di supporto della suite tabulare
+- `acan/core/`: motore concettuale unificato (`concepts.py`, `discriminative.py`, `perspectives.py`, `innovation.py`, `scan.py`) e moduli di supporto della suite tabulare
 - `acan/concept_algebra.py`: algebra condivisa delle statistiche sufficienti, lettura categoriale e passo EM naturale
 - `acan/lm/`: codec causale testo-tabella (`tabular_text.py`), modello unificato (`tabular_lm.py`, `tabular_trainer.py`), servizio persistente (`service.py`, `worker.py`, `openai_api.py`, `exporting.py`)
 - `acan/vis/`: applicazione interattiva Dash (tabulare e generativo)

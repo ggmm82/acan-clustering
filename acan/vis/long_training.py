@@ -805,7 +805,7 @@ def _tabular_footprint_view(item):
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 13.3)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 14.0)', className='mt-3 mb-1'),
         html.Ul([
             html.Li([html.B('Una riga per posizione. '),
                      f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
@@ -815,13 +815,13 @@ def _tabular_footprint_view(item):
                     "e la parte del profilo che i centri dei concetti non spiegano."),
             html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
                     "Per prevedere combina le frequenze dei concetti generali e specifici "
-                    "con la posizione della riga nel concetto."),
+                    "con la posizione della riga nel concetto e la testa discriminativa Concept-FiLM."),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 13.3 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 14.0 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
@@ -1284,7 +1284,7 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 13.3 · tabellare unificato a grafo di concetti', value='tabular-next')]),
+                          options=[dict(label='ACAN 14.0 · tabellare unificato a grafo di concetti', value='tabular-next')]),
              html.Small("Il testo diventa una tabella di profili, appartenenze, residui e tracce del prefisso. "
                         "Lo stesso ConceptModel delle tabelle predice il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
