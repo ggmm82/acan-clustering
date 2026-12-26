@@ -13,6 +13,7 @@ import math
 import numpy as np
 import pandas as pd
 
+from acan.core import perspectives
 from acan.core.concepts import ConceptModel, Encoder
 from .tabular_text import (
     CausalTabularTextEncoder,
@@ -26,6 +27,7 @@ PREVIOUS_FORMAT = 'acan-unified-tabular-concept-model/v4'
 COORDINATE_FORMAT = 'acan-unified-tabular-concept-model/v5'
 CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
 CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
+PERSPECTIVE_FORMAT = 'acan-unified-tabular-concept-model/v8'
 
 
 def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
@@ -416,6 +418,21 @@ class TabularNextTokenModel:
             for array in (out_m.get('innovation') or {}).values():
                 lv_b += array.nbytes
                 lv_p += array.size
+            for p_st in (out_m.get('perspectives') or ()):
+                for c_lv in (p_st.get('counts') or ()):
+                    if ConceptModel._is_sparse_counts(c_lv):
+                        nnz = int(c_lv.nnz)
+                        lv_p += nnz
+                        lv_b += nnz * 8 + int(c_lv.indptr.nbytes)
+                    else:
+                        lv_p += int(np.asarray(c_lv).size)
+                        lv_b += int(np.asarray(c_lv).nbytes)
+            for p_sp in (getattr(model, 'perspectives', None) or ()):
+                for key in ('W', 'centroids'):
+                    arr = p_sp.get(key)
+                    if arr is not None:
+                        lv_b += int(arr.nbytes)
+                        lv_p += int(arr.size)
             cond_m = out_m.get('cond')
             if cond_m is not None:
                 c_p = int(cond_m['k']) * int(cond_m['d']) * int(cond_m['L'])
@@ -990,6 +1007,37 @@ class TabularNextTokenModel:
                 tensors['head.cond.mu_work'] = np.ascontiguousarray(cond['mu_work'], np.float32)
             if cond.get('B') is not None and 'cm.proj.B_cond' not in tensors:
                 tensors['head.cond.B'] = np.ascontiguousarray(cond['B'], np.float32)
+        persp_head = head.get('perspectives')
+        p_specs_all = getattr(cm, 'perspectives', None) or []
+        if persp_head and persp_head.get('items') and p_specs_all:
+            meta['format'] = PERSPECTIVE_FORMAT
+            p_meta_items = []
+            for save_idx, item in enumerate(persp_head['items']):
+                spec = p_specs_all[int(item['index'])]
+                prefix = f'persp.{save_idx}'
+                tensors[f'{prefix}.cols'] = np.ascontiguousarray(spec['cols'], np.int32)
+                tensors[f'{prefix}.W'] = np.ascontiguousarray(spec['W'], np.float32)
+                tensors[f'{prefix}.mean'] = np.ascontiguousarray(spec['mean'], np.float32)
+                tensors[f'{prefix}.std'] = np.ascontiguousarray(spec['std'], np.float32)
+                tensors[f'{prefix}.centroids'] = np.ascontiguousarray(spec['centroids'], np.float32)
+                for pl_i, par_arr in enumerate(spec.get('parents') or ()):
+                    tensors[f'{prefix}.parent.{pl_i}'] = np.ascontiguousarray(par_arr, np.int32)
+                counts_list = item['counts']
+                for cl_i, c_mat in enumerate(counts_list):
+                    self._pack_counts(tensors, f'{prefix}.counts.{cl_i}', c_mat)
+                p_meta_items.append(dict(
+                    alpha=float(item['alpha']),
+                    kappa=float(item['kappa']),
+                    temp=float(item['temp']),
+                    widths=[int(w) for w in spec['widths']],
+                    n_parents=len(spec.get('parents') or ()),
+                    n_counts=len(counts_list),
+                ))
+            meta['perspectives'] = dict(
+                s_base=float(persp_head['s_base']),
+                s_prior=float(persp_head['s_prior']),
+                items=p_meta_items,
+            )
         for key in STAT_KEYS + ('N',):
             if key in cm.statistics:
                 tensors[f'st.{key}'] = np.ascontiguousarray(cm.statistics[key], np.float64)
@@ -1034,17 +1082,28 @@ class TabularNextTokenModel:
             raise ValueError('Checkpoint senza metadati del modello tabellare.')
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         fmt = meta.get('format')
-        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v7.')
+        if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT, CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v8.')
         powers = (meta.get('conditional') or {}).get('powers')
-        if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
-            raise ValueError('Componente residua incoerente con la versione del checkpoint.')
-        if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
-            if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
-                    or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
-                raise ValueError('Pesi di calibrazione del checkpoint non validi.')
-        elif powers is not None or (fmt == COORDINATE_FORMAT) != ('enc.coordinates' in tensors):
-            raise ValueError('Coordinate concettuali incoerenti con la versione del checkpoint.')
+        if fmt != PERSPECTIVE_FORMAT:
+            if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
+                raise ValueError('Componente residua incoerente con la versione del checkpoint.')
+            if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
+                if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
+                        or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
+                    raise ValueError('Pesi di calibrazione del checkpoint non validi.')
+            elif powers is not None or (fmt == COORDINATE_FORMAT) != ('enc.coordinates' in tensors):
+                raise ValueError('Coordinate concettuali incoerenti con la versione del checkpoint.')
+        else:
+            if powers is not None:
+                if ('head.cond.W' not in tensors or not isinstance(powers, list) or len(powers) != 2
+                        or any(not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0. for v in powers)):
+                    raise ValueError('Pesi di calibrazione del checkpoint non validi.')
+            p_meta = meta.get('perspectives')
+            if (not isinstance(p_meta, dict) or not p_meta.get('items')
+                    or not math.isfinite(float(p_meta.get('s_base', 0.))) or float(p_meta.get('s_base', 0.)) <= 0.
+                    or not math.isfinite(float(p_meta.get('s_prior', 0.))) or float(p_meta.get('s_prior', 0.)) <= 0.):
+                raise ValueError('Prospettive concettuali del checkpoint non valide.')
         obj = cls(
             meta['vocabulary'], eos=meta.get('eos', 0), embed_dim=meta.get('embed_dim', 32),
             seed=meta.get('seed', 0), max_concepts=meta.get('max_concepts', 0),
@@ -1157,7 +1216,7 @@ class TabularNextTokenModel:
                 lam=float(cond_meta.get('lam', 0.)), beta=float(cond_meta['beta']),
                 transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
-            if fmt == CHECKPOINT_FORMAT:
+            if fmt == CHECKPOINT_FORMAT or (fmt == PERSPECTIVE_FORMAT and 'innovation_strength' in meta):
                 strength = meta['innovation_strength']
                 if (b_proj is None or not isinstance(strength, (int, float))
                         or not math.isfinite(strength) or strength <= 0):
@@ -1170,6 +1229,47 @@ class TabularNextTokenModel:
                         raise ValueError('Coordinate residue del checkpoint non valide.')
                     residual[key] = arr.astype(np.float32, copy=False)
                 head['conditional']['innovation'] = residual
+        if fmt == PERSPECTIVE_FORMAT:
+            p_meta = meta['perspectives']
+            loaded_specs = []
+            loaded_items = []
+            for p_idx, item_m in enumerate(p_meta['items']):
+                prefix = f'persp.{p_idx}'
+                if f'{prefix}.cols' not in tensors or f'{prefix}.W' not in tensors or f'{prefix}.centroids' not in tensors:
+                    raise ValueError('Tensori delle prospettive concettuali mancanti nel checkpoint.')
+                c_arr = tensors[f'{prefix}.centroids'].astype(np.float32)
+                c_norm = (0.5 * np.einsum('ij,ij->i', c_arr, c_arr)).astype(np.float32)
+                par_list = [tensors[f'{prefix}.parent.{pl_i}'].astype(np.int32)
+                            for pl_i in range(int(item_m['n_parents']))]
+                cnt_list = [cls._unpack_counts(tensors, f'{prefix}.counts.{cl_i}', c_dtype)
+                            for cl_i in range(int(item_m['n_counts']))]
+                if any(c is None for c in cnt_list):
+                    raise ValueError('Conteggi delle prospettive concettuali incompleti nel checkpoint.')
+                loaded_specs.append(dict(
+                    cols=tensors[f'{prefix}.cols'].astype(np.int32),
+                    W=tensors[f'{prefix}.W'].astype(np.float32),
+                    mean=tensors[f'{prefix}.mean'].astype(np.float32),
+                    std=tensors[f'{prefix}.std'].astype(np.float32),
+                    centroids=c_arr,
+                    c_norm=c_norm,
+                    parents=par_list,
+                    widths=[int(w) for w in item_m['widths']],
+                    d_full=len(obj._names),
+                ))
+                loaded_items.append(dict(
+                    index=p_idx,
+                    alpha=float(item_m['alpha']),
+                    kappa=float(item_m['kappa']),
+                    temp=float(item_m['temp']),
+                    counts=cnt_list,
+                    stats=perspectives.layer_stats(cnt_list),
+                ))
+            cm.perspectives = loaded_specs
+            head['perspectives'] = dict(
+                s_base=float(p_meta['s_base']),
+                s_prior=float(p_meta['s_prior']),
+                items=loaded_items,
+            )
         cm.observed_targets = {'y': head}
         cm.levels = []
         for i, info in enumerate(meta.get('levels') or ()):
