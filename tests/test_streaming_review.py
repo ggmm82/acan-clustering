@@ -1,4 +1,5 @@
 """Regression checks for the shared, streaming concept review."""
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -401,7 +402,7 @@ class StreamingReviewTests(unittest.TestCase):
         live = dict(prior=rng.dirichlet(np.ones(v)).astype('f'), kappa=2., parents=[None],
                     lv_stats=[(c, *m._count_mass_distinct(c))], sem_basis=rng.normal(size=(v, 3)).astype('f'),
                     categories=list(range(v)), lazy=True)
-        with patch.object(m, '_tile_width', return_value=7):
+        with TemporaryDirectory() as directory, patch.object(m, '_tile_width', return_value=7):
             final = dict(categories=live['categories'], probability=m._live_reading(live))
             for head in (live, final):
                 m._live_head = live if head is live else None
@@ -409,7 +410,7 @@ class StreamingReviewTests(unittest.TestCase):
                 expected = m.predict_proba(x, 'y')[0]
                 with patch.object(m, '_reading_columns', wraps=m._reading_columns) as read:
                     with self.assertRaisesRegex(RuntimeError, 'cancelled'):
-                        with m.repeated_predictions('y', '.'):
+                        with m.repeated_predictions('y', directory):
                             tiles = read.call_count
                             self.assertEqual(tiles, 9)
                             for _ in range(3):
@@ -418,7 +419,7 @@ class StreamingReviewTests(unittest.TestCase):
                             raise RuntimeError('cancelled')
                 self.assertNotIn('_fixed_mix', head)
                 with patch('acan.core.concepts.TemporaryFile', side_effect=OSError('disk full')):
-                    with m.repeated_predictions('y', '.'):
+                    with m.repeated_predictions('y', directory):
                         self.assertNotIn('_fixed_mix', head)
                         np.testing.assert_allclose(m.predict_proba(x, 'y')[0], expected)
 
