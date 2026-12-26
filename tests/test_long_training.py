@@ -449,7 +449,7 @@ class StructureProgressTest(unittest.TestCase):
                     checkpoints=None, token_bytes=1024, corpus_bytes=2048,
                     disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
         fp_html = str(footprint_view(item))
-        self.assertIn('ACAN 13.3', fp_html)
+        self.assertIn('ACAN 14.0', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
