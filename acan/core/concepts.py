@@ -3184,10 +3184,11 @@ class ConceptModel:
                         head_shown = rows
             reading = {}
             eff_review = int(review_rows) if review_rows else 0
+            total_seen = rows + int(getattr(self, '_prior_rows', 0) or 0)
             if eff_review and categories and categories > 256:
-                if rows >= 6_000_000:
+                if total_seen >= 6_000_000:
                     eff_review *= 3
-                elif rows >= 2_000_000:
+                elif total_seen >= 2_000_000:
                     eff_review *= 2
             if eff_review and learned and held is not None and rows-reviewed >= eff_review:
                 reviewed = rows
@@ -3203,9 +3204,13 @@ class ConceptModel:
             out_now = getattr(self, 'outcome', None)
             cond_now = out_now.get('cond') if isinstance(out_now, dict) else None
             cond_k = int(cond_now['k']) if cond_now is not None else None
+            disc_now = out_now.get('disc') if isinstance(out_now, dict) else None
+            disc_k = int(getattr(disc_now, 'k_concepts', 0) or 0) if disc_now is not None else None
+            disc_lv = (int(out_now['disc_level']) if (isinstance(out_now, dict) and 'disc_level' in out_now)
+                       else (int(getattr(disc_now, 'concept_level', -1)) if disc_now is not None else None))
             try:
                 self._tell('learn', rows=rows, total=total, concepts=int(len(self.statistics['C'])) if levels else 0,
-                           levels=levels, cond_concepts=cond_k, live_nll=live)
+                           levels=levels, cond_concepts=cond_k, disc_concepts=disc_k, disc_level=disc_lv, live_nll=live)
             finally:
                 self._live_head = None
             if checkpoint is not None and checkpoint_rows and rows-saved >= checkpoint_rows:
