@@ -1,7 +1,7 @@
-"""Unified Discriminative Concept-Indexed Exponential-Family Operator (ACAN 14).
+"""Unified Discriminative Concept-Indexed Exponential-Family Operator.
 
 Refines a shared canonical target/symbol basis ``E in R^{V x d}`` and a concept-modulated
-exponential-family natural parameter ``theta(x, S)`` directly by exact log-likelihood residuals
+exponential-family natural parameter ``theta(x, S)`` using full or sampled softmax residuals
 (pure NumPy/SciPy BLAS, zero PyTorch dependency):
 
     p(v | x, S) = softmax_v( s_0 log pi_v

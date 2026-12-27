@@ -1,4 +1,4 @@
-# ACAN clustering (ACAN 14.1)
+# ACAN clustering (ACAN 15.0)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
@@ -7,9 +7,9 @@ testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
 e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
 OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 14.1)
+## Il modello unico (ACAN 15.0)
 
-Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 15.0 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -37,12 +37,41 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
   testo o dal simplesso regolare sulle tabelle numeriche) modulata dalle
   responsabilità del livello concettuale stabile più ricco (2–64 concetti) tramite
   Concept-FiLM, addestrata con
-  softmax esatto ($V \le 512$) o campionamento d'importanza non distorto di
-  Bengio–Senécal con riduzione sparsa CSR ($V > 512$), fusa al grafo in un'unica
+  softmax esatto ($V \le 512$) o softmax campionato con correzione
+  per la distribuzione di proposta con riduzione sparsa CSR ($V > 512$), fusa al grafo in un'unica
   normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
   la soglia accoppiata 1-SE + penalità AIC $3/n$.
 
-### Risultati verificati (ACAN 14.1)
+### Come verificare se il modello usa la domanda
+
+Al primo token della risposta, i cinque simboli più recenti possono essere tutti
+marcatori di chat. Nella finestra dei 24 simboli precedenti la lettura sceglie
+quelli osservati nel training con salienza massima. Ne combina i vettori e
+apprende dal prossimo token come usare quel riepilogo insieme alle posizioni
+recenti e alle appartenenze ai concetti. La finestra scorre anche durante la
+generazione. Il costo aggiuntivo per token resta indipendente dalla lunghezza
+del documento.
+
+La [guida matematica e informatica](acan/MODEL.md) descrive il gradiente,
+la calibrazione e i confini del documento. Per ripetere il confronto su CPU,
+dalla radice del progetto con il pacchetto installato, eseguire
+
+```bash
+python benchmarks/dialogue_review.py --seed 42
+python benchmarks/dialogue_review.py --seed 42 --data /percorso/wikitext-2
+```
+
+La prima prova chiede le città di venti persone con formulazioni riservate
+al test. Conta le prime scelte sull'intero vocabolario e confronta la NLL
+con quella ottenuta scambiando i nomi nella stessa lingua. I fatti sono
+già presenti nel training. La seconda usa i file train.txt, valid.txt e
+test.txt di WikiText-2 con 250.000 parole di training, 4.096 posizioni di
+calibrazione e 8.192 di test. Le metriche hanno unità e difficoltà diverse.
+
+### Misure storiche di ACAN 14.1
+
+Le misure seguenti si riferiscono alla versione indicata e a protocolli
+diversi da quelli della prova di dialogo.
 
 **Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
 
@@ -69,7 +98,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
 | **ACAN 14.1 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
 | **ACAN 14.1 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
 
-Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) il modello scala senza plateau fino a **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
+Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) è stata misurata una NLL di **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
 
 ### Dal testo al prossimo simbolo
 
@@ -125,15 +154,17 @@ una probabilità media geometrica maggiore per gli esiti osservati.
 
 Riprendere una coda conserva la sua codifica, le somme accumulate e lo stato
 dell'operatore discriminativo. Per applicare il procedimento fin dalla prima
-divisione si avvia una coda nuova. Il checkpoint completato (`v9`) conserva i
+divisione si avvia una coda nuova. Il checkpoint completato (`v10` con finestra attiva) conserva i
 parametri di inferenza necessari a generare testo senza stato dell'ottimizzatore.
+Il caricamento e la continuazione di un checkpoint v9 mantengono la sua
+lettura originale. Per apprendere la finestra saliente serve una nuova coda.
 
 La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
 Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 14.1 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+ACAN 15.0 è un motore algebrico **interamente su CPU** (algebra lineare densa e
 sparsa OpenBLAS/NumPy/SciPy, senza dipendenza da PyTorch né framework autodiff):
 **una GPU non accelera il motore unificato**; le prestazioni e la capacità del
 modello dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM
@@ -181,12 +212,12 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.1
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 15.0
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
    scala, crescita morfogenetica multi-strato adattiva alla RAM, operatore
    discriminativo Concept-FiLM su base condivisa adattiva, telemetria e
    aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` (`v9`) con coordinate e conteggi sparsi CSR, pausa/ripresa
+   `.safetensors` (`v10` con finestra attiva) con coordinate e conteggi sparsi CSR, pausa/ripresa
    continua con conservazione della curva NLL e generazione tramite cursore
    causale in memoria costante.
 
