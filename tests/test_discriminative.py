@@ -281,6 +281,8 @@ class DiscriminativeOperatorTests(unittest.TestCase):
                 cur.observe(int(doc[pos]))
             np.testing.assert_allclose(lp_bulk, np.asarray(cur_lps), rtol=1e-5, atol=1e-5)
 
+    @unittest.skipUnless(__import__('importlib.util').util.find_spec('transformers') is not None,
+                         'Requires the llm extra (transformers)')
     def test_tabular_trainer_multi_corpus_queue_warm_start_and_passes(self):
         from pathlib import Path
         from acan.lm.concept_trainer import run_training
