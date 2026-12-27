@@ -44,7 +44,7 @@ def export_project(store, owner, identifier):
         raise ValueError('Metti il progetto in pausa e attendi un checkpoint prima di esportare.')
     config = job['config']
     if config.get('architecture') != 'tabular-next' or config.get('routing_profile') != PROFILE:
-        raise ValueError('L’esportazione supporta i progetti del modello tabellare unificato ACAN 13.')
+        raise ValueError('L’esportazione supporta i progetti del modello tabellare unificato ACAN 14.1.')
     corpus = store.corpus(config['corpus_id'], owner, ready=True)
     root = store.directory('jobs', identifier)
     archive = tempfile.TemporaryFile(dir=store.root)
@@ -188,7 +188,7 @@ def _register(store, owner, folder, data):
     source_config = data['config']
     arch = source_config.get('architecture')
     if source_config.get('routing_profile') != PROFILE or arch != 'tabular-next':
-        raise ValueError('Il progetto deve usare il modello tabellare unificato ACAN 13.')
+        raise ValueError('Il progetto deve usare il modello tabellare unificato ACAN 14.1.')
     config = validate_options({k: v for k, v in source_config.items() if k not in ('series', 'control_of')})
     root = folder/'job'
     base = json.loads((root/'base.json').read_text())

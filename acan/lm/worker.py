@@ -41,7 +41,7 @@ def _configure_blas_threads():
 
 
 def training_architecture(architecture):
-    """The unified ACAN 13 architecture supported by the training worker."""
+    """The unified ACAN 14.1 architecture supported by the training worker."""
     return architecture == 'tabular-next'
 
 

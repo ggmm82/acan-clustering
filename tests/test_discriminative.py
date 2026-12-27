@@ -211,6 +211,123 @@ class DiscriminativeOperatorTests(unittest.TestCase):
         self.assertGreater(float(np.abs(param[u_ids]).min()), 1e-4)
         self.assertEqual(float(np.abs(param[0]).max()), 0.0)
 
+    def test_multi_corpus_warm_start_additive_continuation_from_v9_checkpoint(self):
+        rng = np.random.default_rng(19)
+        V = 48
+        topics = [
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+            [25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
+        ]
+
+        def make_docs(n_docs, shift):
+            out = []
+            for d_i in range(n_docs):
+                top = topics[(d_i + shift) % len(topics)]
+                seq = [top[0], top[1], top[2], top[3]]
+                for pos in range(120):
+                    if pos % 4 == 0:
+                        nxt = top[(seq[-1] + seq[-4] + shift) % len(top)]
+                    else:
+                        nxt = top[(pos + (seq[-1] % 3)) % len(top)]
+                    if rng.random() < 0.05:
+                        nxt = int(rng.integers(37, V))
+                    seq.append(nxt)
+                out.append(np.asarray(seq, dtype=np.int64))
+            return out
+
+        corpus1 = make_docs(180, shift=0)
+        cal1 = make_docs(18, shift=0)
+        corpus2 = make_docs(160, shift=1)
+        cal2 = make_docs(18, shift=1)
+        test2 = make_docs(4, shift=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt1 = os.path.join(td, 'corpus1.safetensors')
+            m1 = TabularNextTokenModel(V, eos=0, embed_dim=16, seed=5)
+            m1.fit(corpus1, calibration_sequences=cal1)
+            self.assertIsNotNone(m1.model.observed_targets['y'].get('discriminative'))
+            rows1 = int(m1.model.rows)
+            m1.save(ckpt1)
+
+            # Zero-copy load + exact additive continuation onto Corpus 2
+            loaded1 = TabularNextTokenModel.load(ckpt1)
+            nll2_before = float(-np.concatenate([list(loaded1.score_documents([d]))[0][0] for d in test2]).mean())
+            cont_state = loaded1.to_continuation_state()
+            self.assertEqual(cont_state['rows'], 0)
+            self.assertEqual(cont_state['model']['_prior_rows'], rows1)
+            self.assertIsNotNone(cont_state['model']['outcome']['disc'])
+
+            m2 = TabularNextTokenModel(V, eos=0, embed_dim=16, seed=5)
+            m2.fit(corpus2, calibration_sequences=cal2, resume=cont_state)
+            rows2 = int(m2.model.rows)
+            self.assertGreater(rows2, 10_000)
+
+            ckpt2 = os.path.join(td, 'corpus2.safetensors')
+            m2.save(ckpt2)
+            loaded2 = TabularNextTokenModel.load(ckpt2)
+            self.assertEqual(int(loaded2.model.rows), rows1 + rows2)
+            nll2_after = float(-np.concatenate([list(loaded2.score_documents([d]))[0][0] for d in test2]).mean())
+            self.assertLess(nll2_after, nll2_before - 0.15)
+
+            # Exact O(d) cursor parity on the continued v9 checkpoint
+            doc = test2[0][:40]
+            lp_bulk = list(loaded2.score_documents([doc]))[0][0]
+            cur = loaded2.cursor([int(doc[0])])
+            cur_lps = []
+            for pos in range(1, len(doc)):
+                p = cur.distribution()
+                cur_lps.append(float(np.log(max(p[int(doc[pos])], 1e-300))))
+                cur.observe(int(doc[pos]))
+            np.testing.assert_allclose(lp_bulk, np.asarray(cur_lps), rtol=1e-5, atol=1e-5)
+
+    @unittest.skipUnless(__import__('importlib.util').util.find_spec('transformers') is not None,
+                         'Requires the llm extra (transformers)')
+    def test_tabular_trainer_multi_corpus_queue_warm_start_and_passes(self):
+        from pathlib import Path
+        from acan.lm.concept_trainer import run_training
+        from acan.lm.store import Store, owner_key
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = Store(root)
+            owner = owner_key('a' * 64)
+            para1 = 'hello world alpha beta gamma delta epsilon zeta. ' * 25
+            raw1 = '\n\n'.join(f'Documento {i}: ' + para1 for i in range(60)).encode('utf-8')
+            c1 = store.create_corpus(owner, 'corpus1.txt', len(raw1))
+            store.append_corpus(c1['id'], owner, 0, raw1)
+            store.finish_corpus(c1['id'], owner)
+            para2 = 'python bash linux concept graph streaming model. ' * 25
+            raw2 = '\n\n'.join(f'Sezione {i}: ' + para2 for i in range(60)).encode('utf-8')
+            c2 = store.create_corpus(owner, 'corpus2.txt', len(raw2))
+            store.append_corpus(c2['id'], owner, 0, raw2)
+            store.finish_corpus(c2['id'], owner)
+            base_cfg = dict(
+                architecture='tabular-next', routing_profile='concept-pairs-v1', protocol='controlled-v1',
+                vocabulary=4000, device='cpu', seed=7, sequence_length=32, validation_batches=2,
+                save_steps=5, save_seconds=300, milestone_steps=0, chat_probes=False, probe_prompts=[],
+                auto_resume=False, passes=1.0, concept_piece=50_000,
+                tabular_context=256, tabular_start_dim=16, tabular_feature_segments=16,
+                tabular_max_concepts=32, tabular_max_tokens=10_000, tabular_step_rows=5_000,
+                tabular_max_rows=0, tabular_refine_rows=2_000, tabular_decode_temperature=1.0,
+                tabular_covariance=False,
+            )
+            j1 = store.create_job(owner, dict(base_cfg, corpus_id=c1['id'], warm_start=False, name='Coda · 1',
+                                              series=dict(id='qtest', order=0, variant='queue', label='corpus1.txt')))
+            j2 = store.create_job(owner, dict(base_cfg, corpus_id=c2['id'], warm_start=True, passes=2.0,
+                                              name='Coda · 2',
+                                              series=dict(id='qtest', order=1, variant='queue', label='corpus2.txt')))
+            run_training(root, j1['id'])
+            s1 = store.job(j1['id'])
+            self.assertEqual(s1['status'], 'completed', msg=s1.get('error'))
+            self.assertTrue(s1['checkpoint'])
+
+            run_training(root, j2['id'])
+            s2 = store.job(j2['id'])
+            self.assertEqual(s2['status'], 'completed', msg=s2.get('error'))
+            self.assertTrue(s2['checkpoint'])
+            self.assertGreater(int(s2['progress']['tokens_trained']), int(s1['progress']['tokens_trained']))
+
 
 if __name__ == '__main__':
     unittest.main()

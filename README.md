@@ -1,4 +1,4 @@
-# ACAN clustering (ACAN 14.0)
+# ACAN clustering (ACAN 14.1)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
@@ -7,9 +7,9 @@ testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
 e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
 OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 14.0)
+## Il modello unico (ACAN 14.1)
 
-Nel dominio tabulare e nel dominio generativo ACAN 14.0 esegue **un solo algoritmo**
+Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algoritmo**
 ([`ConceptModel`](acan/core/concepts.py)):
 
 - concetti descritti da statistiche sufficienti estensive additive (equivalenti al
@@ -42,7 +42,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.0 esegue **un solo algorit
   normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
   la soglia accoppiata 1-SE + penalità AIC $3/n$.
 
-### Risultati verificati (ACAN 14.0)
+### Risultati verificati (ACAN 14.1)
 
 **Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
 
@@ -64,12 +64,12 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.0 esegue **un solo algorit
 | Trigramma esatto | 2M | 5.2005 | 181.4 |
 | ACAN 13.3 (`v8`, solo coordinate SVD statiche) | 2M | 5.1618 | 174.5 |
 | GRU-1L neurale (PyTorch, riferimento classico) | 2M / 4M / 6M | 5.1199 / 4.9647 / 4.8607 | 167.3 / 143.3 / 129.1 |
-| ACAN 14.0 (ablazione: solo grafo gerarchico + prospettive) | 2M | 5.1134 | 166.2 |
-| ACAN 14.0 (ablazione: solo operatore discriminativo) | 2M | 5.0921 | 162.7 |
-| **ACAN 14.0 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
-| **ACAN 14.0 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
+| ACAN 14.1 (ablazione: solo grafo gerarchico + prospettive) | 2M | 5.1134 | 166.2 |
+| ACAN 14.1 (ablazione: solo operatore discriminativo) | 2M | 5.0921 | 162.7 |
+| **ACAN 14.1 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
+| **ACAN 14.1 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
 
-Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`).
+Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) il modello scala senza plateau fino a **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
 
 ### Dal testo al prossimo simbolo
 
@@ -133,7 +133,7 @@ Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 14.0 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+ACAN 14.1 è un motore algebrico **interamente su CPU** (algebra lineare densa e
 sparsa OpenBLAS/NumPy/SciPy, senza dipendenza da PyTorch né framework autodiff):
 **una GPU non accelera il motore unificato**; le prestazioni e la capacità del
 modello dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM
@@ -181,7 +181,7 @@ Aprire `http://localhost:4000`.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.0
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.1
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
    scala, crescita morfogenetica multi-strato adattiva alla RAM, operatore
    discriminativo Concept-FiLM su base condivisa adattiva, telemetria e

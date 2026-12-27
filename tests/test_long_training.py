@@ -436,9 +436,11 @@ class StructureProgressTest(unittest.TestCase):
             budget_bytes=1400 * 1024 ** 2, memory_peak_bytes=980 * 1024 ** 2,
             reading=dict(profile='concept-pairs-v1', vocabulary=32000),
             concepts_per_level=[4, 10, 23, 56, 81, 117, 170, 246, 357],
-            network=dict(layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580, cond_concepts=357),
+            network=dict(layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580,
+                         cond_concepts=357, disc_concepts=23, disc_level=2),
             structure=dict(phase='learn', done=1_000_000, piece=2_000_000, learned=1_000_000,
-                           speed=8500.0, live_nll=5.42, cond_concepts=357, label='lettura e statistiche'),
+                           speed=8500.0, live_nll=5.42, cond_concepts=357, disc_concepts=23, disc_level=2,
+                           label='lettura e statistiche'),
             tabular_next=True,
         )
         job = dict(id='j0', status='running', checkpoint=None, error=None, progress=progress, config=cfg)
@@ -449,9 +451,22 @@ class StructureProgressTest(unittest.TestCase):
                     checkpoints=None, token_bytes=1024, corpus_bytes=2048,
                     disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
         fp_html = str(footprint_view(item))
-        self.assertIn('ACAN 14.0', fp_html)
+        self.assertIn('ACAN 14.1', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
+        self.assertIn('23 concetti (livello 3)', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
         self.assertNotIn('predecessori discreti', fp_html)
+
+    def test_cap_trace_preserves_full_long_training_horizon(self):
+        from acan.lm.tabular_trainer import _cap_trace
+
+        raw = [[float(i), 6.0 - 0.001 * i] for i in range(1500)]
+        capped = _cap_trace(raw, limit=512)
+        self.assertEqual(len(capped), 512)
+        self.assertEqual(capped[0], raw[0])
+        self.assertEqual(capped[-1], raw[-1])
+        xs = [pt[0] for pt in capped]
+        self.assertEqual(xs, sorted(xs))
+        self.assertEqual(len(set(xs)), len(xs))
 
