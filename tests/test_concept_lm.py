@@ -104,9 +104,19 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
             for exporter in (export_bundle, export_huggingface):
                 with zipfile.ZipFile(exporter(store, done, done['checkpoint'])) as archive:
                     names = set(archive.namelist())
-                    self.assertIn('model.pkl', names)
+                    self.assertIn('model.safetensors', names)
+                    self.assertNotIn('model.pkl', names)
                     self.assertIn('generate.py', names)
                     self.assertIn('acan/core/concepts.py', names)
+                    self.assertIn('acan/core/discriminative.py', names)
+                    card = archive.read('README.md').decode('utf-8')
+                    self.assertIn('pipeline_tag: text-generation', card)
+                    self.assertIn('library_name: acan-tabular', card)
+                    self.assertIn('model.safetensors', card)
+                    cfg_exp = json.loads(archive.read('config.json').decode('utf-8'))
+                    self.assertEqual(cfg_exp['model_type'], 'acan-tabular')
+                    self.assertEqual(cfg_exp['weights_file'], 'model.safetensors')
+                    self.assertEqual(cfg_exp['acan_version'], '14.1.0')
 
 
 if __name__ == '__main__':

@@ -46,12 +46,13 @@ cookie is marked Secure in this deployment, so use HTTPS.
 
 ## Operations
 
-- ACAN 13.3 executes both tabular discovery and generative streaming on CPU via
+- ACAN 14.1 executes both tabular discovery and generative streaming on CPU via
   OpenBLAS/NumPy/SciPy (a GPU is not required). The worker automatically scales
   its concept capacity, hierarchy depth, conditional operator resolution, and
   BLAS thread count (`OPENBLAS_NUM_THREADS`) to the container's cgroup RAM and
   CPU limits (`ACAN_LM_MEMORY` and `ACAN_LM_CPUS`, overridable via
-  `ACAN_LM_THREADS`).
+  `ACAN_LM_THREADS`), and supports zero-copy checkpoint I/O and additive
+  multi-corpus queue continuation (`warm_start`).
 - For corpora of 10–50M tokens, allocate at least **4–8 vCPU** and **8–16 GiB
   RAM** (`ACAN_LM_CPUS=4`, `ACAN_LM_MEMORY=8g` or higher) so the concept graph
   and conditional operator $W_c$ can scale smoothly without memory pressure.
