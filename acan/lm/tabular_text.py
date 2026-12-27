@@ -1,4 +1,4 @@
-"""ACAN 13 causal text-to-table codec: dual-role association space and multi-scale causal rows.
+"""ACAN 14.1 causal text-to-table codec: dual-role association space and multi-scale causal rows.
 
 Converts any token sequence ``(w_0, ..., w_{T-1})`` of arbitrary length into a pure numeric causal
 table with one row per position ``t``:

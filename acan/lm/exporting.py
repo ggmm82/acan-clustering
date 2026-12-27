@@ -111,7 +111,7 @@ def tabular_card(job, state, config, texts, licence, test):
     nll = state.get('validation_nll')
     levels = config.get('concepts_per_level') or []
     lines = ['---', f'license: {licence}', 'library_name: acan-tabular', 'tags:', '- acan', '- tabular-next', '---', '',
-             '# ACAN 14.0 unified tabular next-token model (ConceptModel)', '',
+             '# ACAN 14.1 unified tabular next-token model (ConceptModel)', '',
              'The checkpoint stores the coordinates used to encode each prefix as a numeric row.',
              'Training learns concept memberships, multi-perspective hierarchies, local conditional operators,',
              'and the discriminative Concept-FiLM exponential-family reading in one unified ConceptModel.', '',

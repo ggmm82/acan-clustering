@@ -1,4 +1,4 @@
-"""Shared corpus helpers, probe answers, evaluation and dispatch for the unified ACAN 13 tabular LM."""
+"""Shared corpus helpers, probe answers, evaluation and dispatch for the unified ACAN 14.1 tabular LM."""
 import json
 import math
 import time
@@ -15,10 +15,10 @@ PROFILE = 'concept-pairs-v1'
 
 
 def contract(profile=PROFILE):
-    """The contract identifier of the unified ACAN 13 generative model."""
+    """The contract identifier of the unified ACAN 14.1 generative model."""
     if profile != PROFILE:
         raise ValueError(f'Il modello generativo «{profile}» non fa più parte del prodotto: '
-                         f'crea un nuovo progetto, che userà il modello tabellare unificato ACAN 13 ({PROFILE}).')
+                         f'crea un nuovo progetto, che userà il modello tabellare unificato ACAN 14.1 ({PROFILE}).')
     return 'concept-pairs-v1/1'
 
 
@@ -176,7 +176,7 @@ def answer_path(model, ids, produced, tokenizer, state, evidence=None):
 
 
 def run_training(root, identifier, stop_event=None):
-    """Prepare the corpus and train the unified ACAN 13 tabular next-token model."""
+    """Prepare the corpus and train the unified ACAN 14.1 tabular next-token model."""
     from transformers import AutoTokenizer
     from .concept_lm import default_budget
     from .corpus_data import Blocks, prepare
@@ -215,7 +215,7 @@ def run_training(root, identifier, stop_event=None):
     try:
         contract(profile)
         if config.get('architecture') != 'tabular-next':
-            raise ValueError('Questo progetto usa un modello precedente che non fa più parte di ACAN 13: crea una coda nuova.')
+            raise ValueError('Questo progetto usa un modello precedente che non fa più parte di ACAN 14.1: crea una coda nuova.')
         check()
         requested = config.get('device', 'cpu')
         cuda = requested != 'cpu' and cuda_usable()
@@ -264,17 +264,17 @@ def run_training(root, identifier, stop_event=None):
 
 
 def generate(store, job, request, directory):
-    """Continue a prompt with a unified ACAN 13 tabular checkpoint."""
+    """Continue a prompt with a unified ACAN 14.1 tabular checkpoint."""
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('Questo checkpoint appartiene a una versione ritirata: riaddestra con ACAN 13.')
+        raise ValueError('Questo checkpoint appartiene a una versione ritirata: riaddestra con ACAN 14.1.')
     from .tabular_trainer import generate_tabular
     return generate_tabular(store, job, request, directory)
 
 
 def evaluate(store, job, request, directory, check):
-    """Measure held-out test NLL and streaming latency on a unified ACAN 13 checkpoint."""
+    """Measure held-out test NLL and streaming latency on a unified ACAN 14.1 checkpoint."""
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('Questo checkpoint appartiene a una versione ritirata: riaddestra con ACAN 13.')
+        raise ValueError('Questo checkpoint appartiene a una versione ritirata: riaddestra con ACAN 14.1.')
     from .corpus_data import Blocks
     from .tabular_trainer import load_tabular_checkpoint
     model, state = load_tabular_checkpoint(directory)
