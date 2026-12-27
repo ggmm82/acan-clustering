@@ -1,4 +1,5 @@
-"""Standalone and Hub export of the unified ACAN 14 tabular next-token model (ConceptModel)."""
+"""Standalone and Hub export of the unified ACAN 14.1 tabular next-token model (ConceptModel)."""
+import gc
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import uuid
 import zipfile
 
 from . import checkpoints
+from .store import digest_file
 
 
 TABULAR_RUNTIME = (
@@ -23,7 +25,7 @@ TABULAR_RUNTIME = (
     'lm/tabular_lm.py',
 )
 
-TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN 14 unified tabular checkpoint."""
+TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN 14.1 unified tabular checkpoint."""
 import argparse
 from pathlib import Path
 
@@ -33,7 +35,7 @@ from acan.lm.tabular_lm import TabularNextTokenModel
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Continue a prompt with this ACAN 14 tabular model.')
+    parser = argparse.ArgumentParser(description='Continue a prompt with this ACAN 14.1 tabular model.')
     parser.add_argument('prompt', help='text to continue')
     parser.add_argument('--tokens', type=int, default=64, help='new tokens to write')
     args = parser.parse_args()
@@ -100,7 +102,7 @@ def test_error(store, job, model, tokenizer_dir, limit=64):
 def tabular_runtime_files():
     """The source files the checkpoint needs, so the exported folder runs without the ACAN package installed."""
     root = Path(__file__).resolve().parents[1]
-    files = {'acan/__init__.py': b'"""Standalone ACAN 14 tabular runtime."""\n',
+    files = {'acan/__init__.py': b'"""Standalone ACAN 14.1 tabular runtime."""\n',
              'acan/core/__init__.py': b'', 'acan/lm/__init__.py': b''}
     files.update({'acan/' + name: (root / name).read_bytes() for name in TABULAR_RUNTIME})
     return files
@@ -116,7 +118,7 @@ def tabular_card(job, state, config, texts, licence, test):
              'Training learns concept memberships, multi-perspective hierarchies, local conditional operators,',
              'and the discriminative Concept-FiLM exponential-family reading in one unified ConceptModel.', '',
              '## Files', '', '- `model.pkl`: the fitted ConceptModel tabular checkpoint (safetensors).',
-             '- `tokenizer/`: the tokenizer learned on the training text.',
+             '- `tokenizer.json` and tokenizer metadata files in the root folder.',
              '- `acan/`: the standalone ACAN tabular runtime modules.',
              '- `generate.py`: the command-line runtime.', '- `requirements.txt`: numpy, scipy, pandas, safetensors, transformers.', '',
              '## Run', '', '```sh', 'python -m pip install -r requirements.txt',
@@ -163,9 +165,11 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
         horizon_names=list(desc.get('horizon_names') or []),
         multiview=True,
     )
+    del model, enc
+    gc.collect()
     card = tabular_card(job, state, config, texts, licence, test)
-    payloads = {'model.pkl': (snapshot / 'model.pkl').read_bytes(),
-                'config.json': json.dumps(config, indent=2).encode(),
+    model_path = snapshot / 'model.pkl'
+    payloads = {'config.json': json.dumps(config, indent=2).encode(),
                 'README.md': card.encode(),
                 'generate.py': TABULAR_GENERATE.encode(),
                 'requirements.txt': b'numpy>=1.24\nscipy>=1.10\npandas>=2.0\nsafetensors>=0.4\ntransformers>=4.40\n',
@@ -173,11 +177,13 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
     payloads.update(tabular_runtime_files())
     for item in sorted((directory / 'tokenizer').iterdir()):
         payloads[item.name] = item.read_bytes()
-    manifest = dict(format=1, checkpoint=name, files_sha256={key: hashlib.sha256(value).hexdigest()
-                                                             for key, value in payloads.items()})
+    files_sha256 = {'model.pkl': digest_file(model_path)}
+    files_sha256.update({key: hashlib.sha256(value).hexdigest() for key, value in payloads.items()})
+    manifest = dict(format=1, checkpoint=name, files_sha256=files_sha256)
     temporary = exports / (uuid.uuid4().hex + '.tmp')
     try:
-        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            archive.write(model_path, 'model.pkl')
             for key, value in payloads.items():
                 archive.writestr(key, value)
             archive.writestr('export-manifest.json', json.dumps(manifest, indent=2))
@@ -188,7 +194,7 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
 
 
 def export_bundle(store, job, name):
-    """Export a verified ACAN 14 unified tabular checkpoint as a standalone zip archive."""
+    """Export a verified ACAN 14.1 unified tabular checkpoint as a standalone zip archive."""
     from .manager import snapshots
     if name not in {item['name'] for item in snapshots(store, job)}:
         raise ValueError('Checkpoint non disponibile: aggiorna la lista.')
@@ -196,7 +202,7 @@ def export_bundle(store, job, name):
     snapshot = directory / 'checkpoints' / name
     checkpoints.verify(snapshot)
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('Questo progetto usa un modello che non fa più parte di ACAN 14: non si può esportare.')
+        raise ValueError('Questo progetto usa un modello che non fa più parte di ACAN 14.1: non si può esportare.')
     exports = directory / 'exports'
     exports.mkdir(exist_ok=True)
     destination = exports / (name + '.zip')
@@ -206,10 +212,10 @@ def export_bundle(store, job, name):
 
 
 def export_huggingface(store, job, name):
-    """Export a verified ACAN 14 unified tabular checkpoint for the Hugging Face Hub."""
+    """Export a verified ACAN 14.1 unified tabular checkpoint for the Hugging Face Hub."""
     from .manager import snapshots
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('La pubblicazione per Hugging Face è disponibile per il modello tabellare unificato ACAN 14.')
+        raise ValueError('La pubblicazione per Hugging Face è disponibile per il modello tabellare unificato ACAN 14.1.')
     if name not in {item['name'] for item in snapshots(store, job)}:
         raise ValueError('Checkpoint non disponibile: aggiorna la lista.')
     directory = store.directory('jobs', job['id'])
