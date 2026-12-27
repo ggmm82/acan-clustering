@@ -810,7 +810,7 @@ def _tabular_footprint_view(item):
                 else (f"{int(disc_concepts):,} concetti" if disc_concepts and int(disc_concepts) > 0 else '—'))
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 14.1)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 15.0)', className='mt-3 mb-1'),
         html.Ul([
             html.Li([html.B('Una riga per posizione. '),
                      f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
@@ -826,7 +826,7 @@ def _tabular_footprint_view(item):
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 14.1 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 15.0 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
@@ -1290,14 +1290,14 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 14.1 · tabellare unificato a grafo di concetti', value='tabular-next')]),
+                          options=[dict(label='ACAN 15.0 · tabellare unificato a grafo di concetti', value='tabular-next')]),
              html.Small("Il testo diventa una tabella di profili, appartenenze, residui e tracce del prefisso. "
                         "Lo stesso ConceptModel delle tabelle predice il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Ogni corpus viene letto in streaming additivo (una o più passate configurabili) con continuità esatta fra testi della stessa coda (warm-start da checkpoint v9) e revisione morfogenetica periodica (validata paired 1-SE). "
-                        "Si salva periodicamente, a ogni pausa e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
+             html.Small("Le nuove code possono imparare dai simboli salienti che precedono gli ultimi cinque token. La ripresa mantiene la struttura del checkpoint. Per usare la nuova lettura da un modello v9 avvia una coda da zero. "
+                        "Si salva periodicamente, a ogni pausa e alla fine. «0» disattiva i salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[
                  dict(label='Automatico (consigliato): strati, concetti e operatore condizionale scalati automaticamente dalla RAM', value='auto'),

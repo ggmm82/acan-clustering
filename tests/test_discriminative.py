@@ -1,4 +1,4 @@
-"""Regression tests for ACAN 14.0 unified discriminative Concept-FiLM exponential-family operator."""
+"""Regression tests for the unified discriminative Concept-FiLM exponential-family operator."""
 import json
 import os
 import tempfile
@@ -13,6 +13,87 @@ from acan.lm.tabular_lm import DISCRIMINATIVE_FORMAT, TabularNextTokenModel
 
 
 class DiscriminativeOperatorTests(unittest.TestCase):
+    def test_pooled_context_gradient_includes_repeated_symbols(self):
+        # The token appears only outside the positional columns. Compare the
+        # complete tied input/output gradient against central differences.
+        m = discriminative.ConceptExponentialFamily(
+            11, 6, k_lags=8, pooled_lags=3, k_concepts=2,
+            salience=np.ones(11, dtype=np.float32), seed=12)
+        lags = np.array([[1, 2, 3, 4, 5, 6, 6, 7], [5, 4, 3, 2, 1, 7, 6, -1]])
+        y = np.array([8, 9])
+        q = np.array([[0.2, 0.8], [0.6, 0.4]], np.float32)
+
+        def objective():
+            r = m.export_reading()
+            theta = discriminative.compute_theta(r, lags=lags, q_concept=q)
+            z = theta.astype(np.float64) @ m.E.T + m.b
+            return np.mean(z[np.arange(2), y] - np.logaddexp.reduce(z, axis=1))
+
+        captured = {}
+        m.opt_E.update = lambda param, ids, g, scale: captured.update(E=g)
+        m.opt_W1.update = lambda param, g, scale: captured.update(W1=g)
+        checks = [('E', (6, 1)), ('W1', (31, 5)), ('W1', (31, m.H + 2))]
+        expected = []
+        for key, index in checks:
+            a = getattr(m, key)
+            value = a[index]
+            a[index] = value + .001
+            hi = objective()
+            a[index] = value - .001
+            lo = objective()
+            a[index] = value
+            expected.append((hi - lo) / .002)
+        m.step_batch(y, lags=lags, q_concept=q)
+        actual = [captured[key][idx] for key, idx in checks]
+        np.testing.assert_allclose(actual, expected, rtol=.01, atol=.0005)
+
+    def test_pool_excludes_padding_and_does_not_cross_eos(self):
+        sal = np.array([0., .2, .2, .4], np.float32)
+        ids, weights = discriminative._pool(np.array([[1, 2, 2], [-1, -1, -1]]), sal)
+        np.testing.assert_array_equal(ids, [1, 2])
+        np.testing.assert_allclose(weights.toarray(), [[1/3, 2/3], [0, 0]], atol=1e-6)
+        model = TabularNextTokenModel(4)
+        lags, _ = model._doc_symbolic_lags([3] * 30 + [0, 2, 1])
+        np.testing.assert_array_equal(lags[-1, :2], [1, 2])
+        self.assertTrue(np.all(lags[-1, 2:] == -1))
+
+    def test_selected_rows_and_carried_traces_equal_unsplit_prefix(self):
+        rng = np.random.default_rng(42)
+        E = rng.standard_normal((20, 6)).astype(np.float32)
+        sal = np.linspace(0, 1, 20, dtype=np.float32)
+        x = rng.integers(1, 20, size=94)
+        x[[16, 44, 45, 59]] = 0
+        hs = (12, 64)
+        k = TabularNextTokenModel.SYMBOLIC_LAGS
+        lags, tr, _ = discriminative.extract_symbolic_block(x, E, sal, hs, k, 0)
+        pos = np.array([43, 3, 43, 11, 72, 93])
+        lg, out = discriminative.selected_symbolic_rows(x, pos, E, sal, hs, k, 0, block=11)
+        np.testing.assert_array_equal(lg, lags[pos])
+        for a, b in zip(out, tr):
+            np.testing.assert_allclose(a, b[pos], atol=1e-6)
+        model = TabularNextTokenModel(20)
+        carry = {}
+        for idx in np.array_split(np.arange(len(x)), 15):
+            lag, starts = model._doc_symbolic_lags(x, idx)
+            np.testing.assert_array_equal(lag, lags[idx])
+            result = discriminative.recompute_traces_from_lags(E, lag[:, 0], sal, starts, hs, carry)
+            for a, b in zip(result, tr):
+                np.testing.assert_allclose(a, b[idx], atol=1e-6)
+
+    def test_sampled_softmax_learns_from_a_shared_suffix(self):
+        # The target can only be distinguished by a past symbol. The five
+        # nearest positions, the concept weights and the answer prior coincide.
+        m = discriminative.ConceptExponentialFamily(
+            600, 16, k_lags=8, pooled_lags=3, k_concepts=2, seed=3)
+        rows = np.tile([1, 2, 3, 4, 5, 6, 7, 8], (4, 1))
+        rows[:, 6] = np.arange(10, 14)
+        q = np.tile([.5, .5], (4, 1)).astype(np.float32)
+        y = np.arange(20, 24)
+        m.step_chunk(np.tile(y, 512), lags=np.tile(rows, (512, 1)),
+                     q_concept=np.tile(q, (512, 1)), batch_size=64, epochs=3)
+        theta = discriminative.compute_theta(m.export_reading(), lags=rows, q_concept=q)
+        np.testing.assert_array_equal((theta @ m.E.T + m.b).argmax(1), y)
+
     def test_symbolic_trace_bulk_matches_streaming_cursor(self):
         rng = np.random.default_rng(7)
         V, d = 64, 16
@@ -54,7 +135,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             for hi in range(len(horizons)):
                 np.testing.assert_allclose(cur_tr[hi], exp_tr[hi][pos], rtol=1e-5, atol=1e-6)
 
-    def test_unbiased_sampled_softmax_and_concept_film_learning(self):
+    def test_sampled_softmax_and_concept_film_learning(self):
         rng = np.random.default_rng(13)
         V, d, k_lags, k_c = 600, 32, 3, 4
         # Deterministic 3rd-order modular rule modulated by concept regime
@@ -120,7 +201,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
         acc = float((probs.argmax(axis=1) == y_true).mean())
         self.assertGreater(acc, 0.88)
 
-    def test_tabular_lm_v9_checkpoint_roundtrip_cursor_and_validation(self):
+    def test_tabular_lm_v10_checkpoint_roundtrip_cursor_and_validation(self):
         rng = np.random.default_rng(11)
         V = 48
         # Structured multi-topic phrase grammar with lag-4 dependencies (strongly beats static SVD)
@@ -199,6 +280,32 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TabularNextTokenModel.load(bad_path2)
 
+            # A different window would silently change which symbols are
+            # read, even when the shapes of the projection matrices agree.
+            bad_meta['discriminative'] = dict(meta['discriminative'], pooled_lags=0)
+            bad_tensors2['tabular_concept_model.meta'] = np.frombuffer(
+                json.dumps(bad_meta).encode('utf-8'), np.uint8).copy()
+            TabularNextTokenModel._save_safetensors_native(bad_tensors2, bad_path2)
+            with self.assertRaises(ValueError):
+                TabularNextTokenModel.load(bad_path2)
+
+            # Exercise the original single-branch v9 layout, including
+            # files saved before the pooled_lags field existed.
+            old = discriminative.ConceptExponentialFamily(
+                V, 16, k_lags=5, horizons=(12, 64), seed=42)
+            head['discriminative'] = old.export_reading(s_disc=.5)
+            expected = lm.distribution(doc)
+            lm.save(ckpt)
+            raw = TabularNextTokenModel._load_safetensors_native(ckpt)
+            meta = json.loads(raw['tabular_concept_model.meta'].tobytes())
+            self.assertTrue(meta['format'].endswith('/v9'))
+            del meta['discriminative']['pooled_lags']
+            raw['tabular_concept_model.meta'] = np.frombuffer(json.dumps(meta).encode(), np.uint8).copy()
+            TabularNextTokenModel._save_safetensors_native(raw, ckpt)
+            legacy = TabularNextTokenModel.load(ckpt)
+            np.testing.assert_allclose(legacy.cursor(doc).distribution(), expected, atol=1e-5)
+            self.assertEqual(legacy.to_continuation_state()['model']['outcome']['disc'].pooled_lags, 0)
+
     def test_sparse_adam_legacy_state_and_concept_level_preservation(self):
         opt = discriminative.SparseAdam((16, 4), lr=1e-2)
         del opt._inv_bc1
@@ -211,7 +318,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
         self.assertGreater(float(np.abs(param[u_ids]).min()), 1e-4)
         self.assertEqual(float(np.abs(param[0]).max()), 0.0)
 
-    def test_multi_corpus_warm_start_additive_continuation_from_v9_checkpoint(self):
+    def test_multi_corpus_warm_start_additive_continuation_from_v10_checkpoint(self):
         rng = np.random.default_rng(19)
         V = 48
         topics = [
@@ -270,7 +377,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             nll2_after = float(-np.concatenate([list(loaded2.score_documents([d]))[0][0] for d in test2]).mean())
             self.assertLess(nll2_after, nll2_before - 0.15)
 
-            # Exact O(d) cursor parity on the continued v9 checkpoint
+            # Exact O(d) cursor parity on the continued v10 checkpoint
             doc = test2[0][:40]
             lp_bulk = list(loaded2.score_documents([doc]))[0][0]
             cur = loaded2.cursor([int(doc[0])])

@@ -1588,6 +1588,7 @@ class ConceptModel:
         if sym_ctx.get('lags') is not None:
             n_cur = len(sym_ctx['lags'])
             out['lags'] = sym_ctx['lags'][idx]
+            out['pooled_lags'] = sym_ctx.get('pooled_lags', 0)
         else:
             n_cur = 0
         if sym_ctx.get('traces') is not None:
@@ -1639,11 +1640,10 @@ class ConceptModel:
             eos_id = int(sym_ctx.get('eos', 0))
             tr_parts = [[] for _ in horizons]
             for doc_ids, pos_idx in sym_ctx['source_docs']:
-                _, tr_doc, _ = discriminative.extract_symbolic_block(
-                    doc_ids, E_cur, sal, horizons=horizons, k_lags=k_lags, eos=eos_id,
-                )
+                _, tr_doc = discriminative.selected_symbolic_rows(
+                    doc_ids, pos_idx, E_cur, sal, horizons, 1, eos_id)
                 for hi, arr in enumerate(tr_doc):
-                    tr_parts[hi].append(arr[pos_idx])
+                    tr_parts[hi].append(arr)
             full_tr = [np.vstack(parts) for parts in tr_parts]
             sel = sym_ctx.get('sel')
             traces = [arr[sel] for arr in full_tr] if sel is not None else full_tr
@@ -3012,7 +3012,7 @@ class ConceptModel:
                     lags=np.vstack([s['lags'] for s in syms]) if syms[0].get('lags') is not None else None,
                     doc_starts=(np.concatenate([s['doc_starts'] for s in syms])
                                 if syms[0].get('doc_starts') is not None else None),
-                    salience=syms[0].get('salience'),
+                    salience=syms[0].get('salience'), pooled_lags=syms[0].get('pooled_lags', 0),
                 )
             return table, out_y, out_sym
 
@@ -3048,6 +3048,7 @@ class ConceptModel:
                 sal_arr = salience if salience is not None else base_sym.get('salience')
                 disc = discriminative.ConceptExponentialFamily(
                     categories, d_emb, k_lags=k_lags, horizons=horizons, d_num=0, k_concepts=k_c,
+                    pooled_lags=base_sym.get('pooled_lags', 0),
                     init_E=basis_arr, init_b=init_b, prior=pr, salience=sal_arr,
                     lr=4e-3, k_neg=384, seed=self.seed,
                 )

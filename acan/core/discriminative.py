@@ -14,9 +14,8 @@ The exact same operator unifies both domains:
   initialized from the centered Helmert unit simplex.
 - On high-cardinality symbolic / causal text tables (``V > 512``), it ties the shared canonical
   symbol basis ``E`` across both context symbols ``S = (s_0, ..., s_{m-1})`` (plus causal
-  salience-weighted multi-scale traces over ``E``) and target outcomes ``y``, using provably
-  unbiased Bengio & Senecal sampled softmax (exact zero expected gradient at the full-vocabulary
-  MLE) with sparse CSR gradient reduction and SparseAdam updates touching only active symbols.
+  salience-weighted multi-scale traces over ``E``) and target outcomes ``y``, using
+  importance-corrected sampled softmax with sparse CSR gradient reduction and SparseAdam updates touching only active symbols.
 
 Acceptance into the final predictive reading is strictly gated by ACAN's paired 1-SE + AIC
 optimism rule on held-out calibration rows.
@@ -30,6 +29,68 @@ from scipy.signal import lfilter
 
 
 DEFAULT_TRACE_HORIZONS = (12, 64)
+LOCAL_LAGS = 5
+POOL_WIDTH = 24
+
+
+def _pool(ids, salience):
+    """Max-salience pooling with uniform ties, zero for an unsupported prefix."""
+    supported = ids >= 0
+    if salience is not None:
+        score = np.zeros(ids.shape, dtype=np.float32)
+        score[supported] = salience[ids[supported]]
+        supported = (score > 0) & (score == score.max(axis=1, keepdims=True))
+    counts = supported.sum(axis=1)
+    weights = np.repeat(1.0 / np.maximum(counts, 1), counts).astype(np.float32)
+    unique, cols = np.unique(ids[supported], return_inverse=True)
+    offsets = np.r_[0, np.cumsum(counts)]
+    matrix = sparse.csr_matrix((weights, cols, offsets), shape=(len(ids), len(unique)))
+    return unique, matrix
+
+
+def _inputs(E, k_lags, pooled, salience, lags, traces, x_num, num_scale, width):
+    """Training, calibration and generation use exactly the same design matrix."""
+    n = len(lags) if lags is not None else len(x_num)
+    d = E.shape[1]
+    u = np.zeros((n, width), dtype=np.float32)
+    pool = None
+    local = k_lags - pooled
+    if lags is not None and k_lags:
+        ids = lags[:, :local]
+        dst = u[:, :local*d].reshape(n, local, d)
+        dst[:] = E[np.maximum(ids, 0)]
+        dst[ids < 0] = 0
+        if pooled:
+            pool = _pool(lags[:, local:k_lags], salience)
+            symbols, matrix = pool
+            u[:, local*d:(local+1)*d] = matrix @ E[symbols]
+    off = (local + int(bool(pooled))) * d
+    for arr in traces or ():
+        u[:, off:off+d] = arr
+        off += d
+    if x_num is not None:
+        u[:, -x_num.shape[1]:] = np.asarray(x_num, dtype=np.float32) * num_scale
+    return u, pool
+
+
+def _activate(pre, width):
+    # Old readings and unpooled rows have one branch. Pooled rows can learn
+    # multiplicative interactions between the recent positions and the summary.
+    a = pre[:, :width]
+    sig = 1.0 / (1.0 + np.exp(-np.clip(a, -20.0, 20.0)))
+    h = a * sig
+    if pre.shape[1] > width:
+        h *= pre[:, width:]
+    return h, sig
+
+
+def _backward_activation(gh, pre, sig):
+    w = sig.shape[1]
+    a = pre[:, :w]
+    da = gh * sig * (1.0 + a * (1.0 - sig))
+    if pre.shape[1] == w:
+        return da
+    return np.hstack((da * pre[:, w:], gh * a * sig))
 
 
 def _trace_exclusive_f64(x, horizon, initial):
@@ -165,7 +226,31 @@ def extract_symbolic_block(tokens, E, salience, horizons=DEFAULT_TRACE_HORIZONS,
     )
 
 
-def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFAULT_TRACE_HORIZONS):
+def selected_symbolic_rows(tokens, positions, E, salience, horizons, k_lags, eos, block=8192):
+    """Gather arbitrary rows without materializing the full document by embedding matrix."""
+    positions = np.asarray(positions, dtype=np.int64).reshape(-1)
+    if np.any((positions < 0) | (positions >= len(tokens))):
+        raise IndexError('Invalid symbolic position')
+    lags = np.empty((len(positions), k_lags), np.int32)
+    traces = [np.empty((len(positions), E.shape[1]), np.float32) for _ in horizons]
+    order = np.argsort(positions, kind='stable')
+    ordered = positions[order]
+    state = None
+    stop = int(ordered[-1]) + 1 if len(ordered) else 0
+    for start in range(0, stop, block):
+        end = min(start + block, stop)
+        lg, tr, state = extract_symbolic_block(
+            tokens[start:end], E, salience, horizons, k_lags, eos, state)
+        lo, hi = np.searchsorted(ordered, [start, end])
+        dst = order[lo:hi]
+        src = positions[dst] - start
+        lags[dst] = lg[src]
+        for out, view in zip(traces, tr):
+            out[dst] = view[src]
+    return lags, traces
+
+
+def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFAULT_TRACE_HORIZONS, carry=None):
     """Fast vectorized causal traces over CURRENT learned E for a chunk with ``doc_starts`` flags."""
     n = len(lags_col0)
     d = int(E.shape[1])
@@ -182,7 +267,8 @@ def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFA
     zero_sc = np.zeros(1, dtype=np.float64)
     for a, b in zip(starts, ends):
         a, b = int(a), int(b)
-        if b - a <= 1:
+        continuation = carry is not None and a == 0 and not doc_starts[0]
+        if b - a <= 1 and not continuation and (carry is None or b != n):
             continue
         seg = lags_col0[a:b]
         valid = seg >= 0
@@ -193,8 +279,13 @@ def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFA
             gs = np.where(valid, gs, np.float32(0.0))
         w_e = (gs[:, None] * E[seg]).astype(np.float32)
         for hi, h in enumerate(horizons):
-            num, _ = _trace_exclusive_f64(w_e, h, zero_vec)
-            den, _ = _trace_exclusive_f64(gs[:, None], h, zero_sc)
+            init = (zero_vec, zero_sc)
+            if continuation:
+                init = carry.get(h, init)
+            num, end_n = _trace_exclusive_f64(w_e, h, init[0])
+            den, end_d = _trace_exclusive_f64(gs[:, None], h, init[1])
+            if carry is not None and b == n:
+                carry[h] = (end_n, end_d)
             outs[hi][a:b] = (num / np.maximum(den, floor)).astype(np.float32)
     return outs
 
@@ -273,7 +364,9 @@ class DenseAdam:
 class ConceptExponentialFamily:
     """Unified discriminative Concept-FiLM exponential-family operator (pure NumPy/SciPy)."""
 
-    def __init__(self, vocab, d_emb, *, k_lags=0, horizons=(), d_num=0, k_concepts=0,
+    pooled_lags = 0  # also the default when resuming older training state
+
+    def __init__(self, vocab, d_emb, *, k_lags=0, pooled_lags=0, horizons=(), d_num=0, k_concepts=0,
                  concept_level=-1, h_dim=None, init_E=None, init_b=None, prior=None,
                  salience=None, lr=4e-3, k_neg=384, seed=0):
         rng = np.random.default_rng(int(seed))
@@ -285,9 +378,12 @@ class ConceptExponentialFamily:
         self.d_num = max(0, int(d_num))
         self.k_concepts = max(0, int(k_concepts))
         self.concept_level = int(concept_level) if self.k_concepts > 0 else -1
-        self.D_u = (self.k_lags + self.n_traces) * self.d + self.d_num
+        self.pooled_lags = int(pooled_lags)
+        if self.pooled_lags < 0 or self.pooled_lags > self.k_lags:
+            raise ValueError('Invalid number of pooled symbolic columns')
+        self.D_u = (self.k_lags - self.pooled_lags + bool(self.pooled_lags) + self.n_traces) * self.d + self.d_num
         if h_dim is None:
-            h_dim = int(min(256, max(64, 2 * self.d)))
+            h_dim = min(384, max(64, 3 * self.d)) if self.pooled_lags else min(256, max(64, 2 * self.d))
         self.H = int(h_dim)
         self.k_neg = int(min(max(64, int(k_neg)), max(self.vocab - 1, 1)))
         self.use_sampled = self.vocab > 512
@@ -303,7 +399,7 @@ class ConceptExponentialFamily:
         else:
             self.b = np.zeros(self.vocab, dtype=np.float32)
 
-        # Proposal distribution q(v) propto prior(v)^0.75 for exact unbiased sampled softmax
+        # Proposal distribution q(v) propto prior(v)^0.75 for sampled softmax
         if prior is not None:
             pr = np.maximum(np.asarray(prior, dtype=np.float64).reshape(-1), 1e-12)
             pr = pr / pr.sum()
@@ -313,8 +409,9 @@ class ConceptExponentialFamily:
         self._set_proposal(pr)
 
         self.W_lin = np.zeros((self.D_u, self.d), dtype=np.float32)
-        self.W1 = (rng.standard_normal((self.D_u, self.H)) * np.sqrt(2.0 / max(self.D_u, 1))).astype(np.float32)
-        self.b1 = np.zeros(self.H, dtype=np.float32)
+        width = self.H * (2 if self.pooled_lags else 1)
+        self.W1 = (rng.standard_normal((self.D_u, width)) * np.sqrt(2.0 / max(self.D_u, 1))).astype(np.float32)
+        self.b1 = np.zeros(width, dtype=np.float32)
         self.W2 = (rng.standard_normal((self.H, self.d)) * np.sqrt(1.0 / max(self.H, 1))).astype(np.float32)
         self.gamma = np.full(self.d, 2.0, dtype=np.float32)
 
@@ -365,30 +462,9 @@ class ConceptExponentialFamily:
         self.opt_G = DenseAdam(self.G.shape, lr=self.lr * 0.5, wd=1e-4)
         self.opt_Bc = DenseAdam(self.B_concept.shape, lr=self.lr * 0.5, wd=1e-4)
 
-    def _assemble_u(self, lags=None, traces=None, x_num=None):
-        n = len(lags) if lags is not None else len(x_num)
-        u = np.zeros((n, self.D_u), dtype=np.float32)
-        off = 0
-        d = self.d
-        if self.k_lags > 0 and lags is not None:
-            for lag in range(self.k_lags):
-                col = lags[:, lag]
-                valid = col >= 0
-                if valid.any():
-                    u[valid, off:off + d] = self.E[col[valid]]
-                off += d
-        if self.n_traces > 0 and traces is not None:
-            for arr in traces:
-                u[:, off:off + d] = arr
-                off += d
-        if self.d_num > 0 and x_num is not None:
-            u[:, off:off + self.d_num] = np.asarray(x_num, dtype=np.float32) * self.num_scale
-        return u
-
     def _forward_u(self, u, q_concept=None):
         h_pre = u @ self.W1 + self.b1
-        sig = 1.0 / (1.0 + np.exp(-np.clip(h_pre, -20.0, 20.0)))
-        h = h_pre * sig
+        h, sig = _activate(h_pre, self.H)
         use_q = (q_concept is not None and self.k_concepts > 0
                  and self.G is not None and q_concept.shape[1] == self.k_concepts)
         if use_q:
@@ -410,14 +486,16 @@ class ConceptExponentialFamily:
         return float(max(0.15, 1.0 / np.sqrt(1.0 + self.rows_seen / 2_000_000.0)))
 
     def step_batch(self, y, *, lags=None, traces=None, x_num=None, q_concept=None, lr_scale=None):
-        """One exact or unbiased importance-sampled MLE step in float32 BLAS + CSR SpMM."""
+        """One full or importance-corrected sampled softmax step in float32 BLAS + CSR SpMM."""
         y_b = np.asarray(y, dtype=np.int32)
         n = len(y_b)
         if not n:
             return
         d = self.d
         scale = self.lr_scale() if lr_scale is None else float(lr_scale)
-        u = self._assemble_u(lags=lags, traces=traces, x_num=x_num)
+        u, pool = _inputs(self.E, self.k_lags, self.pooled_lags, self.salience,
+                          lags, traces, x_num, self.num_scale, self.D_u)
+        local = self.k_lags - self.pooled_lags
         theta, (h_pre, sig, h, h_mod, g_row, q32, rms_inv, normed) = self._forward_u(u, q_concept=q_concept)
         inv_n = np.float32(1.0 / n)
 
@@ -435,40 +513,8 @@ class ConceptExponentialFamily:
             dE_full = G_lg.T @ theta
             db_full = G_lg.sum(axis=0)
             all_v = np.arange(self.vocab, dtype=np.int32)
-            # Backprop through trunk
-            d_gamma = (g_theta * normed).sum(axis=0)
-            g_normed = g_theta * self.gamma[None, :]
-            dot = np.mean(g_normed * normed, axis=1, keepdims=True)
-            g_raw = rms_inv * (g_normed - normed * dot)
-            dW_lin = u.T @ g_raw
-            dW2 = h_mod.T @ g_raw
-            gh_mod = g_raw @ self.W2.T
-            if q32 is not None:
-                dBc = q32.T @ g_raw
-                dG = q32.T @ (gh_mod * h)
-                gh = gh_mod * g_row
-            else:
-                dBc = dG = None
-                gh = gh_mod
-            gh_pre = gh * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
-            dW1 = u.T @ gh_pre
-            db1 = gh_pre.sum(axis=0)
-            if self.k_lags > 0 and lags is not None:
-                g_u = g_raw @ self.W_lin.T + gh_pre @ self.W1.T
-                for lag in range(self.k_lags):
-                    col = lags[:, lag]
-                    valid = col >= 0
-                    if valid.any():
-                        ids_v = col[valid]
-                        inc = sparse.csr_matrix(
-                            (np.ones(len(ids_v), dtype=np.float32), (ids_v, np.arange(len(ids_v), dtype=np.int32))),
-                            shape=(self.vocab, len(ids_v)),
-                        )
-                        dE_full += inc @ g_u[valid, lag * d:(lag + 1) * d]
-            self.opt_E.update(self.E, all_v, dE_full, scale)
-            self.opt_b.update(self.b, all_v, db_full, scale)
         else:
-            # Exact unbiased Bengio & Senecal sampled softmax (NO -log K, NO mask -> zero bias at MLE!)
+            # Contrastive softmax with shared draws and proposal correction on every candidate.
             neg_ids = np.searchsorted(self.q_cdf, self.rng.random(self.k_neg)).astype(np.int32)
             E_pos = self.E[y_b]
             E_neg = self.E[neg_ids]
@@ -483,37 +529,48 @@ class ConceptExponentialFamily:
 
             g_theta = err_p[:, None] * E_pos - P_n @ E_neg
 
-            d_gamma = (g_theta * normed).sum(axis=0)
-            g_normed = g_theta * self.gamma[None, :]
-            dot = np.mean(g_normed * normed, axis=1, keepdims=True)
-            g_raw = rms_inv * (g_normed - normed * dot)
 
-            dW_lin = u.T @ g_raw
-            dW2 = h_mod.T @ g_raw
-            gh_mod = g_raw @ self.W2.T
-            if q32 is not None:
-                dBc = q32.T @ g_raw
-                dG = q32.T @ (gh_mod * h)
-                gh = gh_mod * g_row
-            else:
-                dBc = dG = None
-                gh = gh_mod
-            gh_pre = gh * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
-            dW1 = u.T @ gh_pre
-            db1 = gh_pre.sum(axis=0)
+        d_gamma = (g_theta * normed).sum(axis=0)
+        g_normed = g_theta * self.gamma[None, :]
+        dot = np.mean(g_normed * normed, axis=1, keepdims=True)
+        g_raw = rms_inv * (g_normed - normed * dot)
+        dW_lin = u.T @ g_raw
+        dW2 = h_mod.T @ g_raw
+        gh_mod = g_raw @ self.W2.T
+        if q32 is not None:
+            dBc = q32.T @ g_raw
+            dG = q32.T @ (gh_mod * h)
+            gh = gh_mod * g_row
+        else:
+            dBc = dG = None
+            gh = gh_mod
+        gh_pre = _backward_activation(gh, h_pre, sig)
+        dW1 = u.T @ gh_pre
+        db1 = gh_pre.sum(axis=0)
 
-            # Fast CSR SpMM sparse reduction onto unique active symbol rows of E!
+        if self.use_sampled:
             id_parts = [y_b, neg_ids]
             gE_parts = [err_p[:, None] * theta, -(P_n.T @ theta)]
-            if self.k_lags > 0 and lags is not None:
-                lag_w = self.k_lags * d
-                g_u = g_raw @ self.W_lin[:lag_w].T + gh_pre @ self.W1[:lag_w].T
-                for lag in range(self.k_lags):
-                    col = lags[:, lag]
-                    valid = col >= 0
-                    if valid.any():
-                        id_parts.append(col[valid])
-                        gE_parts.append(g_u[valid, lag * d:(lag + 1) * d])
+        else:
+            id_parts, gE_parts = [], []
+        if self.k_lags and lags is not None:
+            lag_w = (local + int(pool is not None)) * d
+            g_u = g_raw @ self.W_lin[:lag_w].T + gh_pre @ self.W1[:lag_w].T
+            for lag in range(local):
+                col = lags[:, lag]
+                valid = col >= 0
+                id_parts.append(col[valid])
+                gE_parts.append(g_u[valid, lag*d:(lag+1)*d])
+            if pool is not None:
+                symbols, matrix = pool
+                id_parts.append(symbols)
+                gE_parts.append(matrix.T @ g_u[:, local*d:lag_w])
+        if not self.use_sampled:
+            for ids, grad in zip(id_parts, gE_parts):
+                np.add.at(dE_full, ids, grad)
+            self.opt_E.update(self.E, all_v, dE_full, scale)
+            self.opt_b.update(self.b, all_v, db_full, scale)
+        else:
             all_ids = np.concatenate(id_parts)
             u_ids, inv = np.unique(all_ids, return_inverse=True)
             g_cat = np.vstack(gE_parts)
@@ -553,9 +610,14 @@ class ConceptExponentialFamily:
         self.freq += np.bincount(y_arr, minlength=self.vocab)
         if self.rows_seen < 65_536 or (self.rows_seen % 500_000 < n):
             self.refresh_proposal()
+        incoming = getattr(self, '_trace_carry', {})
         for _ in range(max(1, int(epochs))):
+            # Replay epochs from the same boundary. A document start discards
+            # the previous carry, including after a checkpoint continuation.
+            self._trace_carry = dict(incoming)
             traces = (
-                recompute_traces_from_lags(self.E, lags[:, 0], self.salience, doc_starts, self.horizons)
+                recompute_traces_from_lags(self.E, lags[:, 0], self.salience, doc_starts,
+                                           self.horizons, carry=self._trace_carry)
                 if (self.k_lags > 0 and self.n_traces > 0 and lags is not None and doc_starts is not None)
                 else None
             )
@@ -576,7 +638,7 @@ class ConceptExponentialFamily:
         return dict(
             vocab=int(self.vocab),
             d=int(self.d),
-            k_lags=int(self.k_lags),
+            k_lags=int(self.k_lags), pooled_lags=self.pooled_lags, salience=self.salience,
             horizons=tuple(int(h) for h in self.horizons),
             d_num=int(self.d_num),
             k_concepts=int(self.k_concepts),
@@ -601,33 +663,11 @@ class ConceptExponentialFamily:
 def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None):
     """Compute discriminative natural parameters ``theta in R^{N x d}`` from an exported reading."""
     E = reading['E']
-    d = int(reading['d'])
-    k_lags = int(reading['k_lags'])
-    n_traces = len(reading.get('horizons') or ())
-    d_num = int(reading.get('d_num', 0))
-    D_u = (k_lags + n_traces) * d + d_num
-    n = len(lags) if lags is not None else len(x_num)
-    if not n:
-        return np.zeros((0, d), dtype=np.float32)
-    u = np.zeros((n, D_u), dtype=np.float32)
-    off = 0
-    if k_lags > 0 and lags is not None:
-        for lag in range(k_lags):
-            col = lags[:, lag]
-            valid = col >= 0
-            if valid.any():
-                u[valid, off:off + d] = E[col[valid]]
-            off += d
-    if n_traces > 0 and traces is not None:
-        for arr in traces:
-            u[:, off:off + d] = arr
-            off += d
-    if d_num > 0 and x_num is not None:
-        u[:, off:off + d_num] = np.asarray(x_num, dtype=np.float32) * np.float32(reading.get('num_scale', 1.0))
-
+    u, _ = _inputs(E, int(reading['k_lags']), int(reading.get('pooled_lags', 0)),
+                   reading.get('salience'), lags, traces, x_num,
+                   np.float32(reading.get('num_scale', 1.0)), reading['W1'].shape[0])
     h_pre = u @ reading['W1'] + reading['b1']
-    sig = 1.0 / (1.0 + np.exp(-np.clip(h_pre, -20.0, 20.0)))
-    h = h_pre * sig
+    h, _ = _activate(h_pre, reading['W2'].shape[0])
     G = reading.get('G')
     Bc = reading.get('B_concept')
     if q_concept is not None and G is not None and q_concept.shape[1] == G.shape[0]:

@@ -1,4 +1,4 @@
-"""Standalone and Hugging Face Hub export of the unified ACAN 14.1 tabular next-token model (ConceptModel)."""
+"""Standalone and Hugging Face Hub export of the unified ACAN 15.0 tabular next-token model (ConceptModel)."""
 import gc
 import hashlib
 import json
@@ -28,7 +28,7 @@ TABULAR_RUNTIME = (
     'lm/tabular_lm.py',
 )
 
-TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN 14.1 unified tabular checkpoint (safetensors)."""
+TABULAR_GENERATE = '''"""Standalone next-token runtime for an ACAN 15.0 unified tabular checkpoint (safetensors)."""
 import argparse
 from pathlib import Path
 
@@ -38,7 +38,7 @@ from acan.lm.tabular_lm import TabularNextTokenModel
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Continue a prompt with this ACAN 14.1 tabular model.')
+    parser = argparse.ArgumentParser(description='Continue a prompt with this ACAN 15.0 tabular model.')
     parser.add_argument('prompt', help='text to continue')
     parser.add_argument('--tokens', type=int, default=64, help='maximum new tokens to generate')
     parser.add_argument('--temperature', type=float, default=0.6, help='sampling temperature (0 = greedy)')
@@ -128,7 +128,7 @@ def test_error(store, job, model, tokenizer_dir, limit=64):
 def tabular_runtime_files():
     """The source files the checkpoint needs, so the exported folder runs without the ACAN package installed."""
     root = Path(__file__).resolve().parents[1]
-    files = {'acan/__init__.py': b'"""Standalone ACAN 14.1 tabular runtime."""\n',
+    files = {'acan/__init__.py': b'"""Standalone ACAN 15.0 tabular runtime."""\n',
              'acan/core/__init__.py': b'', 'acan/lm/__init__.py': b''}
     files.update({'acan/' + name: (root / name).read_bytes() for name in TABULAR_RUNTIME})
     return files
@@ -172,14 +172,14 @@ def tabular_card(job, state, config, texts, licence, test):
         '- cpu',
         '---',
         '',
-        '# ACAN 14.1 · Unified Tabular Concept Language Model (`ConceptModel`)',
+        '# ACAN 15.0 · Unified Tabular Concept Language Model (`ConceptModel`)',
         '',
-        'This repository contains a standalone **ACAN 14.1** (`acan-unified-tabular-concept-model`) '
+        'This repository contains a standalone **ACAN 15.0** (`acan-unified-tabular-concept-model`) '
         'language model stored in pure **`model.safetensors`** format (zero pickle).',
         '',
         '## Architecture',
         '',
-        'ACAN 14.1 unifies relational tabular learning and autoregressive language modeling in a **single** '
+        'ACAN 15.0 unifies relational tabular learning and autoregressive language modeling in a **single** '
         'algebraic CPU engine (`ConceptModel`, pure NumPy/SciPy, no PyTorch autodiff required, no n-gram tables, '
         'no episodic copy cache):',
         '',
@@ -193,7 +193,8 @@ def tabular_card(job, state, config, texts, licence, test):
         'complementary orthogonal conceptual perspectives.',
         '4. **Concept-FiLM discriminative operator:** co-adapts a shared canonical embedding basis modulated by the '
         'richest stable graph layer (`2..64` concepts) and fused in a single vocabulary normalization via convex '
-        'Newton-Fisher calibration.',
+        'Newton-Fisher calibration. For v10, five positional inputs are augmented by a trainable '
+        'summary of the most informative supported symbols at offsets 5 through 28.',
         '5. **Constant-memory streaming inference:** generation runs via an exact `O(D+d)` causal cursor with parity '
         'to bulk evaluation.',
         '',
@@ -201,8 +202,8 @@ def tabular_card(job, state, config, texts, licence, test):
         '',
         '| Property | Value |',
         '|---|---|',
-        f"| Architecture | `ACAN 14.1` (`tabular-next`, `ConceptModel`) |",
-        f"| Checkpoint format | `{config.get('checkpoint_format', 'acan-unified-tabular-concept-model/v9')}` (`{WEIGHTS_FILENAME}`) |",
+        f"| Architecture | `ACAN 15.0` (`tabular-next`, `ConceptModel`) |",
+        f"| Checkpoint format | `{config.get('checkpoint_format', 'acan-unified-tabular-concept-model/v10')}` (`{WEIGHTS_FILENAME}`) |",
         f"| Vocabulary size | {config.get('vocabulary', 0):,} tokens |",
         f"| Semantic target width (`L`) | {config.get('tabular_start_dim', 0)} columns ({config.get('table_columns', 0):,} total causal columns/row) |",
         f"| Causal horizons | {', '.join(config.get('horizon_names') or []) or '—'} |",
@@ -233,7 +234,7 @@ def tabular_card(job, state, config, texts, licence, test):
         '',
         '## Usage',
         '',
-        '> **Note:** ACAN 14.1 is a custom pure-CPU algebraic model (`library_name: acan-tabular`), not a PyTorch '
+        '> **Note:** ACAN 15.0 is a custom pure-CPU algebraic model (`library_name: acan-tabular`), not a PyTorch '
         '`transformers` architecture, so it does not use `AutoModelForCausalLM`. The self-contained `acan/` runtime '
         'is bundled directly inside this repository.',
         '',
@@ -262,7 +263,7 @@ def tabular_card(job, state, config, texts, licence, test):
         f'- `{WEIGHTS_FILENAME}`: pure safetensors weights, concept statistics, CSR counts, perspectives and Concept-FiLM parameters (zero pickle).',
         '- `config.json`: structured model configuration and discovered hierarchy metadata.',
         '- `tokenizer.json` (and tokenizer metadata files): BPE tokenizer trained on the project corpus.',
-        '- `acan/`: standalone ACAN 14.1 runtime modules (NumPy/SciPy).',
+        '- `acan/`: standalone ACAN 15.0 runtime modules (NumPy/SciPy).',
         '- `generate.py`: command-line inference script (`--tokens`, `--temperature`, `--seed`, `--chat`).',
         '- `requirements.txt`: Python dependencies (`numpy`, `scipy`, `pandas`, `safetensors`, `transformers`).',
         '- `export-manifest.json`: SHA-256 digest of every exported file for integrity verification.',
@@ -301,7 +302,7 @@ def _checkpoint_format(model_path):
                 return str(json.loads(handle.get_tensor(key).tobytes().decode('utf-8')).get('format') or '')
     except Exception:
         pass
-    return 'acan-unified-tabular-concept-model/v9'
+    return 'acan-unified-tabular-concept-model/v10'
 
 
 def _tabular_huggingface(store, job, name, snapshot, directory, exports, destination):
@@ -321,7 +322,7 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
     config = dict(
         model_type='acan-tabular',
         architectures=['TabularNextTokenModel'],
-        acan_version='14.1.0',
+        acan_version='15.0.0',
         format='tabular-next',
         checkpoint_format=_checkpoint_format(model_path),
         weights_file=WEIGHTS_FILENAME,
@@ -371,7 +372,7 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
 
 
 def export_bundle(store, job, name):
-    """Export a verified ACAN 14.1 unified tabular checkpoint as a standalone zip archive."""
+    """Export a verified ACAN 15.0 unified tabular checkpoint as a standalone zip archive."""
     from .manager import snapshots
     if name not in {item['name'] for item in snapshots(store, job)}:
         raise ValueError('Checkpoint non disponibile: aggiorna la lista.')
@@ -379,7 +380,7 @@ def export_bundle(store, job, name):
     snapshot = directory / 'checkpoints' / name
     checkpoints.verify(snapshot)
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('Questo progetto usa un modello che non fa più parte di ACAN 14.1: non si può esportare.')
+        raise ValueError('Questo progetto usa un modello che non fa più parte di ACAN 15.0: non si può esportare.')
     exports = directory / 'exports'
     exports.mkdir(exist_ok=True)
     destination = exports / (name + '.zip')
@@ -389,10 +390,10 @@ def export_bundle(store, job, name):
 
 
 def export_huggingface(store, job, name):
-    """Export a verified ACAN 14.1 unified tabular checkpoint for the Hugging Face Hub."""
+    """Export a verified ACAN 15.0 unified tabular checkpoint for the Hugging Face Hub."""
     from .manager import snapshots
     if job['config'].get('architecture') != 'tabular-next':
-        raise ValueError('La pubblicazione per Hugging Face è disponibile per il modello tabellare unificato ACAN 14.1.')
+        raise ValueError('La pubblicazione per Hugging Face è disponibile per il modello tabellare unificato ACAN 15.0.')
     if name not in {item['name'] for item in snapshots(store, job)}:
         raise ValueError('Checkpoint non disponibile: aggiorna la lista.')
     directory = store.directory('jobs', job['id'])
