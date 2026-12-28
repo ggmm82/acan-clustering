@@ -176,8 +176,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     The text table is learned as the tabular model learns a table: incremental scale & predictive
     subspace warmup, initial hierarchy on the prefix, then exact additive sums over every row as
     the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
-    rows. The state saved after each phase lets the next run go on from there, and a completed v9
-    checkpoint can warm-start the next corpus in a multi-corpus queue additively.
+    rows. The state saved after each phase lets the next run go on from there, and a completed v10
+    (or legacy v4–v9) checkpoint can warm-start the next corpus in a multi-corpus queue additively.
     """
     from .concept_trainer import calibration_pieces, record_answers
 
@@ -273,11 +273,19 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
         phase_rows = max(rows - phase_clock['rows'], 0)
         speed = (phase_rows / phase_elapsed) if phase_rows > 0 else (
             (rows / elapsed) if rows > 0 else state.get('tokens_per_second'))
-        if any(key in event for key in ('columns', 'dim', 'horizons')):
+        if any(key in event for key in ('columns', 'dim', 'horizons', 'bank_slots', 'bank_width', 'relation_width')):
             network = dict(state.get('network') or {})
             network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
                            dim=int(event.get('dim') or network.get('dim') or 0),
                            horizon_names=list(event.get('horizons') or network.get('horizon_names') or []))
+            if event.get('bank_slots') is not None:
+                network['bank_slots'] = int(event['bank_slots'])
+            if event.get('bank_width') is not None:
+                network['bank_width'] = int(event['bank_width'])
+            if event.get('relation_width') is not None:
+                network['relation_width'] = int(event['relation_width'])
+            if event.get('bank_examples'):
+                network['bank_examples'] = list(event['bank_examples'])
             state['network'] = network
         levels = event.get('levels')
         if levels:
@@ -291,6 +299,10 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
                 network['disc_concepts'] = int(event['disc_concepts'])
             if event.get('disc_level') is not None:
                 network['disc_level'] = int(event['disc_level'])
+            if event.get('use_swiglu') is not None:
+                network['use_swiglu'] = bool(event['use_swiglu'])
+            if event.get('sal_horizons') is not None:
+                network['sal_horizons'] = [int(h) for h in event['sal_horizons']]
             state['network'] = network
         elif event.get('cond_concepts') is not None or event.get('disc_concepts') is not None:
             network = dict(state.get('network') or {})
@@ -300,6 +312,10 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
                 network['disc_concepts'] = int(event['disc_concepts'])
             if event.get('disc_level') is not None:
                 network['disc_level'] = int(event['disc_level'])
+            if event.get('use_swiglu') is not None:
+                network['use_swiglu'] = bool(event['use_swiglu'])
+            if event.get('sal_horizons') is not None:
+                network['sal_horizons'] = [int(h) for h in event['sal_horizons']]
             state['network'] = network
         if event.get('model_bytes') or event.get('parameters'):
             network = dict(state.get('network') or {})

@@ -626,7 +626,10 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     concepts_val = (f'{sum(c_levels):,}' if c_levels else
                     (f"{int(live_concepts):,}" if live_concepts else '—'))
     concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
-    col_note = f"spazio del bersaglio (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
+    bank_slots = int(shape.get('bank_slots') or 0)
+    col_note = (f"spazio del bersaglio (L={target_dim})"
+                + (f" su {table_cols:,} colonne causali" if table_cols else '')
+                + (f" · {bank_slots:,} slot multi-concetto" if bank_slots else ''))
 
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
     return html.Div([bar, dbc.Row([
@@ -790,6 +793,13 @@ def _tabular_footprint_view(item):
     cond_concepts = live.get('cond_concepts') if live.get('cond_concepts') is not None else shape.get('cond_concepts')
     disc_concepts = live.get('disc_concepts') if live.get('disc_concepts') is not None else shape.get('disc_concepts')
     disc_level = live.get('disc_level') if live.get('disc_level') is not None else shape.get('disc_level')
+    use_swiglu = bool(shape.get('use_swiglu'))
+    sal_horizons = shape.get('sal_horizons') or []
+    bank_slots = int(shape.get('bank_slots') or 0)
+    bank_width = int(shape.get('bank_width') or 0)
+    relation_width = int(shape.get('relation_width') or 0)
+    bank_examples = shape.get('bank_examples') or []
+    ckpt_fmt = shape.get('checkpoint_format') or ''
     target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
     table_cols = shape.get('table_columns')
     size = shape.get('bytes') or progress.get('statistics_bytes')
@@ -799,7 +809,7 @@ def _tabular_footprint_view(item):
         'automatico dalla RAM' if req_cap <= 0 else f'limite manuale {req_cap:,}')
     number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
 
-    horizons_txt = ', '.join(horizons) if horizons else 'lag locali (0..2), tracce esponenziali pesate per salienza (8, 64, 512) e prefisso intero'
+    horizons_txt = ', '.join(horizons) if horizons else 'lag locali (0..2), tracce esponenziali pesate per salienza (8, 64, 512), prefisso intero, relazioni congelate e banca multi-concetto'
     levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
     gates_txt = ' · '.join(f'{g:.2f}' for g in layer_gates) if layer_gates else '—'
     phase_txt = (f"{live.get('label') or phase_live} ({int(live.get('done') or 0):,} di {int(live.get('piece') or 0):,} righe)"
@@ -808,36 +818,53 @@ def _tabular_footprint_view(item):
     disc_txt = (f"{int(disc_concepts):,} concetti (livello {int(disc_level) + 1})"
                 if disc_concepts and int(disc_concepts) > 0 and disc_level is not None and int(disc_level) >= 0
                 else (f"{int(disc_concepts):,} concetti" if disc_concepts and int(disc_concepts) > 0 else '—'))
+    if disc_txt != '—':
+        extras_disc = []
+        if use_swiglu:
+            extras_disc.append('SwiGLU')
+        if sal_horizons:
+            extras_disc.append(f"tracce salienti congelate ({', '.join(str(h) for h in sal_horizons)})")
+        if extras_disc:
+            disc_txt += ' · ' + ' · '.join(extras_disc)
+    bank_txt = (f'{bank_slots:,} slot coesivi ({bank_width:,} col.) · decadimento incrociato nullo'
+                if bank_slots > 0 else '—')
+    rel_txt = f'{relation_width:,} col. ortogonali (lettura congelata)' if relation_width > 0 else '—'
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo gerarchico a concetti (ACAN 14.1)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella multi-concetto per il grafo gerarchico (ACAN 14.1)', className='mt-3 mb-1'),
         html.Ul([
             html.Li([html.B('Una riga per posizione. '),
-                     f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
+                     f"Il grafo legge le informazioni causali già disponibili ({horizons_txt}). "
                      f"Il simbolo successivo è il bersaglio (L = {target_dim}"
                      + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
-            html.Li("I profili coprono tutti i documenti di addestramento. Ogni simbolo porta le appartenenze ai concetti "
-                    "e la parte del profilo che i centri dei concetti non spiegano."),
-            html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
-                    "Per prevedere combina le frequenze dei concetti generali e specifici "
-                    "con la posizione della riga nel concetto e la testa discriminativa Concept-FiLM."),
+            html.Li("La CP sui profili lessicali scopre autonomamente slot concettuali coesivi e ortogonali (banca multi-concetto "
+                    "a decadimento incrociato nullo) e relazioni soggetto–attributo a lettura congelata su contesti lunghi."),
+            html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione e combina gerarchia a concetti, "
+                    "operatore condizionale, prospettive ortogonali e testa discriminativa SwiGLU Concept-FiLM con tracce salienti congelate."),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 14.1 · unico ConceptModel tabellare su tabella causale del testo (zero n-gram, zero memoria episodica)'),
+            ('Architettura', 'ACAN 14.1 · unico ConceptModel tabellare multi-concetto (zero n-gram, zero memoria episodica, zero ontologie manuali)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
+            ('Banca multi-concetto (CP)', bank_txt),
+            ('Associazioni relazionali', rel_txt),
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
             ('Modulazione Concept-FiLM', disc_txt),
             ('Capacità concetti e strati', cap_txt),
             ('Copertura entropica livelli', gates_txt),
             ('Concetti totali nel grafo', f'{sum(c_levels):,}' if c_levels else '—'),
+            *([('Formato checkpoint', f"{ckpt_fmt.rsplit('/', 1)[-1]} (safetensors puro)")] if ckpt_fmt else []),
             ('Dimensione checkpoint', _bytes(size) if size else '—'),
         ]),
+        *([('Banca multi-concetto scoperta dalla CP (slot ortogonali)', [
+            (f"Slot {slot['slot']} ({slot['members']:,} simboli, {slot['dim']} col.)", ', '.join(slot.get('words') or ()) or '—')
+            for slot in bank_examples[:16]
+        ])] if bank_examples else []),
         ('Avanzamento e velocità', [
             ('Dispositivo', (progress.get('device') or 'cpu').upper()),
             ('Fase / passo', phase_txt),
@@ -871,7 +898,7 @@ def _tabular_footprint_view(item):
     tables = [html.Div([html.H6(title, className='mt-2'),
                         dbc.Table(html.Tbody([html.Tr([html.Td(k), html.Td(v)]) for k, v in vals]), size='sm', bordered=True)])
               for title, vals in rows]
-    details = folded('Tutti i dettagli: livelli del grafo, colonne causali, concetti, qualità, memoria e disco',
+    details = folded('Tutti i dettagli: banca multi-concetto, livelli del grafo, colonne causali, qualità, memoria e disco',
                      [dbc.Row([dbc.Col(t, md=6) for t in tables])], 'lm-long-details')
     return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')), panel, details])
 
@@ -1291,12 +1318,13 @@ layout = html.Div([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
                           options=[dict(label='ACAN 14.1 · tabellare unificato a grafo di concetti', value='tabular-next')]),
-             html.Small("Il testo diventa una tabella di profili, appartenenze, residui e tracce del prefisso. "
-                        "Lo stesso ConceptModel delle tabelle predice il prossimo simbolo.", className='text-muted d-block mb-2'),
+             html.Small("Il testo diventa una tabella di profili, appartenenze, residui, banca multi-concetto (CP), "
+                        "associazioni relazionali congelate e tracce del prefisso. Lo stesso ConceptModel delle tabelle "
+                        "predice il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Ogni corpus viene letto in streaming additivo (una o più passate configurabili) con continuità esatta fra testi della stessa coda (warm-start da checkpoint v9) e revisione morfogenetica periodica (validata paired 1-SE). "
+             html.Small("Ogni corpus viene letto in streaming additivo (una o più passate configurabili) con continuità esatta fra testi della stessa coda (warm-start da checkpoint v10, retrocompatibile v4–v9) e revisione morfogenetica periodica (validata paired 1-SE). "
                         "Si salva periodicamente, a ogni pausa e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[

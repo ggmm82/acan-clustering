@@ -578,8 +578,16 @@ class TabularNextTokenModel:
         enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source,
                                           codec=codec, progress=profile_progress)
         if progress is not None:
-            progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
-                          horizons=[f'lag_0..{enc.max_local_order - 1}'] + [f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
+            enc_horizons = self._horizon_names(enc)
+            b_slots = int(enc.concept_bank.n_slots) if enc.concept_bank is not None else 0
+            progress(dict(
+                phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
+                horizons=enc_horizons,
+                bank_slots=b_slots,
+                bank_width=int(enc.bank_width),
+                relation_width=int(enc.relation_width),
+                bank_examples=self._bank_examples(self.decode) if b_slots else [],
+            ))
         model = learned if learned is not None else ConceptModel(
             max_concepts=self.max_concepts, seed=self.seed, covariance=self.covariance,
             memory_budget=self.memory_budget, **self.concept_options,
@@ -662,7 +670,7 @@ class TabularNextTokenModel:
                 lv_b += c_p * 4
             disc_m = out_m.get('disc')
             if disc_m is not None:
-                for attr in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma', 'G', 'B_concept'):
+                for attr in ('E', 'b', 'W_lin', 'W1', 'b1', 'Wv', 'bv', 'W2', 'gamma', 'G', 'B_concept'):
                     arr = getattr(disc_m, attr, None)
                     if arr is not None:
                         lv_b += int(arr.nbytes)
@@ -681,6 +689,11 @@ class TabularNextTokenModel:
                     event['parameters'] = m_params
                 except Exception:
                     pass
+                out_m = getattr(model, 'outcome', None) or {}
+                disc_m = out_m.get('disc')
+                if disc_m is not None:
+                    event['use_swiglu'] = bool(getattr(disc_m, 'Wv', None) is not None)
+                    event['sal_horizons'] = [int(h) for h in (getattr(disc_m, 'sal_horizons', ()) or ())]
             if (lv_key and self.decode is not None
                     and (lv_key != graph_shown['levels'] or ev_rows - graph_shown['rows'] >= 500_000)):
                 graph_shown['levels'] = lv_key
@@ -1101,6 +1114,37 @@ class TabularNextTokenModel:
         h = float(-(m * np.log(m)).sum())
         return float(min(1.0, math.exp(h) / len(mass)))
 
+    @staticmethod
+    def _horizon_names(enc):
+        if enc is None:
+            return []
+        horizons = [f'lag_0..{enc.max_local_order - 1}'] + [f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']
+        if getattr(enc, 'relation_width', 0) > 0:
+            horizons.append(f'relazioni_{enc.relation_width}')
+        if getattr(enc, 'concept_bank', None) is not None:
+            horizons.append(f'banca_concetti_{enc.concept_bank.n_slots}x{enc.bank_width}')
+        return horizons
+
+    def _bank_examples(self, decode=None, max_slots=16, max_words=6):
+        """Summarize discovered orthogonal ConceptBank slots with representative decoded tokens."""
+        enc = self.causal_encoder
+        bank = getattr(enc, 'concept_bank', None) if enc is not None else None
+        if bank is None or bank.n_slots <= 0:
+            return []
+        sal = np.asarray(enc.salience, dtype=np.float64)
+        out = []
+        for s_i in range(min(int(bank.n_slots), int(max_slots))):
+            members = np.flatnonzero(bank.slot_of == s_i)
+            members = members[members != int(self.eos)]
+            if not len(members):
+                continue
+            order = np.argsort(-sal[members], kind='stable')
+            top_ids = members[order[:int(max_words)]]
+            words = [self._decode_token_label(int(tok), decode) for tok in top_ids]
+            dim_s = int(bank.offsets[s_i + 1] - bank.offsets[s_i])
+            out.append(dict(slot=int(s_i + 1), members=int(len(members)), dim=dim_s, words=words))
+        return out
+
     def describe(self, decode=None):
         """Telemetry of the tabular ``ConceptModel`` on the causal table, for the UI and checkpoints."""
         levels = list(getattr(self.model, 'levels', None) or ()) if self.model is not None else []
@@ -1110,10 +1154,13 @@ class TabularNextTokenModel:
         used = [float(lv.get('in_use', lv.get('concepts', 0))) for lv in levels]
         gates = [round(self._entropic_gate(lv.get('mass', ())), 4) for lv in levels]
         enc = self.causal_encoder
-        horizons = ([f'lag_0..{enc.max_local_order - 1}'] if enc else []) \
-            + ([f'ema_{h}' for h in enc.ema_horizons] if enc else []) + ['prefisso_intero']
+        horizons = self._horizon_names(enc)
         pred_cols = int(enc.width) if enc else 0
         target_dim = int(enc.target_dim) if enc else 0
+        bank_slots = int(enc.concept_bank.n_slots) if (enc and enc.concept_bank is not None) else 0
+        bank_width = int(enc.bank_width) if enc else 0
+        relation_width = int(enc.relation_width) if enc else 0
+        bank_examples = self._bank_examples(decode) if bank_slots else []
         space = int(self.vocabulary * ((target_dim + 2 * enc.context_dim + enc.coordinates.shape[1]) if enc else 0))
         if enc:
             space += sum(a.size for a in enc.composition_arrays().values())
@@ -1135,9 +1182,13 @@ class TabularNextTokenModel:
         disc = head.get('discriminative') if head else None
         disc_concepts = 0
         disc_level = -1
+        use_swiglu = False
+        sal_horizons = []
         if disc is not None and float(disc.get('s_disc', 0.)) > 0.:
             disc_concepts = int(disc.get('k_concepts', 0) or 0)
             disc_level = int(disc.get('concept_level', -1))
+            use_swiglu = bool(disc.get('Wv') is not None and disc.get('bv') is not None)
+            sal_horizons = [int(h) for h in (disc.get('sal_horizons') or ())]
             for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'Wv', 'bv', 'W2', 'gamma', 'G', 'B_concept'):
                 if disc.get(key) is not None:
                     head_params += int(np.asarray(disc[key]).size)
@@ -1146,6 +1197,10 @@ class TabularNextTokenModel:
             if live_disc is not None:
                 disc_concepts = int(getattr(live_disc, 'k_concepts', 0) or 0)
                 disc_level = int(self.model.outcome.get('disc_level', getattr(live_disc, 'concept_level', -1)))
+                use_swiglu = bool(getattr(live_disc, 'Wv', None) is not None)
+                sal_horizons = [int(h) for h in (getattr(live_disc, 'sal_horizons', ()) or ())]
+        ckpt_fmt = (CONCEPT_MEMORY_FORMAT if (use_swiglu or sal_horizons or bank_slots > 0)
+                    else DISCRIMINATIVE_FORMAT)
         concept_params = int(sum(c_list) * 2 * pred_cols)
         return dict(
             concepts_per_level=c_list,
@@ -1172,6 +1227,13 @@ class TabularNextTokenModel:
                 cond_concepts=cond_concepts,
                 disc_concepts=disc_concepts,
                 disc_level=disc_level,
+                use_swiglu=use_swiglu,
+                sal_horizons=sal_horizons,
+                bank_slots=bank_slots,
+                bank_width=bank_width,
+                relation_width=relation_width,
+                bank_examples=bank_examples,
+                checkpoint_format=ckpt_fmt,
                 doc_p90=round(float(self._doc_p90), 1),
             ),
         )
@@ -1347,6 +1409,7 @@ class TabularNextTokenModel:
         prior = np.asarray(head.get('prior', np.ones(self.vocabulary))).reshape(-1)
         levels = list(getattr(self.model, 'levels', None) or ())
         layer = int(levels[-1].get('depth', len(levels) or 1)) if levels else 1
+        full_sym = self._doc_sym_ctx(full[:-1]) if evidence is None else None
         steps = []
         for step_idx in range(len(produced)):
             pos = len(prompt_list) + step_idx
@@ -1355,7 +1418,8 @@ class TabularNextTokenModel:
             row = enc.compact_features_from_views(views, np.array([src], np.int64))
             t = self.model.assignments(row)[0]
             if evidence is None:
-                prob = np.asarray(self.model.predict_proba(row, 'y')[0][0], np.float64)
+                step_sym = ConceptModel._slice_sym_ctx(full_sym, np.array([src], np.int64)) if full_sym is not None else None
+                prob = np.asarray(self.model.predict_proba(row, 'y', sym_ctx=step_sym)[0][0], np.float64)
                 p_tok, leaders = self._token_evidence(prob, token)
             else:
                 p_tok, leaders = evidence[step_idx]

@@ -186,31 +186,37 @@ def tabular_card(job, state, config, texts, licence, test):
         '',
         '1. **Causal text-to-table encoding (`CausalTabularTextEncoder`):** maps each token position to a numeric '
         'causal row combining dual-role deviance coordinates, local lags, salience-gated multi-scale exponential '
-        'traces, and the unbounded whole-prefix mean.',
+        'traces, the unbounded whole-prefix mean, an autonomous cohesive **ConceptBank** (zero cross-concept decay), '
+        'and frozen dual-orthogonal relational bindings.',
         '2. **Multi-layer hierarchical concept DAG:** discovers nested concept partitions online via Bayesian splits '
         'and paired 1-SE validation, accumulating exact additive sufficient statistics and sparse CSR category counts.',
         '3. **Conditional & orthogonal readings:** combines hierarchical Dirichlet-smoothed leaf distributions with '
         'closed-form empirical-Bayes within-concept linear operators, residual innovation coordinates, and '
         'complementary orthogonal conceptual perspectives.',
-        '4. **Concept-FiLM discriminative operator:** co-adapts a shared canonical embedding basis modulated by the '
-        'richest stable graph layer (`2..64` concepts) and fused in a single vocabulary normalization via convex '
-        'Newton-Fisher calibration.',
+        '4. **SwiGLU Concept-FiLM discriminative operator:** co-adapts a shared canonical embedding basis with '
+        'multiplicative SwiGLU interactions over local lags, regular and salient-only frozen traces, and the '
+        'multi-concept bank tail, modulated by the richest stable graph layer (`2..64` concepts) and fused in a '
+        'single vocabulary normalization via convex Newton-Fisher calibration.',
         '5. **Constant-memory streaming inference:** generation runs via an exact `O(D+d)` causal cursor with parity '
-        'to bulk evaluation.',
+        'to bulk evaluation across arbitrary document lengths.',
         '',
         '## Model Specifications',
         '',
         '| Property | Value |',
         '|---|---|',
         f"| Architecture | `ACAN 14.1` (`tabular-next`, `ConceptModel`) |",
-        f"| Checkpoint format | `{config.get('checkpoint_format', 'acan-unified-tabular-concept-model/v9')}` (`{WEIGHTS_FILENAME}`) |",
+        f"| Checkpoint format | `{config.get('checkpoint_format', 'acan-unified-tabular-concept-model/v10')}` (`{WEIGHTS_FILENAME}`) |",
         f"| Vocabulary size | {config.get('vocabulary', 0):,} tokens |",
         f"| Semantic target width (`L`) | {config.get('tabular_start_dim', 0)} columns ({config.get('table_columns', 0):,} total causal columns/row) |",
         f"| Causal horizons | {', '.join(config.get('horizon_names') or []) or '—'} |",
+        f"| Multi-concept bank (`ConceptBank`) | {config.get('bank_slots', 0)} cohesive slots ({config.get('bank_width', 0)} cols) · relational binding {config.get('relation_width', 0)} cols |",
         f"| Hierarchical layers ({len(levels)}) | {' → '.join(f'{k:,}' for k in levels) if levels else '—'} |",
         f"| Total discovered concepts | {config.get('total_concepts', 0):,} |",
         f"| Conditional operator (`K_cond`) | {config.get('cond_concepts', 0):,} concepts |",
-        f"| Concept-FiLM modulation | {disc_txt} |",
+        f"| Concept-FiLM modulation | {disc_txt}"
+        + (' · SwiGLU' if config.get('use_swiglu') else '')
+        + (f" · frozen salient traces {tuple(config['sal_horizons'])}" if config.get('sal_horizons') else '')
+        + ' |',
         f"| Total parameters | {config.get('parameters', 0):,} |",
         f"| Weights file size | {_fmt_size(config.get('weights_bytes', 0))} |",
         f"| Training tokens | {state.get('tokens_trained', 0):,} |",
@@ -302,7 +308,7 @@ def _checkpoint_format(model_path):
                 return str(json.loads(handle.get_tensor(key).tobytes().decode('utf-8')).get('format') or '')
     except Exception:
         pass
-    return 'acan-unified-tabular-concept-model/v9'
+    return 'acan-unified-tabular-concept-model/v10'
 
 
 def _tabular_huggingface(store, job, name, snapshot, directory, exports, destination):
@@ -339,6 +345,11 @@ def _tabular_huggingface(store, job, name, snapshot, directory, exports, destina
         cond_concepts=int(net.get('cond_concepts') or 0),
         disc_concepts=int(net.get('disc_concepts') or 0),
         disc_level=int(net.get('disc_level') if net.get('disc_level') is not None else -1),
+        use_swiglu=bool(net.get('use_swiglu', False)),
+        sal_horizons=list(net.get('sal_horizons') or []),
+        bank_slots=int(net.get('bank_slots') or 0),
+        bank_width=int(net.get('bank_width') or 0),
+        relation_width=int(net.get('relation_width') or 0),
         parameters=int(net.get('parameters') or 0),
         weights_bytes=weights_bytes,
         horizon_names=list(desc.get('horizon_names') or []),

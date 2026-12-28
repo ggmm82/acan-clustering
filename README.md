@@ -222,8 +222,9 @@ una probabilità media geometrica maggiore per gli esiti osservati.
 
 Riprendere una coda conserva la sua codifica, le somme accumulate e lo stato
 dell'operatore discriminativo. Per applicare il procedimento fin dalla prima
-divisione si avvia una coda nuova. Il checkpoint completato (`v9`) conserva i
-parametri di inferenza necessari a generare testo senza stato dell'ottimizzatore.
+divisione si avvia una coda nuova. Il checkpoint completato (`v10`,
+retrocompatibile `v4`–`v9`) conserva i parametri di inferenza necessari a
+generare testo senza stato dell'ottimizzatore.
 
 La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
 Informatica dell’applicazione.
@@ -280,12 +281,13 @@ Aprire `http://localhost:4000`.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
 6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.1
    (`tabular-next`) su code di corpus testuali con warmup incrementale della
-   scala, crescita morfogenetica multi-strato adattiva alla RAM, operatore
-   discriminativo Concept-FiLM su base condivisa adattiva, telemetria e
-   aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` (`v9`) con coordinate e conteggi sparsi CSR, pausa/ripresa
-   continua con conservazione della curva NLL e generazione tramite cursore
-   causale in memoria costante.
+   scala, banca multi-concetto ortogonale scoperta dalla CP (`ConceptBank`),
+   associazioni relazionali congelate, crescita morfogenetica multi-strato
+   adattiva alla RAM, operatore discriminativo SwiGLU Concept-FiLM con tracce
+   salienti congelate, telemetria e aggiornamento live di grafo, slot
+   multi-concetto e domande/risposte, checkpoint atomici `.safetensors` (`v10`,
+   retrocompatibile `v4`–`v9`), pausa/ripresa continua con conservazione della
+   curva NLL e generazione tramite cursore causale in memoria costante.
 
 Per avviarla senza il debugger di Dash:
 

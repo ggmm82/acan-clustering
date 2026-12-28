@@ -372,23 +372,50 @@ def route_argmax(spec, x_std):
     return out
 
 
+def _project_rows_f64(spec, x_std):
+    """Exact float64 perspective projection with identical path for N=1 and N>1."""
+    x64 = np.asarray(x_std, dtype=np.float64)
+    cols = spec['cols']
+    w64 = spec.get('_w64')
+    if w64 is None:
+        w64 = np.ascontiguousarray(spec['W'], dtype=np.float64)
+        spec['_w64'] = w64
+    mean64 = np.asarray(spec['mean'], dtype=np.float64)
+    std64 = np.asarray(spec['std'], dtype=np.float64)
+    if len(x64) == 1:
+        z = x64[0, cols] @ w64
+        return ((z - mean64) / std64)[None, :]
+    z = np.ascontiguousarray(x64[:, cols], dtype=np.float64) @ w64
+    z -= mean64
+    z /= std64
+    return z
+
+
 def route_topk(spec, x_std, temp=0.35, top_k=8):
     """Soft top-k leaf routing returning (indices (N, k), weights (N, k)) in float32."""
-    z = _project_rows(spec, x_std)
-    centroids = spec['centroids']
-    c_norm = spec['c_norm']
-    n, k_all = len(z), len(centroids)
+    z = _project_rows_f64(spec, x_std)
+    c64 = spec.get('_centroids64')
+    cn64 = spec.get('_c_norm64')
+    if c64 is None or cn64 is None:
+        c64 = np.ascontiguousarray(spec['centroids'], dtype=np.float64)
+        cn64 = np.asarray(spec['c_norm'], dtype=np.float64)
+        spec['_centroids64'] = c64
+        spec['_c_norm64'] = cn64
+    n, k_all = len(z), len(c64)
     k = min(int(top_k), k_all)
-    sc = (z @ centroids.T - c_norm[None, :]) * np.float32(temp)
+    sc = (z @ c64.T - cn64[None, :]) * float(temp)
     if k >= k_all:
         idx = np.broadcast_to(np.arange(k_all, dtype=np.int32), (n, k_all)).copy()
         top_sc = sc
     else:
-        idx = np.argpartition(sc, -k, axis=1)[:, -k:].astype(np.int32, copy=False)
+        # Deterministic 1e-12 tie-breaker dominates float64 GEMM/GEMV rounding (~1e-15)
+        # so near-duplicate centroids never flip top-k membership between bulk and cursor.
+        sc_rank = sc - (1e-12 * np.arange(k_all, dtype=np.float64))[None, :]
+        idx = np.argpartition(sc_rank, -k, axis=1)[:, -k:].astype(np.int32, copy=False)
         top_sc = sc[np.arange(n)[:, None], idx]
     top_sc = top_sc - top_sc.max(axis=1, keepdims=True)
     wt = np.exp(top_sc)
-    wt /= np.maximum(wt.sum(axis=1, keepdims=True), np.float32(1e-30))
+    wt /= np.maximum(wt.sum(axis=1, keepdims=True), 1e-30)
     return idx, wt.astype(np.float32, copy=False)
 
 
