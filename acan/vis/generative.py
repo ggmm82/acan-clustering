@@ -122,12 +122,13 @@ def inside_figure(trace, uirevision=None, job=None):
 layout = dbc.Container([
     html.H4('Il modello a concetti che scrive', className='mt-3'),
     html.P("Un solo modello: gli stessi concetti della scheda Modello, applicati al testo come a una tabella qualsiasi. "
-           "Ogni posizione è una riga causale (embedding degli ultimi simboli, medie esponenziali pesate per salienza, media del prefisso, "
-           "posizione) e il simbolo successivo è la colonna categoriale da prevedere: la geometria viene da fit_chunks (scansione, criterio di coppia, "
-           "percorso di generalizzazione, EM), la testa lessicale da fit_observed_target (lettura categoriale con lo smorzamento scelto sulle righe "
-           "trattenute) e la lettura da predict_proba. Nessun secondo motore e nessuna tabella di n-grammi. Si usa in cinque passi, dall'alto in "
-           "basso: prepari i testi, crei la coda, la segui, provi e scarichi il modello, e se vuoi lo usi da altri programmi. "
-           "Come funziona: schede Matematica e Informatica.", className='small'),
+           "Ogni posizione è una riga causale (lag locali, medie esponenziali pesate per salienza, media del prefisso, "
+           "banca multi-concetto autonoma scoperta dalla CP e associazioni relazionali congelate) e il simbolo successivo "
+           "è la colonna categoriale da prevedere con la stessa gerarchia a concetti, operatore condizionale, prospettive "
+           "ortogonali e testa discriminativa SwiGLU Concept-FiLM. Nessun secondo motore, nessuna ontologia manuale e "
+           "nessuna tabella di n-grammi. Si usa in cinque passi, dall'alto in basso: prepari i testi, crei la coda, la segui, "
+           "provi e scarichi il modello, e se vuoi lo usi da altri programmi. Come funziona: schede Matematica e Informatica.",
+           className='small'),
     dcc.Store(id='lm-workspace', storage_type='local'), dcc.Store(id='lm-state'),
     dcc.Store(id='lm-chart-view',storage_type='session'),
     dcc.Store(id='lm-active-job', storage_type='session'),

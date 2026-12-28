@@ -30,6 +30,28 @@ from scipy.signal import lfilter
 
 
 DEFAULT_TRACE_HORIZONS = (12, 64)
+DEFAULT_SALIENT_HORIZONS = (4, 16)
+
+
+def salience_threshold(salience, prior=None, quantile=0.60):
+    """Data-driven salience threshold tau from the corpus unigram-weighted salience distribution."""
+    if salience is None or not len(salience):
+        return 0.50
+    sal = np.asarray(salience, dtype=np.float64).reshape(-1)
+    mask = sal > 0.0
+    if not mask.any():
+        return 0.50
+    s_valid = sal[mask]
+    if prior is not None and len(prior) == len(sal):
+        w = np.maximum(np.asarray(prior, dtype=np.float64).reshape(-1)[mask], 0.0)
+        tot = float(w.sum())
+        if tot > 0.0:
+            order = np.argsort(s_valid, kind='stable')
+            cdf = np.cumsum(w[order]) / tot
+            idx = int(np.searchsorted(cdf, float(quantile)))
+            idx = min(max(idx, 0), len(order) - 1)
+            return float(np.clip(s_valid[order[idx]], 0.30, 0.70))
+    return float(np.clip(np.quantile(s_valid, float(quantile)), 0.30, 0.70))
 
 
 def _trace_exclusive_f64(x, horizon, initial):
@@ -41,14 +63,22 @@ def _trace_exclusive_f64(x, horizon, initial):
     return np.vstack((init, inc[:-1])).astype(np.float32), inc[-1].copy()
 
 
-def initial_trace_state(d_emb, horizons=DEFAULT_TRACE_HORIZONS, k_lags=5):
-    """Constant O(d) streaming state for symbolic context lags and causal traces over E."""
+def initial_trace_state(d_emb, horizons=DEFAULT_TRACE_HORIZONS, k_lags=5,
+                        sal_horizons=(), sal_tau=0.50):
+    """Constant O(d) streaming state for symbolic lags, regular traces, and salient-only frozen traces."""
+    d_emb = int(d_emb)
+    horizons = tuple(int(h) for h in (horizons or ()))
+    sal_horizons = tuple(int(h) for h in (sal_horizons or ()))
     return dict(
         history=[],
         k_lags=int(k_lags),
-        horizons=tuple(int(h) for h in horizons),
-        ema_num={int(h): np.zeros(int(d_emb), dtype=np.float64) for h in horizons},
-        ema_den={int(h): 0.0 for h in horizons},
+        horizons=horizons,
+        ema_num={h: np.zeros(d_emb, dtype=np.float64) for h in horizons},
+        ema_den={h: 0.0 for h in horizons},
+        sal_horizons=sal_horizons,
+        sal_tau=float(sal_tau),
+        sal_num={h: np.zeros(d_emb, dtype=np.float64) for h in sal_horizons},
+        sal_den={h: 0.0 for h in sal_horizons},
     )
 
 
@@ -60,6 +90,8 @@ def step_symbolic_state(state, token, E, salience, eos=0):
     tok = int(token)
     k_lags = int(state['k_lags'])
     horizons = state['horizons']
+    sal_horizons = state.get('sal_horizons') or ()
+    sal_tau = float(state.get('sal_tau', 0.50))
     hist = list(state['history'])
     hist.append(tok)
     lags = np.full(k_lags, -1, dtype=np.int32)
@@ -71,8 +103,15 @@ def step_symbolic_state(state, token, E, salience, eos=0):
         (state['ema_num'][h].astype(np.float32) / max(np.float32(state['ema_den'][h]), floor))
         for h in horizons
     ]
+    for h in sal_horizons:
+        traces.append(
+            state['sal_num'][h].astype(np.float32) / max(np.float32(state['sal_den'][h]), floor)
+        )
     if tok == int(eos):
-        next_state = initial_trace_state(E.shape[1], horizons=horizons, k_lags=k_lags)
+        next_state = initial_trace_state(
+            E.shape[1], horizons=horizons, k_lags=k_lags,
+            sal_horizons=sal_horizons, sal_tau=sal_tau,
+        )
     else:
         g_t = float(salience[tok]) if salience is not None else 1.0
         w_e = (np.float32(g_t) * E[tok]).astype(np.float64)
@@ -82,32 +121,54 @@ def step_symbolic_state(state, token, E, salience, eos=0):
             alpha = 1.0 / float(h)
             ema_num[h] = (1.0 - alpha) * state['ema_num'][h] + alpha * w_e
             ema_den[h] = (1.0 - alpha) * state['ema_den'][h] + alpha * g_t
+        sal_num = {}
+        sal_den = {}
+        is_sal = (g_t >= sal_tau)
+        for h in sal_horizons:
+            if is_sal:
+                alpha = 1.0 / float(h)
+                sal_num[h] = (1.0 - alpha) * state['sal_num'][h] + alpha * w_e
+                sal_den[h] = (1.0 - alpha) * state['sal_den'][h] + alpha * g_t
+            else:
+                sal_num[h] = state['sal_num'][h].copy()
+                sal_den[h] = float(state['sal_den'][h])
         next_state = dict(
             history=hist[-k_lags:],
             k_lags=k_lags,
             horizons=horizons,
             ema_num=ema_num,
             ema_den=ema_den,
+            sal_horizons=sal_horizons,
+            sal_tau=sal_tau,
+            sal_num=sal_num,
+            sal_den=sal_den,
         )
     return lags, traces, next_state
 
 
 def extract_symbolic_block(tokens, E, salience, horizons=DEFAULT_TRACE_HORIZONS,
-                           k_lags=5, eos=0, state=None):
+                           k_lags=5, eos=0, state=None,
+                           sal_horizons=(), sal_tau=0.50):
     """Extract causal (lags, traces) for a sequence ``tokens`` resetting strictly after every ``eos``.
 
-    Returns ``(lags (T, k_lags) int32, traces [list of (T, d) float32], next_state)``.
+    Returns ``(lags (T, k_lags) int32, traces [list of (T, d) float32], next_state)`` where
+    ``traces`` concatenates ``[regular_traces..., salient_frozen_traces...]``.
     """
     ids = np.asarray(tokens, dtype=np.int64).reshape(-1)
     T = len(ids)
     d = int(E.shape[1])
-    horizons = tuple(int(h) for h in horizons)
+    horizons = tuple(int(h) for h in (horizons or ()))
+    sal_horizons = tuple(int(h) for h in (sal_horizons or ()))
+    n_total = len(horizons) + len(sal_horizons)
     if state is None:
-        state = initial_trace_state(d, horizons=horizons, k_lags=k_lags)
+        state = initial_trace_state(
+            d, horizons=horizons, k_lags=k_lags,
+            sal_horizons=sal_horizons, sal_tau=sal_tau,
+        )
     if T == 0:
         return (
             np.zeros((0, k_lags), dtype=np.int32),
-            [np.zeros((0, d), dtype=np.float32) for _ in horizons],
+            [np.zeros((0, d), dtype=np.float32) for _ in range(n_total)],
             state,
         )
 
@@ -132,26 +193,58 @@ def extract_symbolic_block(tokens, E, salience, horizons=DEFAULT_TRACE_HORIZONS,
             ema_num[h] = carry_n
             ema_den[h] = float(carry_d[0])
             tr_list.append((num / np.maximum(den, floor)).astype(np.float32))
+
+        sal_num = {}
+        sal_den = {}
+        if sal_horizons:
+            valid_s = (seg != int(eos)) & (gs >= float(sal_tau))
+            high_idx = np.flatnonzero(valid_s)
+            if len(high_idx):
+                w_eh = w_e[high_idx]
+                g_h = gs[high_idx][:, None]
+                idx_map = np.searchsorted(high_idx, np.arange(t_len), side='left')
+                for h in sal_horizons:
+                    num_e, carry_n = _trace_exclusive_f64(w_eh, h, st['sal_num'][h])
+                    den_e, carry_d = _trace_exclusive_f64(g_h, h, np.array([st['sal_den'][h]], dtype=np.float64))
+                    sal_num[h] = carry_n
+                    sal_den[h] = float(carry_d[0])
+                    num_all = np.vstack((num_e, carry_n.astype(np.float32).reshape(1, -1)))
+                    den_all = np.vstack((den_e, carry_d.astype(np.float32).reshape(1, -1)))
+                    tr_list.append((num_all / np.maximum(den_all, floor)).astype(np.float32)[idx_map])
+            else:
+                for h in sal_horizons:
+                    sal_num[h] = st['sal_num'][h].copy()
+                    sal_den[h] = float(st['sal_den'][h])
+                    vec = (sal_num[h].astype(np.float32) / max(np.float32(sal_den[h]), floor))
+                    tr_list.append(np.broadcast_to(vec[None, :], (t_len, d)).copy())
+
         nxt = dict(
             history=recent[-k_lags:].tolist(),
             k_lags=k_lags,
             horizons=horizons,
             ema_num=ema_num,
             ema_den=ema_den,
+            sal_horizons=sal_horizons,
+            sal_tau=float(sal_tau),
+            sal_num=sal_num,
+            sal_den=sal_den,
         )
         return lags, tr_list, nxt
 
     cuts = np.flatnonzero(ids == int(eos)) + 1
     if not len(cuts):
         return _segment(ids, state)
-    lag_parts, tr_parts = [], [[] for _ in horizons]
+    lag_parts, tr_parts = [], [[] for _ in range(n_total)]
     offset = 0
     for stop in cuts:
         lg, trs, state = _segment(ids[offset:stop], state)
         lag_parts.append(lg)
         for hi, arr in enumerate(trs):
             tr_parts[hi].append(arr)
-        state = initial_trace_state(d, horizons=horizons, k_lags=k_lags)
+        state = initial_trace_state(
+            d, horizons=horizons, k_lags=k_lags,
+            sal_horizons=sal_horizons, sal_tau=sal_tau,
+        )
         offset = int(stop)
     if offset < T:
         lg, trs, state = _segment(ids[offset:], state)
@@ -169,7 +262,7 @@ def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFA
     """Fast vectorized causal traces over CURRENT learned E for a chunk with ``doc_starts`` flags."""
     n = len(lags_col0)
     d = int(E.shape[1])
-    horizons = tuple(int(h) for h in horizons)
+    horizons = tuple(int(h) for h in (horizons or ()))
     if not n or not horizons:
         return [np.zeros((n, d), dtype=np.float32) for _ in horizons]
     outs = [np.zeros((n, d), dtype=np.float32) for _ in horizons]
@@ -197,6 +290,63 @@ def recompute_traces_from_lags(E, lags_col0, salience, doc_starts, horizons=DEFA
             den, _ = _trace_exclusive_f64(gs[:, None], h, zero_sc)
             outs[hi][a:b] = (num / np.maximum(den, floor)).astype(np.float32)
     return outs
+
+
+def recompute_salient_traces_from_lags(E, lags_col0, salience, doc_starts,
+                                       horizons=DEFAULT_SALIENT_HORIZONS, sal_tau=0.50,
+                                       eos=0, return_last_id=False):
+    """Fast vectorized salient-only frozen traces over live E.
+
+    Updates ONLY on content tokens with ``salience[w] >= sal_tau`` (and ``w != eos``);
+    freezes state across stopwords, punctuation, and filler. Optionally returns the
+    most recent salient token ID prior to each position for 1-step Jacobian gradient flow.
+    """
+    n = len(lags_col0)
+    d = int(E.shape[1])
+    horizons = tuple(int(h) for h in (horizons or ()))
+    last_ids = np.full(n, -1, dtype=np.int32) if return_last_id else None
+    if not n or not horizons:
+        outs = [np.zeros((n, d), dtype=np.float32) for _ in horizons]
+        return (outs, last_ids) if return_last_id else outs
+    outs = [np.zeros((n, d), dtype=np.float32) for _ in horizons]
+    starts = np.flatnonzero(doc_starts)
+    if not len(starts) or starts[0] != 0:
+        starts = np.r_[0, starts]
+    ends = np.r_[starts[1:], n]
+    floor = np.float32(1e-6)
+    zero_v = np.zeros(d, dtype=np.float64)
+    zero_s = np.zeros(1, dtype=np.float64)
+    tau = float(sal_tau)
+    eos_i = int(eos)
+    for a, b in zip(starts, ends):
+        a, b = int(a), int(b)
+        seg_len = b - a
+        if seg_len <= 1:
+            continue
+        seg = lags_col0[a:b]
+        valid = (seg >= 0) & (seg != eos_i)
+        seg_safe = np.where(valid, seg, 0)
+        gs = (salience[seg_safe] if salience is not None else np.ones(seg_len, dtype=np.float32)).astype(np.float32)
+        high_idx = np.flatnonzero(valid & (gs >= tau))
+        if not len(high_idx):
+            continue
+        toks_h = seg_safe[high_idx]
+        g_h = gs[high_idx][:, None]
+        wE_h = (g_h * E[toks_h]).astype(np.float32)
+        idx_map = np.searchsorted(high_idx, np.arange(seg_len), side='left')
+        if return_last_id:
+            has_prev = idx_map > 0
+            if has_prev.any():
+                last_ids[a:b][has_prev] = toks_h[idx_map[has_prev] - 1].astype(np.int32)
+        for hi, h in enumerate(horizons):
+            num_excl, carry_n = _trace_exclusive_f64(wE_h, h, zero_v)
+            den_excl, carry_d = _trace_exclusive_f64(g_h, h, zero_s)
+            num_all = np.vstack((num_excl, carry_n.astype(np.float32).reshape(1, -1)))
+            den_all = np.vstack((den_excl, carry_d.astype(np.float32).reshape(1, -1)))
+            vec_all = (num_all / np.maximum(den_all, floor)).astype(np.float32)
+            outs[hi][a:b] = vec_all[idx_map]
+    return (outs, last_ids) if return_last_id else outs
+
 
 
 class SparseAdam:
@@ -271,27 +421,46 @@ class DenseAdam:
 
 
 class ConceptExponentialFamily:
-    """Unified discriminative Concept-FiLM exponential-family operator (pure NumPy/SciPy)."""
+    """Unified discriminative SwiGLU Concept-FiLM exponential-family operator (pure NumPy/SciPy)."""
 
-    def __init__(self, vocab, d_emb, *, k_lags=0, horizons=(), d_num=0, k_concepts=0,
-                 concept_level=-1, h_dim=None, init_E=None, init_b=None, prior=None,
-                 salience=None, lr=4e-3, k_neg=384, seed=0):
+    def __init__(self, vocab, d_emb, *, k_lags=0, horizons=(), sal_horizons=(), sal_tau=0.50,
+                 use_swiglu=True, d_num=0, k_concepts=0, concept_level=-1, h_dim=None,
+                 init_E=None, init_b=None, prior=None, salience=None, lr=4e-3, k_neg=384,
+                 seed=0, eos=0):
         rng = np.random.default_rng(int(seed))
         self.vocab = int(vocab)
         self.d = int(d_emb)
+        self.eos = int(eos)
         self.k_lags = max(0, int(k_lags))
         self.horizons = tuple(int(h) for h in (horizons or ())) if self.k_lags > 0 else ()
-        self.n_traces = len(self.horizons)
+        self.sal_horizons = tuple(int(h) for h in (sal_horizons or ())) if self.k_lags > 0 else ()
+        self.sal_tau = float(sal_tau)
+        self.use_swiglu = bool(use_swiglu)
+        self.n_reg_traces = len(self.horizons)
+        self.n_sal_traces = len(self.sal_horizons)
+        self.n_traces = self.n_reg_traces + self.n_sal_traces
         self.d_num = max(0, int(d_num))
         self.k_concepts = max(0, int(k_concepts))
         self.concept_level = int(concept_level) if self.k_concepts > 0 else -1
         self.D_u = (self.k_lags + self.n_traces) * self.d + self.d_num
         if h_dim is None:
-            h_dim = int(min(256, max(64, 2 * self.d)))
+            if self.use_swiglu and self.vocab > 512:
+                h_dim = int(min(384, max(64, 3 * self.d)))
+            elif self.d_num > 0 and self.k_lags > 0:
+                h_dim = int(min(256, max(128, 2 * self.d)))
+            else:
+                h_dim = int(min(256, max(64, 2 * self.d)))
         self.H = int(h_dim)
         self.k_neg = int(min(max(64, int(k_neg)), max(self.vocab - 1, 1)))
         self.use_sampled = self.vocab > 512
-        self.num_scale = np.float32(1.0 / np.sqrt(max(self.d_num, 1))) if self.d_num else np.float32(1.0)
+        if self.d_num > 0 and self.k_lags > 0:
+            # Energy-matched scaling so multi-concept bank + delta binding have O(1) parity with lags/traces.
+            sym_blocks = max(self.k_lags + self.n_traces, 1)
+            self.num_scale = np.float32(min(1.0, np.sqrt(float(sym_blocks) / float(self.d_num))))
+        elif self.d_num > 0:
+            self.num_scale = np.float32(1.0 / np.sqrt(max(self.d_num, 1)))
+        else:
+            self.num_scale = np.float32(1.0)
         self.salience = None if salience is None else np.asarray(salience, dtype=np.float32)
 
         if init_E is not None:
@@ -315,6 +484,12 @@ class ConceptExponentialFamily:
         self.W_lin = np.zeros((self.D_u, self.d), dtype=np.float32)
         self.W1 = (rng.standard_normal((self.D_u, self.H)) * np.sqrt(2.0 / max(self.D_u, 1))).astype(np.float32)
         self.b1 = np.zeros(self.H, dtype=np.float32)
+        if self.use_swiglu:
+            self.Wv = (rng.standard_normal((self.D_u, self.H)) * np.sqrt(1.0 / max(self.D_u, 1))).astype(np.float32)
+            self.bv = np.zeros(self.H, dtype=np.float32)
+        else:
+            self.Wv = None
+            self.bv = None
         self.W2 = (rng.standard_normal((self.H, self.d)) * np.sqrt(1.0 / max(self.H, 1))).astype(np.float32)
         self.gamma = np.full(self.d, 2.0, dtype=np.float32)
 
@@ -328,6 +503,8 @@ class ConceptExponentialFamily:
         self.opt_Wlin = DenseAdam(self.W_lin.shape, lr=lr, wd=1e-4)
         self.opt_W1 = DenseAdam(self.W1.shape, lr=lr, wd=1e-4)
         self.opt_b1 = DenseAdam(self.b1.shape, lr=lr, wd=0.0)
+        self.opt_Wv = DenseAdam(self.Wv.shape, lr=lr, wd=1e-4) if self.use_swiglu else None
+        self.opt_bv = DenseAdam(self.bv.shape, lr=lr, wd=0.0) if self.use_swiglu else None
         self.opt_W2 = DenseAdam(self.W2.shape, lr=lr, wd=1e-4)
         self.opt_g = DenseAdam(self.gamma.shape, lr=lr, wd=0.0)
         self.opt_G = DenseAdam(self.G.shape, lr=lr * 0.5, wd=1e-4) if self.k_concepts else None
@@ -388,7 +565,13 @@ class ConceptExponentialFamily:
     def _forward_u(self, u, q_concept=None):
         h_pre = u @ self.W1 + self.b1
         sig = 1.0 / (1.0 + np.exp(-np.clip(h_pre, -20.0, 20.0)))
-        h = h_pre * sig
+        s1 = h_pre * sig
+        if self.use_swiglu and self.Wv is not None:
+            zv = u @ self.Wv + self.bv
+            h = s1 * zv
+        else:
+            zv = None
+            h = s1
         use_q = (q_concept is not None and self.k_concepts > 0
                  and self.G is not None and q_concept.shape[1] == self.k_concepts)
         if use_q:
@@ -403,13 +586,14 @@ class ConceptExponentialFamily:
         rms_inv = 1.0 / np.sqrt(np.mean(raw * raw, axis=1, keepdims=True) + np.float32(1e-5))
         normed = raw * rms_inv
         theta = normed * self.gamma[None, :]
-        return theta, (h_pre, sig, h, h_mod, g_row, q32, rms_inv, normed)
+        return theta, (h_pre, sig, s1, zv, h, h_mod, g_row, q32, rms_inv, normed)
 
     def lr_scale(self):
         """Smooth decay that stays responsive on 45M+ token streams while annealing late-stage variance."""
         return float(max(0.15, 1.0 / np.sqrt(1.0 + self.rows_seen / 2_000_000.0)))
 
-    def step_batch(self, y, *, lags=None, traces=None, x_num=None, q_concept=None, lr_scale=None):
+    def step_batch(self, y, *, lags=None, traces=None, x_num=None, q_concept=None,
+                   last_salient=None, lr_scale=None):
         """One exact or unbiased importance-sampled MLE step in float32 BLAS + CSR SpMM."""
         y_b = np.asarray(y, dtype=np.int32)
         n = len(y_b)
@@ -418,8 +602,11 @@ class ConceptExponentialFamily:
         d = self.d
         scale = self.lr_scale() if lr_scale is None else float(lr_scale)
         u = self._assemble_u(lags=lags, traces=traces, x_num=x_num)
-        theta, (h_pre, sig, h, h_mod, g_row, q32, rms_inv, normed) = self._forward_u(u, q_concept=q_concept)
+        theta, (h_pre, sig, s1, zv, h, h_mod, g_row, q32, rms_inv, normed) = self._forward_u(u, q_concept=q_concept)
         inv_n = np.float32(1.0 / n)
+
+        sal0_off = (self.k_lags + self.n_reg_traces) * d if (self.n_sal_traces > 0 and last_salient is not None) else -1
+        sal0_jac = np.float32(1.0 / float(self.sal_horizons[0])) if sal0_off >= 0 else np.float32(0.0)
 
         if not self.use_sampled:
             # Exact full-vocabulary softmax (all tabular datasets & small vocabularies V <= 512)
@@ -450,11 +637,22 @@ class ConceptExponentialFamily:
             else:
                 dBc = dG = None
                 gh = gh_mod
-            gh_pre = gh * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
+            if zv is not None:
+                gzv = gh * s1
+                gs1 = gh * zv
+                dWv = u.T @ gzv
+                dbv = gzv.sum(axis=0)
+            else:
+                gzv = dWv = dbv = None
+                gs1 = gh
+            gh_pre = gs1 * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
             dW1 = u.T @ gh_pre
             db1 = gh_pre.sum(axis=0)
             if self.k_lags > 0 and lags is not None:
-                g_u = g_raw @ self.W_lin.T + gh_pre @ self.W1.T
+                need_w = (sal0_off + d) if sal0_off >= 0 else (self.k_lags * d)
+                g_u = g_raw @ self.W_lin[:need_w].T + gh_pre @ self.W1[:need_w].T
+                if gzv is not None:
+                    g_u += gzv @ self.Wv[:need_w].T
                 for lag in range(self.k_lags):
                     col = lags[:, lag]
                     valid = col >= 0
@@ -465,6 +663,16 @@ class ConceptExponentialFamily:
                             shape=(self.vocab, len(ids_v)),
                         )
                         dE_full += inc @ g_u[valid, lag * d:(lag + 1) * d]
+                if sal0_off >= 0:
+                    valid_s = last_salient >= 0
+                    if valid_s.any():
+                        ids_s = last_salient[valid_s]
+                        inc_s = sparse.csr_matrix(
+                            (np.full(len(ids_s), sal0_jac, dtype=np.float32),
+                             (ids_s, np.arange(len(ids_s), dtype=np.int32))),
+                            shape=(self.vocab, len(ids_s)),
+                        )
+                        dE_full += inc_s @ g_u[valid_s, sal0_off:sal0_off + d]
             self.opt_E.update(self.E, all_v, dE_full, scale)
             self.opt_b.update(self.b, all_v, db_full, scale)
         else:
@@ -498,7 +706,15 @@ class ConceptExponentialFamily:
             else:
                 dBc = dG = None
                 gh = gh_mod
-            gh_pre = gh * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
+            if zv is not None:
+                gzv = gh * s1
+                gs1 = gh * zv
+                dWv = u.T @ gzv
+                dbv = gzv.sum(axis=0)
+            else:
+                gzv = dWv = dbv = None
+                gs1 = gh
+            gh_pre = gs1 * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
             dW1 = u.T @ gh_pre
             db1 = gh_pre.sum(axis=0)
 
@@ -508,12 +724,24 @@ class ConceptExponentialFamily:
             if self.k_lags > 0 and lags is not None:
                 lag_w = self.k_lags * d
                 g_u = g_raw @ self.W_lin[:lag_w].T + gh_pre @ self.W1[:lag_w].T
+                if gzv is not None:
+                    g_u += gzv @ self.Wv[:lag_w].T
                 for lag in range(self.k_lags):
                     col = lags[:, lag]
                     valid = col >= 0
                     if valid.any():
                         id_parts.append(col[valid])
                         gE_parts.append(g_u[valid, lag * d:(lag + 1) * d])
+                if sal0_off >= 0:
+                    valid_s = last_salient >= 0
+                    if valid_s.any():
+                        sl_s = slice(sal0_off, sal0_off + d)
+                        g_sal = (g_raw[valid_s] @ self.W_lin[sl_s].T
+                                 + gh_pre[valid_s] @ self.W1[sl_s].T)
+                        if gzv is not None:
+                            g_sal += gzv[valid_s] @ self.Wv[sl_s].T
+                        id_parts.append(last_salient[valid_s])
+                        gE_parts.append(sal0_jac * g_sal)
             all_ids = np.concatenate(id_parts)
             u_ids, inv = np.unique(all_ids, return_inverse=True)
             g_cat = np.vstack(gE_parts)
@@ -536,6 +764,9 @@ class ConceptExponentialFamily:
         self.opt_Wlin.update(self.W_lin, dW_lin, scale)
         self.opt_W1.update(self.W1, dW1, scale)
         self.opt_b1.update(self.b1, db1, scale)
+        if dWv is not None and self.opt_Wv is not None:
+            self.opt_Wv.update(self.Wv, dWv, scale)
+            self.opt_bv.update(self.bv, dbv, scale)
         self.opt_W2.update(self.W2, dW2, scale)
         self.opt_g.update(self.gamma, d_gamma, scale)
         if q32 is not None and dG is not None:
@@ -554,11 +785,21 @@ class ConceptExponentialFamily:
         if self.rows_seen < 65_536 or (self.rows_seen % 500_000 < n):
             self.refresh_proposal()
         for _ in range(max(1, int(epochs))):
-            traces = (
-                recompute_traces_from_lags(self.E, lags[:, 0], self.salience, doc_starts, self.horizons)
-                if (self.k_lags > 0 and self.n_traces > 0 and lags is not None and doc_starts is not None)
-                else None
-            )
+            traces = None
+            last_sal = None
+            if self.k_lags > 0 and self.n_traces > 0 and lags is not None and doc_starts is not None:
+                traces = []
+                if self.n_reg_traces > 0:
+                    traces.extend(recompute_traces_from_lags(
+                        self.E, lags[:, 0], self.salience, doc_starts, self.horizons,
+                    ))
+                if self.n_sal_traces > 0:
+                    sal_tr, last_sal = recompute_salient_traces_from_lags(
+                        self.E, lags[:, 0], self.salience, doc_starts,
+                        horizons=self.sal_horizons, sal_tau=self.sal_tau,
+                        eos=self.eos, return_last_id=True,
+                    )
+                    traces.extend(sal_tr)
             perm = self.rng.permutation(n)
             bs = max(32, min(int(batch_size), n))
             for i in range(0, n, bs):
@@ -569,6 +810,7 @@ class ConceptExponentialFamily:
                     traces=None if traces is None else [t[idx] for t in traces],
                     x_num=None if x_num is None else x_num[idx],
                     q_concept=None if q_concept is None else q_concept[idx],
+                    last_salient=None if last_sal is None else last_sal[idx],
                 )
 
     def export_reading(self, s_prior=1.0, s_graph=1.0, s_disc=0.0, concept_level=-1):
@@ -576,8 +818,12 @@ class ConceptExponentialFamily:
         return dict(
             vocab=int(self.vocab),
             d=int(self.d),
+            eos=int(self.eos),
             k_lags=int(self.k_lags),
             horizons=tuple(int(h) for h in self.horizons),
+            sal_horizons=tuple(int(h) for h in self.sal_horizons),
+            sal_tau=float(self.sal_tau),
+            use_swiglu=bool(self.use_swiglu),
             d_num=int(self.d_num),
             k_concepts=int(self.k_concepts),
             concept_level=int(concept_level),
@@ -588,6 +834,8 @@ class ConceptExponentialFamily:
             W_lin=np.array(self.W_lin, dtype=np.float32, copy=True),
             W1=np.array(self.W1, dtype=np.float32, copy=True),
             b1=np.array(self.b1, dtype=np.float32, copy=True),
+            Wv=None if self.Wv is None else np.array(self.Wv, dtype=np.float32, copy=True),
+            bv=None if self.bv is None else np.array(self.bv, dtype=np.float32, copy=True),
             W2=np.array(self.W2, dtype=np.float32, copy=True),
             gamma=np.array(self.gamma, dtype=np.float32, copy=True),
             G=None if self.G is None else np.array(self.G, dtype=np.float32, copy=True),
@@ -603,7 +851,7 @@ def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None
     E = reading['E']
     d = int(reading['d'])
     k_lags = int(reading['k_lags'])
-    n_traces = len(reading.get('horizons') or ())
+    n_traces = len(reading.get('horizons') or ()) + len(reading.get('sal_horizons') or ())
     d_num = int(reading.get('d_num', 0))
     D_u = (k_lags + n_traces) * d + d_num
     n = len(lags) if lags is not None else len(x_num)
@@ -628,6 +876,10 @@ def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None
     h_pre = u @ reading['W1'] + reading['b1']
     sig = 1.0 / (1.0 + np.exp(-np.clip(h_pre, -20.0, 20.0)))
     h = h_pre * sig
+    Wv = reading.get('Wv')
+    bv = reading.get('bv')
+    if Wv is not None and bv is not None:
+        h = h * (u @ Wv + bv)
     G = reading.get('G')
     Bc = reading.get('B_concept')
     if q_concept is not None and G is not None and q_concept.shape[1] == G.shape[0]:
@@ -638,6 +890,7 @@ def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None
         raw = u @ reading['W_lin'] + h @ reading['W2']
     rms_inv = 1.0 / np.sqrt(np.mean(raw * raw, axis=1, keepdims=True) + np.float32(1e-5))
     return (raw * rms_inv) * reading['gamma'][None, :]
+
 
 
 def calibrate_fusion(base_log_fn, theta_disc, E, b_disc, y, prior, tolerance=1.0,
@@ -823,3 +1076,52 @@ def calibrate_fusion(base_log_fn, theta_disc, E, b_disc, y, prior, tolerance=1.0
     if mean_gain <= float(tolerance) * se + optimism:
         return None
     return (float(best_s[0]), float(best_s[1]), float(best_s[2])), best_nll, base_nll
+
+
+class RoleMetric:
+    """Compare context and outcome coordinates in the same categorical basis.
+
+    Factor a regularized second moment once per frozen reading. Cache only
+    O(d^2 + V) values. Project the small query, never a vocabulary square.
+    """
+
+    def __init__(self, basis, prior):
+        n, d = basis.shape
+        self.centre = (np.asarray(prior, np.float64).ravel() @ basis).astype(np.float32)
+        gram = np.zeros((d, d))
+        for a in range(0, n, 4096):
+            block = basis[a:a + 4096].astype(np.float64)
+            gram += block.T @ block
+        self.transform = np.linalg.inv(np.linalg.cholesky(gram / n + 1e-6 * np.eye(d))).T.astype(np.float32)
+        self.inverse_norm = np.empty(n, np.float32)
+        for a in range(0, n, 4096):
+            z = (basis[a:a + 4096] - self.centre) @ self.transform
+            self.inverse_norm[a:a + len(z)] = 1. / np.maximum(np.linalg.norm(z, axis=1), 1e-6)
+
+    def project(self, traces):
+        rows = np.stack(traces, axis=1)
+        z = (rows - self.centre) @ self.transform
+        z /= np.maximum(np.linalg.norm(z, axis=-1, keepdims=True), 1e-6)
+        z[~np.any(rows, axis=-1)] = 0.
+        return z @ self.transform.T
+
+    def features(self, query, basis, cols):
+        n, k, d = query.shape
+        dots = query.reshape(n * k, d) @ (basis[cols] - self.centre).T
+        dots *= self.inverse_norm[cols]
+        np.clip(dots, 0., 1., out=dots)
+        np.square(dots, out=dots)
+        dots *= np.float32(np.sqrt(d))
+        return dots.reshape(n, k, -1).transpose(0, 2, 1)
+
+
+def role_query(reading, prior, context):
+    metric = reading.get('_role_metric')
+    if metric is None:
+        metric = reading['_role_metric'] = RoleMetric(reading['E'], prior)
+    return metric.project(context['traces'])
+
+
+def role_score(reading, query, cols):
+    f = reading['_role_metric'].features(query, reading['E'], cols)
+    return np.einsum('ijk,k->ij', f, np.asarray(reading['role_weights'], np.float32))

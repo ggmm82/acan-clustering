@@ -436,8 +436,14 @@ class StructureProgressTest(unittest.TestCase):
             budget_bytes=1400 * 1024 ** 2, memory_peak_bytes=980 * 1024 ** 2,
             reading=dict(profile='concept-pairs-v1', vocabulary=32000),
             concepts_per_level=[4, 10, 23, 56, 81, 117, 170, 246, 357],
-            network=dict(layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580,
-                         cond_concepts=357, disc_concepts=23, disc_level=2),
+            network=dict(
+                layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580,
+                cond_concepts=357, disc_concepts=23, disc_level=2,
+                use_swiglu=True, sal_horizons=[4, 16],
+                bank_slots=16, bank_width=64, relation_width=32,
+                bank_examples=[dict(slot=1, members=4, dim=3, words=['rosso', 'blu', 'verde', 'nero'])],
+                checkpoint_format='acan-unified-tabular-concept-model/v10',
+            ),
             structure=dict(phase='learn', done=1_000_000, piece=2_000_000, learned=1_000_000,
                            speed=8500.0, live_nll=5.42, cond_concepts=357, disc_concepts=23, disc_level=2,
                            label='lettura e statistiche'),
@@ -454,6 +460,12 @@ class StructureProgressTest(unittest.TestCase):
         self.assertIn('ACAN 14.1', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
         self.assertIn('23 concetti (livello 3)', fp_html)
+        self.assertIn('SwiGLU', fp_html)
+        self.assertIn('tracce salienti congelate (4, 16)', fp_html)
+        self.assertIn('16 slot coesivi (64 col.)', fp_html)
+        self.assertIn('32 col. ortogonali (lettura congelata)', fp_html)
+        self.assertIn('rosso, blu, verde, nero', fp_html)
+        self.assertIn('v10 (safetensors puro)', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
         self.assertNotIn('predecessori discreti', fp_html)
