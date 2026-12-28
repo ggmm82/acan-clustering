@@ -118,9 +118,9 @@ In «la bici rossa supera la bici blu» e «la bici blu supera la bici rossa» i
 
 Il primo attributo composto deriva da due simboli adiacenti. Per ciascuno servono sia le appartenenze $T_v$ sia il residuo $R_v$. Due termini che svolgono lo stesso ruolo possono differire proprio nel residuo. Partendo da $b^{(0)}_j=z_{w_j}$, costruiamo una tabella di coppie ordinate disgiunte per ogni scala $\ell$.
 
-$$a^{(\ell)}_j=[b^{(\ell-1)}_{2j},b^{(\ell-1)}_{2j+1}],\qquad
- b^{(\ell)}_{jk}=\frac{M_{\ell k}\,p(a^{(\ell)}_j\mid k)}
- {\sum_h M_{\ell h}\,p(a^{(\ell)}_j\mid h)}.$$
+$$a^{(\ell)}_j=[b^{(\ell-1)}_{2j},b^{(\ell-1)}_{2j+1}]$$
+
+$$b^{(\ell)}_{jk}=\frac{M_{\ell k}\,p(a^{(\ell)}_j\mid k)}{\sum_h M_{\ell h}\,p(a^{(\ell)}_j\mid h)}.$$
 
 Ogni tabella usa la stessa scoperta tabulare senza bersagli, con il criterio di coppia e il giudizio sulle righe escluse. Usiamo le appartenenze del livello generale. Ogni blocco di quattro simboli combina quindi i due vettori appresi per le sue due metà. Invertendo le metà cambia l'ingresso. Il modello può comunque giudicarle equivalenti.
 
