@@ -1630,18 +1630,22 @@ class ConceptModel:
             return sym_ctx
         k_lags = int(disc_reading.get('k_lags', 0))
         horizons = tuple(disc_reading.get('horizons') or ())
-        if k_lags <= 0 or not horizons:
+        sal_horizons = tuple(disc_reading.get('sal_horizons') or ())
+        sal_tau = float(disc_reading.get('sal_tau', 0.50))
+        n_total = len(horizons) + len(sal_horizons)
+        if k_lags <= 0 or n_total <= 0:
             return sym_ctx
-        if sym_ctx.get('traces') is not None and len(sym_ctx['traces']) == len(horizons):
+        if sym_ctx.get('traces') is not None and len(sym_ctx['traces']) == n_total:
             return sym_ctx
         E_cur = disc_reading['E']
+        eos_id = int(sym_ctx.get('eos', disc_reading.get('eos', 0)))
         if sym_ctx.get('source_docs') is not None:
             sal = sym_ctx.get('salience')
-            eos_id = int(sym_ctx.get('eos', 0))
-            tr_parts = [[] for _ in horizons]
+            tr_parts = [[] for _ in range(n_total)]
             for doc_ids, pos_idx in sym_ctx['source_docs']:
                 _, tr_doc, _ = discriminative.extract_symbolic_block(
                     doc_ids, E_cur, sal, horizons=horizons, k_lags=k_lags, eos=eos_id,
+                    sal_horizons=sal_horizons, sal_tau=sal_tau,
                 )
                 for hi, arr in enumerate(tr_doc):
                     tr_parts[hi].append(arr[pos_idx])
@@ -1655,9 +1659,16 @@ class ConceptModel:
                 doc_starts = np.zeros(len(lags), dtype=bool)
                 if len(doc_starts):
                     doc_starts[0] = True
-            traces = discriminative.recompute_traces_from_lags(
-                E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts, horizons=horizons,
-            )
+            traces = []
+            if horizons:
+                traces.extend(discriminative.recompute_traces_from_lags(
+                    E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts, horizons=horizons,
+                ))
+            if sal_horizons:
+                traces.extend(discriminative.recompute_salient_traces_from_lags(
+                    E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts,
+                    horizons=sal_horizons, sal_tau=sal_tau, eos=eos_id,
+                ))
         out = dict(sym_ctx)
         out['traces'] = traces
         return out
@@ -2937,6 +2948,25 @@ class ConceptModel:
                     b_cond = w0_cond = None
                     if s_xx0.shape[0] > w0.shape[1] and w0.shape[1] >= 16:
                         u_w, _, _ = np.linalg.svd(w0, full_matrices=False)
+                        if isinstance(numeric_tail, (int, np.integer)) and 0 < int(numeric_tail) < s_xx0.shape[0]:
+                            d_all = s_xx0.shape[0]
+                            tail_start = d_all - int(numeric_tail)
+                            k_cap = 32 if w0.shape[1] >= 64 else 64
+                            k_t = min(int(numeric_tail), k_cap, max(d_all - u_w.shape[1] - 1, 0))
+                            if k_t > 0:
+                                s_tail = s_xx0[tail_start:, tail_start:] / max(g_n, 1)
+                                s_tail = 0.5 * (s_tail + s_tail.T)
+                                ev_t, ec_t = np.linalg.eigh(s_tail)
+                                ord_t = np.argsort(ev_t)[::-1]
+                                keep_t = [idx for idx in ord_t[:k_t] if ev_t[idx] > 1e-6]
+                                if keep_t:
+                                    u_tail = np.zeros((d_all, len(keep_t)), dtype=np.float64)
+                                    u_tail[tail_start:, :] = ec_t[:, keep_t]
+                                    u_tail = u_tail - u_w @ (u_w.T @ u_tail)
+                                    q_t, r_t = np.linalg.qr(u_tail, mode='reduced')
+                                    good = np.abs(np.diag(r_t)) > 1e-5
+                                    if good.any():
+                                        u_w = np.hstack((u_w, q_t[:, good]))
                         b_cond = u_w.astype(np.float32)
                         w0_cond = (u_w.T @ w0).astype(np.float64)
                     self.projection = dict(W=w_proj.astype(np.float64), mean=z_mean.astype(np.float64),
@@ -2952,7 +2982,7 @@ class ConceptModel:
                         y_emb_samp = basis_arr[y_samp].astype(np.float32, copy=False)
                         self.perspectives = perspectives.discover(
                             x_samp, y_emb_samp, self.projection,
-                            max_extra=2, r_view=32,
+                            max_extra=4, r_view=32,
                             k_leaf=self._perspective_max_concepts(),
                             seed=self.seed,
                         )
@@ -3062,10 +3092,15 @@ class ConceptModel:
                 d_emb = int(basis_arr.shape[1])
                 horizons = discriminative.DEFAULT_TRACE_HORIZONS if base_sym.get('doc_starts') is not None else ()
                 sal_arr = salience if salience is not None else base_sym.get('salience')
+                sal_horizons = discriminative.DEFAULT_SALIENT_HORIZONS if horizons else ()
+                sal_tau = discriminative.salience_threshold(sal_arr, prior=pr) if sal_horizons else 0.50
+                eos_id = int(base_sym.get('eos', 0))
                 disc = discriminative.ConceptExponentialFamily(
-                    categories, d_emb, k_lags=k_lags, horizons=horizons, d_num=numeric_tail, k_concepts=k_c,
+                    categories, d_emb, k_lags=k_lags, horizons=horizons,
+                    sal_horizons=sal_horizons, sal_tau=sal_tau, use_swiglu=True,
+                    d_num=numeric_tail, k_concepts=k_c,
                     init_E=basis_arr, init_b=init_b, prior=pr, salience=sal_arr,
-                    lr=4e-3, k_neg=384, seed=self.seed,
+                    lr=4e-3, k_neg=384, seed=self.seed, eos=eos_id,
                 )
             elif (base_sym is None and not getattr(self.encoder, 'categorical', None)
                   and base_data[0].shape[1] >= 2 and categories <= 256 and cond_basis is not None
@@ -3073,7 +3108,8 @@ class ConceptModel:
                 d_num = int(base_data[0].shape[1])
                 d_emb = int(cond_basis.shape[1])
                 disc = discriminative.ConceptExponentialFamily(
-                    categories, d_emb, k_lags=0, horizons=(), d_num=d_num, k_concepts=k_c,
+                    categories, d_emb, k_lags=0, horizons=(), use_swiglu=True,
+                    d_num=d_num, k_concepts=k_c,
                     h_dim=min(128, max(32, 4 * d_num)),
                     init_E=cond_basis, init_b=init_b, prior=pr, lr=5e-3, seed=self.seed,
                 )
@@ -3106,14 +3142,15 @@ class ConceptModel:
             q_c = self._disc_concept_weights(dk, c_lvl, rdata=rk_proj) if (disc.k_concepts > 0 and c_lvl >= 0) else None
             if q_c is not None and q_c.shape[1] != disc.k_concepts:
                 q_c = None
+            small_exact = (not disc.use_sampled) and (disc.rows_seen < 250_000)
             disc.step_chunk(
                 yk,
                 lags=None if (sk is None or disc.k_lags == 0) else sk.get('lags'),
                 doc_starts=None if (sk is None or disc.k_lags == 0) else sk.get('doc_starts'),
                 x_num=dk[0][:, -disc.d_num:] if disc.d_num > 0 else None,
                 q_concept=q_c,
-                batch_size=512,
-                epochs=1,
+                batch_size=128 if small_exact else 512,
+                epochs=6 if small_exact else 1,
             )
 
         def learn_rows(base_rows, base_outcome, base_sym=None):
@@ -4429,7 +4466,8 @@ class ConceptModel:
             sym_clean = dict(sym_base)
             sym_clean.pop('traces', None)
             sym_base = self._materialize_sym_traces(
-                dict(E=disc_cur.E, k_lags=disc_cur.k_lags, horizons=disc_cur.horizons),
+                dict(E=disc_cur.E, k_lags=disc_cur.k_lags, horizons=disc_cur.horizons,
+                     sal_horizons=disc_cur.sal_horizons, sal_tau=disc_cur.sal_tau, eos=disc_cur.eos),
                 sym_clean,
             )
             sym_base['_traces_e_id'] = (id(disc_cur.E), int(disc_cur.rows_seen))
@@ -4964,7 +5002,7 @@ class ConceptModel:
             return
         depth = 1 + len(head.get('shallow', ()))
         disc = head.get('discriminative')
-        horizons = len(disc.get('horizons') or ()) if (
+        horizons = (len(disc.get('horizons') or ()) + len(disc.get('sal_horizons') or ())) if (
             disc and disc.get('k_lags') and all(s is not None for s in symbols)) else 0
         size = depth + horizons
         total = sum(len(y) for _, y, _ in held)

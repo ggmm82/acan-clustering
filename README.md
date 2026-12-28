@@ -71,98 +71,121 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
 
 Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) la valutazione riportata è **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
 
-### Dal testo al prossimo simbolo
+### Dal testo al prossimo simbolo (banca multi-concetto ortogonale e associazioni congelate)
 
-Nei nuovi addestramenti il codec legge tutto il testo di apprendimento
-prima di fissare le coordinate. Conta ogni simbolo e campiona le posizioni
-lungo il corpus, conservando almeno un esempio per ogni simbolo osservato.
-La devianza misura quanto le associazioni superano quelle
-attese sotto indipendenza. La SVD ne ricava coordinate compatte.
-`ConceptModel` raggruppa questi profili senza bersagli. Per ogni simbolo
-il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
-parte del profilo che la media dei gruppi non spiega.
+Nei nuovi addestramenti il codec legge il testo di apprendimento per fissare le
+coordinate semantiche: conta ogni simbolo, campiona le posizioni lungo il corpus
+conservando almeno un esempio per ogni simbolo osservato e applica la SVD sulla
+devianza rispetto all'indipendenza.
 
-Le coppie ordinate di simboli e poi di concetti formano blocchi di ampiezza
-crescente. Le scale che migliorano il logaritmo della probabilità del
-simbolo successivo nel confronto sul campione entrano nella tabella.
-Per i gruppi in cui distinguere i membri è utile, una statistica a
-dimensione fissa descrive le relazioni ordinate. Per esempio, scambiare
-due colori fra due persone lascia invariate le frequenze ma può
-cambiare le associazioni nella riga.
-
-Per prevedere una classe o un token, il lettore condiviso misura quanto
-ogni concetto cambia le probabilità rispetto ai suoi genitori.
-Se la riga contiene anche medie nello stesso spazio dei possibili esiti,
-il lettore confronta la direzione di ciascun candidato con quella delle
-medie. Nel testo le medie descrivono il contesto a due velocità diverse.
-La calibrazione incrociata decide se usare gli scarti dei livelli, le
-direzioni del contesto, entrambi o nessuno dei due. La scoperta senza
-bersagli conserva il criterio CP.
+1. **Scoperta autonoma coesiva multi-livello (`cohesive_concept_partition`):**
+   sui profili distribuzionali doppi isotropi $[\hat{e}_x(w), \tfrac{1}{2}\hat{e}_y(w)]$
+   (campionati in modo bilanciato per tipi, senza saturare i concetti con parole
+   funzionali), lo stesso `ConceptModel` scopre la gerarchia CP fino a 64 concetti;
+   un taglio coesivo dall'alto verso il basso isola autonomamente le dimensioni
+   semantiche (senza alcuna ontologia predefinita) e scarta i termini isolati o
+   di raccordo.
+2. **Banca multi-concetto ortogonale a decadimento incrociato nullo (`ConceptBank`):**
+   ciascun concetto coesivo dispone di uno slot dedicato con coordinate interne
+   ortogonali (simplesso centrato di Helmert per concetti compatti, SVD troncata
+   per gruppi estesi). A ogni token si aggiorna **solo** lo slot del concetto
+   vincente: tutti gli altri concetti estratti dal contesto (argomento, tono,
+   luogo, persona, colore, ecc.) restano intatti senza decadimento incrociato
+   anche attraverso centinaia di migliaia di token di riempimento.
+3. **Associazioni relazionali a coordinate ortogonali doppie e lettura congelata:**
+   la matrice del secondo momento ordinato $B_t = B_{t-1} + h_{t-1} v_t^\top$
+   usa le stesse coordinate ortogonali intra-concetto come chiavi e valori anche
+   su vocabolari estesi ($V = 32.000$), evitando il collasso distribuzionale fra
+   sinonimi; il vettore richiamato $a_t$ si aggiorna solo su contrasti attivi con
+   richiamo non nullo e resta congelato su punteggiatura, connettivi e testo di
+   riempimento.
+4. **Composizione bilineare SwiGLU Concept-FiLM e tracce salienti congelate:**
+   l'operatore discriminativo unificato (`v10`, retrocompatibile con `v4`–`v9`)
+   combina un blocco moltiplicativo bilineare SwiGLU modulato dai concetti del
+   grafo (per comporre più dimensioni simultanee come argomento $\times$ tono)
+   con due **tracce salienti congelate** $(4, 16)$ affiancate alle tracce regolari
+   $(12, 64)$, mentre la base condizionale $B$ preserva esplicitamente la coda di
+   memoria (`[relazione, banca]`). La metrica di compatibilità del §4.4 si calibra
+   congiuntamente su tutte e quattro le scale.
 
 La [guida al modello](acan/MODEL.md) descrive apprendimento, limiti
 della compressione e inferenza. Per provare la nuova codifica serve un
 addestramento da zero. Le riprese mantengono le coordinate del checkpoint.
 Le tabelle prive di ordine conservano i propri attributi.
 
-### Verifica delle relazioni e della NLL
+### Verifica dei concetti simultanei, delle relazioni e del contesto lungo
 
-Il controllo sintetico scambia i colori fra due persone, mantenendo
-invariata la domanda. Le coppie di persone di test sono escluse dal
-training. Ogni domanda ha una risposta di un simbolo. Con il seme 42
-il modello ha dato 192 risposte corrette su 192 anche invertendo le
-frasi. Sullo stesso test il ramo principale (`e3df18d`) risponde
-correttamente a 48 domande su 192. La grammatica è fissa e il
-vocabolario comprende 29 simboli.
+1. **Relazioni entità–attributo (`benchmarks/role_binding.py`, seme 42):**
+   scambia i colori fra due persone mantenendo identiche frequenze e domanda, su
+   coppie di persone escluse dal training (vocabolario di 29 simboli):
+   - ordine originale: **192/192 (100,0%)**, `NLL = 0,1060`, `swap_gain = +3,763 nat`;
+   - ordine invertito: **192/192 (100,0%)**, `NLL = 0,1213`, `swap_gain = +3,609 nat`
+   (sul ramo principale `e3df18d`: 48/192).
+2. **Estrazione simultanea di più concetti e composizione (`benchmarks/multi_concept_context.py`, seme 42, $V = 108$, nessuna ontologia fornita):**
+   ogni documento contiene 5 concetti ortogonali in ordine mescolato (argomento,
+   tono, luogo, 2 persone e 2 colori) separati da frasi di riempimento; si
+   valutano 120 domande controfattuali su composizione moltiplicativa
+   (argomento $\times$ tono $\to$ 12 esiti), recupero di luogo e legame
+   persona $\to$ colore:
 
-Una prova separata usa le città di 20 persone e domande riformulate
-in italiano e inglese. Aggiunge simboli fra la domanda e la fine
-del turno. Elaborare un prefisso molto lungo non garantisce di
-recuperare il fatto richiesto. Le medie esponenziali della nuova
-lettura attenuano gradualmente le osservazioni più lontane.
+| Configurazione | Composizione (`topic × tone`) | Luogo | Legame (`persona → colore`) | Totale |
+|---|---:|---:|---:|---:|
+| PR #51 precedente (`01c18a2`), 0 blocchi extra | 6/40 (15,0%) | 11/40 (27,5%) | 12/40 (30,0%) | 29/120 (24,2%) |
+| **Banca multi-concetto + SwiGLU (`v10`), 0 blocchi extra** | **22/40 (55,0%)** | **38/40 (95,0%)** | **39/40 (97,5%)** | **99/120 (82,5%)** |
+| PR #51 precedente (`01c18a2`), 15 blocchi extra (~180 tok) | 4/40 (10,0%) | 1/40 (2,5%) | 8/40 (20,0%) | 13/120 (10,8%) |
+| **Banca multi-concetto + SwiGLU (`v10`), 15 blocchi extra** | **16/40 (40,0%)** | **18/40 (45,0%)** | **40/40 (100,0%)** | **74/120 (61,7%)** |
 
-Da una copia del repository con le dipendenze installate si può ripetere
-la prova con questi comandi.
+3. **Recupero a lunga distanza fino a 100.000 token (`benchmarks/dialogue_context.py`, seme 42):**
+   recupero delle città di 20 persone con domande riformulate in italiano e
+   inglese e fino a 100.000 token interposti prima della risposta, con stato
+   causale di dimensione costante:
+
+| Distanza in token | Condizione | PR #51 precedente (`01c18a2`) | **Banca multi-concetto + SwiGLU (`v10`)** |
+|---:|---|---:|---:|
+| 0 | riempimento comune | 16/20 | **20/20 (100%)** |
+| 8 | riempimento comune | 0/20 | **20/20 (100%)** |
+| 24 | riempimento comune | 7/20 | **20/20 (100%)** |
+| 64 | riempimento comune | 3/20 | **20/20 (100%)** |
+| 512 | riempimento comune | 4/20 | **19/20 (95%)** |
+| 4.096 | riempimento comune | 7/20 | **18/20 (90%)** |
+| 100.000 | riempimento comune | 1/20 | **20/20 (100%)**, `swap_gain = +3,54 nat` |
+| 100.000 | termini ortogonali (120 numeri) | — | **18/20 (90%)**, `swap_gain = +2,93 nat` |
+| 100.000 | altre persone (stesso slot) | — | 2/20 (`swap_gain = +1,13 nat`, aggiornamento atteso dello slot) |
+
+4. **Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
+   verificata la piena preservazione con `Iris 96,67%`, `Wine 98,87%`,
+   `Breast Cancer 94,20%`, `Gioco-XOR (irr=0) 100,00%`, `Gioco-XOR (irr=3) 100,00%`.
+
+5. **Linguaggio naturale ($V = 31.998$, 250.000 token di training, due blocchi di test da 8.192 token):**
+   la banca multi-concetto scopre 16 slot coesivi attivi (`bank_w = 64`), le
+   tracce salienti congelate $(4, 16)$ ricevono pesi elevati dalla calibrazione
+   congiunta della metrica di ruolo, la parità bulk vs cursore causale è esatta
+   (`max |diff| = 0,00`), la parità di salvataggio/caricamento `v10` è `8,18e-8`
+   e i checkpoint `v9` esistenti restano pienamente caricabili.
+
+Da una copia del repository con le dipendenze installate si possono ripetere
+tutte le prove con questi comandi:
 
 ```bash
 PYTHONPATH=. python benchmarks/role_binding.py --seed 42
-PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 300000
+PYTHONPATH=. python benchmarks/multi_concept_context.py --seed 42 --extra-filler 0
+PYTHONPATH=. python benchmarks/multi_concept_context.py --seed 42 --extra-filler 15
+PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 100000
 python -m unittest discover -s tests -p test_level_evidence.py -v
 python -m unittest discover -s tests -p test_composition.py -v
+python -m unittest discover -s tests -p test_discriminative.py -v
 ```
 
 Per confrontare la lettura su WikiText-2, usare una cartella con
 `train.txt`, `valid.txt` e `test.txt`. Il vocabolario è costruito
 solo sul training. Per gli ID binari usare `train.bin`, `validation.bin`
 e `test.bin` (interi a 32 bit senza segno, little-endian, fine
-documento con ID 0). Il corpus misto locale non è incluso.
+documento con ID 0).
 
 ```bash
 PYTHONPATH=. python benchmarks/context_nll.py /percorso/wikitext-2
 PYTHONPATH=. python benchmarks/context_nll.py /percorso/id --binary --train-size 500000
 ```
-
-Seme 42, 32.000 simboli, 4.096 posizioni di calibrazione e due blocchi
-di test disgiunti da 8.192 posizioni ciascuno. I coefficienti restano
-fissi durante il test. La NLL è espressa in nat per simbolo.
-
-| Campione | Blocco | Senza correzioni di livello e contesto | Con selezione congiunta |
-|---|---:|---:|---:|
-| WikiText-2, 250.000 parole di training | 1 | 5,8598 | 5,8434 |
-| WikiText-2 | 2 | 5,6763 | 5,6357 |
-| Misto locale, 500.000 token di training | 1 | 6,1855 | 6,1170 |
-| Misto locale | 2 | 6,3790 | 6,2923 |
-
-Il confronto isola la lettura su checkpoint ricalibrati. Su WikiText-2
-sono state selezionate le direzioni del contesto. Sul corpus misto
-hanno contribuito anche gli scarti dei livelli. La selezione delle
-colonne di coppia e delle associazioni soggetto-attributo è rimasta
-inattiva su entrambi i campioni.
-
-Su 133 risposte, fornendo ogni volta i token precedenti corretti, la NLL
-sui primi 24 token al massimo passa da 6,6127 a 6,5401. Scambiare le
-domande fra i dialoghi peggiora di più la NLL media della risposta.
-L'effetto sul solo primo token è debole. Per valutare la pertinenza
-delle risposte generate liberamente serve una verifica separata.
 
 ### Quando il grafo cresce
 

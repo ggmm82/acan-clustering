@@ -18,7 +18,10 @@ of contrast-by-attribute moments. Exact symbolic lags are carried separately.
 
 from __future__ import annotations
 
-from acan.core.composition import compose_rows, concept_contrasts, relation_rows, split_relevance
+from acan.core.composition import (
+    ConceptBank, bank_binding_keys, compose_rows, concept_bank_rows,
+    concept_contrasts, relation_rows, split_relevance,
+)
 
 import numpy as np
 import pandas as pd
@@ -382,7 +385,7 @@ class MultiViewTabularEncoder:
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, far_embeddings=None,
                  salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None,
-                 layers=(), selected=None, contrasts=None):
+                 layers=(), selected=None, contrasts=None, concept_bank=None):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -416,10 +419,15 @@ class MultiViewTabularEncoder:
                 or (self.coordinates.shape[1] and self.coordinates.shape[1] <= self.context_dim)):
             raise ValueError('Coordinate concettuali incompatibili.')
         self.concept_dim = max(0, self.coordinates.shape[1] - self.context_dim)
+        if concept_bank is not None:
+            if not isinstance(concept_bank, ConceptBank) or len(concept_bank.slot_of) != self.vocabulary:
+                raise ValueError('Banca multi-concetto incompatibile con il vocabolario.')
+        self.concept_bank = concept_bank
         self.contrasts = contrasts
+        max_c_dim = max(self.context_dim, self.bank_width, 64)
         if contrasts is not None and (
                 contrasts.ndim != 2 or contrasts.shape[0] != self.vocabulary
-                or not 0 < contrasts.shape[1] <= self.context_dim
+                or not 0 < contrasts.shape[1] <= max_c_dim
                 or not np.isfinite(contrasts).all() or np.any(contrasts[self.eos])):
             raise ValueError('Contrasti concettuali non validi.')
         self.layers = tuple(layers)
@@ -435,29 +443,49 @@ class MultiViewTabularEncoder:
         self._names, self._slices = self._build_schema()
 
     contrasts = None
+    concept_bank = None
     selected = ()
     layers = ()  # checkpoints predating ordered composition
+
+    @property
+    def bank_width(self):
+        return 0 if self.concept_bank is None else int(self.concept_bank.width)
 
     @property
     def relation_width(self):
         if self.contrasts is None:
             return 0
-        return self.vocabulary if self.vocabulary <= self.role_dim + 1 else self.role_dim
+        if self.vocabulary <= self.role_dim + 1:
+            return self.vocabulary
+        if self.concept_bank is not None:
+            return int(self.contrasts.shape[1])
+        return self.role_dim
 
     def _relations(self, ids, state):
         # A category can be a useful *value* even if its own concept has no
-        # siblings to contrast. Encode values in the full outcome space.
+        # siblings to contrast. Encode values in the full outcome space for small V,
+        # or in the orthogonal intra-concept contrast space for large V with ConceptBank
+        # so distributionally similar attributes (e.g. rosso vs nero) stay separable.
         if self.vocabulary <= self.role_dim + 1:
             attributes = np.eye(self.vocabulary, dtype=np.float32)[ids]
             attributes -= 1. / self.vocabulary
+        elif self.concept_bank is not None:
+            attributes = self.contrasts[ids]
         else:
             attributes = self.target_embeddings[ids, :self.role_dim]
-        return relation_rows(self.contrasts[ids], attributes, state)
+        return relation_rows(self.contrasts[ids], attributes, state, salience=self.salience[ids])
 
     @property
     def pair_width(self):
         return (sum(len(self.layers[i].mass) for i in self.selected)
-                + self.relation_width)
+                + self.relation_width
+                + self.bank_width)
+
+    @property
+    def memory_tail_width(self):
+        if self.concept_bank is not None:
+            return int(self.relation_width + self.bank_width)
+        return int(self.pair_width)
 
     relevance = None
 
@@ -466,15 +494,39 @@ class MultiViewTabularEncoder:
         return self.relevance is not None
 
     def fit_relevance(self, ids, starts, local, seed):
-        if not self.layers:
+        if not self.concept_dim and self.concept_bank is None:
             return
         boundaries = np.where(np.r_[starts[1:], True], np.arange(len(ids)), len(ids))
         end = np.minimum.accumulate(boundaries[::-1])[::-1]
         # Draw one supervised outcome per occurrence beyond the exact local columns.
         i = np.flatnonzero(end > np.arange(len(ids)) + local)
+        if not len(i):
+            return
+        span = 2**len(self.layers) if self.layers else 32
         first = i + local + 1
-        stop = np.minimum(end[i] + 1, first + 2**len(self.layers))
+        stop = np.minimum(end[i] + 1, first + span)
         j = np.random.default_rng(seed).integers(first, stop)
+        if self.concept_bank is not None:
+            slot_of = self.concept_bank.slot_of
+            valid_m = slot_of[ids[i]] >= 0
+            if valid_m.any():
+                gain = np.zeros(self.concept_bank.n_slots, dtype=np.float64)
+                for k, score in split_relevance(
+                        slot_of[ids[i[valid_m]]], ids[i[valid_m]], ids[j[valid_m]], self.vocabulary).items():
+                    if 0 <= int(k) < len(gain):
+                        gain[int(k)] = score
+                if np.any(gain):
+                    rel = np.zeros(self.vocabulary, dtype=np.float32)
+                    assigned = slot_of >= 0
+                    rel[assigned] = gain[slot_of[assigned]].astype(np.float32)
+                    rel[self.eos] = 0.0
+                    self.relevance = rel
+            d_key = 32 if self.vocabulary > 512 else max(self.context_dim, min(self.bank_width, 64))
+            self.contrasts = bank_binding_keys(self.concept_bank, d_key=d_key, seed=seed)
+            if self.contrasts is not None:
+                self.contrasts[self.eos] = 0.0
+            self._names, self._slices = self._build_schema()
+            return
         parent = self.coordinates[:, :self.concept_dim].argmax(1)
         gain = np.zeros(self.concept_dim)
         for k, score in split_relevance(parent[ids[i]], ids[i], ids[j], self.vocabulary).items():
@@ -509,6 +561,8 @@ class MultiViewTabularEncoder:
                   for k, v in vars(layer).items()}
         if self.contrasts is not None:
             arrays['enc.contrasts'] = self.contrasts
+        if self.concept_bank is not None:
+            arrays.update(self.concept_bank.arrays())
         if self.has_prefix:
             arrays['enc.relevance'] = self.relevance
         return arrays
@@ -540,6 +594,10 @@ class MultiViewTabularEncoder:
             names.extend(f'concept_pair_{2**(index+1)}_{i}' for i in range(len(layer.mass)))
         if self.contrasts is not None:
             names.extend(f'concept_relation_{i}' for i in range(self.relation_width))
+        if self.concept_bank is not None:
+            for s_i in range(self.concept_bank.n_slots):
+                dim_s = int(self.concept_bank.offsets[s_i + 1] - self.concept_bank.offsets[s_i])
+                names.extend(f'concept_bank_{s_i}_{j}' for j in range(dim_s))
         slices['global'] = (s_glob, len(names))
         return names, slices
 
@@ -626,6 +684,9 @@ class MultiViewTabularEncoder:
         if self.contrasts is not None:
             relation, state['relation'] = self._relations(seg, state['relation'])
             global_x = np.column_stack((global_x, relation))
+        if self.concept_bank is not None:
+            bank_arr, state['bank'] = concept_bank_rows(seg, self.concept_bank, state.get('bank'), eos=self.eos)
+            global_x = np.column_stack((global_x, bank_arr))
         return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views, global_x=global_x)
 
     def blocks(self, ids, size=8192, *, state=None):
@@ -743,6 +804,7 @@ class MultiViewTabularEncoder:
             glob_num=np.zeros(self.context_dim, np.float32),
             glob_den=np.float32(0.),
             relation=None,
+            bank=None,
             pairs=[(None, np.zeros(len(layer.mass), np.float32)) for layer in self.layers],
             pos_in_doc=0,
         )
@@ -800,6 +862,10 @@ class MultiViewTabularEncoder:
         if self.contrasts is not None:
             relation, relation_state = self._relations(np.array([token]), relation_state)
             global_x = np.concatenate((global_x, relation[0]))
+        bank_state = state.get('bank')
+        if self.concept_bank is not None:
+            bank_arr, bank_state = concept_bank_rows(np.array([token]), self.concept_bank, bank_state, eos=self.eos)
+            global_x = np.concatenate((global_x, bank_arr[0]))
         if token == self.eos:
             next_state = self.initial_state()
         else:
@@ -818,7 +884,7 @@ class MultiViewTabularEncoder:
                 ema_den=ema_den,
                 glob_num=glob_num,
                 glob_den=glob_den,
-                pairs=carry, relation=relation_state,
+                pairs=carry, relation=relation_state, bank=bank_state,
                 pos_in_doc=pos + 1,
             )
 
