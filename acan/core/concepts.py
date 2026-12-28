@@ -1060,7 +1060,7 @@ class ConceptModel:
         """What a reading chose, to rebuild it when more rows have been counted."""
         identity = head.get('identity') or {}
         cond = head.get('conditional') or {}
-        return dict(kappa=head.get('kappa'), graph=head.get('graph'), semantic_weight=head.get('semantic_weight'),
+        return dict(evidence=head.get('evidence'), kappa=head.get('kappa'), graph=head.get('graph'), semantic_weight=head.get('semantic_weight'),
                     routing_power=head.get('routing_power', 1.),
                     identity_kappa=identity.get('kappa'), identity_weight=identity.get('weight'),
                     powers=cond.get('powers'), cond_lam=cond.get('lam'), cond_beta=float(cond.get('beta', 0.)),
@@ -4879,6 +4879,122 @@ class ConceptModel:
         getattr(self, 'category_regions', {}).pop(label, None)
         return head
 
+    def _level_evidence(self, head, weights, cols, coefficients=None):
+        """Conditional log evidence on the DAG. Never expand a node into paths.
+
+        During calibration return one feature per level. For prediction fold
+        the weighted increments down the edges before multiplying by the leaf
+        responsibilities. Both forms use exactly the same parent mixture.
+        """
+        dt = np.float32 if len(head['prior']) > 256 else np.float64
+        parts = [*head.get('shallow', ()), head]
+        edges = [self._parent_operator(p) for p in self._head_parents()] if len(parts) > 1 else []
+        prior = np.asarray(head['prior'], dt)[cols]
+        combined = None
+        features = []
+        for i, part in enumerate(parts):
+            counts = self._count_slice_cols(part['counts'], cols, dt)
+            strength = dt(head['kappa']) * np.maximum(np.asarray(part['distinct'], dt), 1)
+            posterior = counts + strength * prior
+            posterior /= np.asarray(part['mass'], dt) + strength
+            floor = np.finfo(dt).tiny
+            ratio = np.log(np.maximum(posterior, floor)) - np.log(np.maximum(prior, floor))
+            if coefficients is None:
+                shares = self._ancestor_weights(weights, i) if i < len(edges) else weights
+                features.append(shares.astype(dt, copy=False) @ ratio)
+            else:
+                increment = dt(coefficients[i]) * ratio
+                combined = increment if combined is None else combined + increment
+            if i < len(edges):
+                prior = self._apply_parents(edges[i], posterior, dt)
+                if combined is not None:
+                    combined = self._apply_parents(edges[i], combined, dt)
+        if coefficients is None:
+            return np.stack(features, axis=2)
+        return weights.astype(dt, copy=False) @ combined
+
+    def _evidence_width(self, head, rows):
+        parts = [*head.get('shallow', ()), head]
+        largest = max(p['counts'].shape[0] for p in parts)
+        budget = min(32 << 20, self._memory_budget_bytes() // 16)
+        return max(1, min(4096, budget // (64 * (largest + rows))))
+
+    def _calibrate_evidence(self, head, held, symbols):
+        """One joint regularized Fisher step, checked on separate rows.
+
+        Fit a correction to the already calibrated reading. Zero is exactly
+        that reading. Each half scores only the step estimated on the other.
+        """
+        if head.get('identity') is not None:
+            return
+        depth = 1 + len(head.get('shallow', ()))
+        total = sum(len(y) for _, y, _ in held)
+        n = min(512, total)
+        if n < 4 * (depth + 1):
+            return
+        v = len(head['prior'])
+        # Budget limits workspace, not the number of examples judging the DAG.
+        budget = min(96 << 20, self._memory_budget_bytes() // 12)
+        block = max(1, budget // (8 * v * (depth + 8)))
+        pos = np.linspace(0, total - 1, n, dtype=np.int64)
+        cond, disc = head.get('conditional'), head.get('discriminative')
+
+        def batches():
+            offset = 0
+            for (shares, targets, data), sym in zip(held, symbols):
+                first, stop = np.searchsorted(pos, [offset, offset + len(targets)])
+                if first < stop:
+                    sym = self._materialize_sym_traces(disc, sym)
+                for start in range(first, stop, block):
+                    sl = slice(start, min(start + block, stop))
+                    idx = pos[sl] - offset
+                    x = self._rows_at(data, idx)
+                    if cond and cond.get('beta', 0.) > 0.:
+                        weights, theta = self._conditional_route(x, head)
+                    else:
+                        weights = self._reading_weights(shares[-1][idx], head.get('routing_power', 1.))
+                        theta = None
+                    base = self._apply_reading(
+                        self._mix_reading(weights, head['probability']), theta, cond,
+                        head.get('perspectives'), x, head['prior'], disc_head=disc,
+                        sym_ctx=self._slice_sym_ctx(sym, idx))
+                    features = np.empty((len(idx), v, depth), np.float32 if v > 256 else np.float64)
+                    width = self._evidence_width(head, len(idx))
+                    for a in range(0, v, width):
+                        b = min(v, a + width)
+                        features[:, a:b] = self._level_evidence(head, weights, np.arange(a, b))
+                    features -= np.einsum('ij,ijk->ik', base, features)[:, None, :]
+                    yield sl, base, features, targets[idx].astype(np.int64)
+                offset += len(targets)
+
+        observed = np.empty((n, depth), np.float64)
+        info = np.zeros((2, depth, depth))
+        for sl, base, features, y in batches():
+            observed[sl] = features[np.arange(len(y)), y]
+            for i, (p, row) in enumerate(zip(base, features), sl.start):
+                info[i % 2] += row.T @ (p[:, None] * row)
+        del features, base
+
+        def step(fisher, score):
+            alpha = np.linalg.solve(fisher + np.eye(depth), score)
+            return alpha / max(1., np.abs(alpha).max())
+
+        # Each example evaluates the step estimated on the opposite fold.
+        alpha = np.stack([step(info[i], observed[i::2].sum(axis=0)) for i in (0, 1)])
+        gains = np.empty(n)
+        for sl, base, features, _ in batches():
+            coeff = alpha[1 - np.arange(sl.start, sl.stop) % 2]
+            delta = np.einsum('ijk,ik->ij', features, coeff)
+            top = delta.max(axis=1)
+            gains[sl] = np.einsum('ij,ij->i', observed[sl], coeff) - top - np.log(
+                (base * np.exp(delta - top[:, None])).sum(axis=1))
+        if not all(self._paired_accepts(gains[i::2]) for i in (0, 1)):
+            return
+        # Charge for each fitted scale. A tiny gain on a small sample can
+        # otherwise make every graph level overconfident.
+        if 2. * gains.sum() > depth * np.log(n):
+            head['evidence'] = step(info.sum(axis=0), observed.sum(axis=0, dtype=np.float64)).tolist()
+
     def _fit_outcome_head(self, label, categories, counts, identity_parts, vectors, basis, validation, chosen=None,
                           cond=None, persp_states=None, disc_model=None):
         """The one head that reads a categorical outcome from its counts, conditional operator, perspectives, and discriminative EF.
@@ -5115,6 +5231,11 @@ class ConceptModel:
             pick = None if chosen.get('identity_kappa') is None else (chosen['identity_kappa'], chosen['identity_weight'])
             head['identity'] = self._identity_head([list(part) for part in identity_parts], columns,
                                                    len(categories), prior, cells, against=against, chosen=pick)
+        if user_chosen:
+            if chosen.get('evidence') is not None:
+                head['evidence'] = chosen['evidence']
+        elif held:
+            self._calibrate_evidence(head, held, held_syms)
         return head
 
     def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,
@@ -5399,6 +5520,9 @@ class ConceptModel:
         v_all = int(probability.shape[1])
         tiled = isinstance(probability, _TiledReading)
         width = probability.width if tiled else (min(v_all, 4096) if ((has_persp or want_disc) and v_all > 4096) else v_all)
+        evidence = head.get('evidence')
+        if evidence is not None:
+            width = min(width, self._evidence_width(head, min(n, 2048)))
         budget = min(64 << 20, self._memory_budget_bytes() // 16)
         batch = max(1, min(2048, budget // (8 * k), budget // (16 * width)))
         out = np.empty(n)
@@ -5443,7 +5567,7 @@ class ConceptModel:
             tilt = np.vstack(directions) if directions else None
             theta_disc = np.vstack(disc_theta_parts) if (want_disc and disc_theta_parts) else None
             has_disc = theta_disc is not None
-            need_norm = (tilt is not None) or has_persp or has_disc
+            need_norm = (tilt is not None) or has_persp or has_disc or evidence is not None
             scores = out[start:stop]
             norm = np.full(len(scores), -np.inf)
             mixture = weights
@@ -5453,7 +5577,7 @@ class ConceptModel:
                 if np.count_nonzero(weights) < weights.size // 4:
                     mixture = sparse.csr_matrix(weights)
             tile_iter = (
-                probability.tiles() if tiled else
+                probability.tiles() if tiled and evidence is None else
                 (np.arange(c0, min(c0 + width, v_all), dtype=np.int64) for c0 in range(0, v_all, width))
             )
             for cols in tile_iter:
@@ -5497,6 +5621,8 @@ class ConceptModel:
                     d_lg += b_tile[None, :]
                     d_lg -= lp_c[None, :]
                     logits += dt_l(disc_head['s_disc']) * d_lg
+                if evidence is not None:
+                    logits += self._level_evidence(head, weights, cols, evidence)
                 scores[rows] = logits[rows, target[rows] - cols[0]].astype(np.float64)
                 top = logits.max(axis=1)
                 logits -= top[:, None]
@@ -5542,11 +5668,20 @@ class ConceptModel:
                 identity = getattr(self, 'identity_targets', {}).get(label)
             else:
                 identity = head.get('identity')
-                probability = _mix_head_prob(self._reading_weights(t, head.get('routing_power', 1.)), head)
+                predictive = self._reading_weights(t, head.get('routing_power', 1.))
+                probability = _mix_head_prob(predictive, head)
                 if persp_head is not None or disc_head is not None:
                     probability = self._apply_reading(probability, None, None, persp_head, data, prior=head.get('prior'),
                                                       disc_head=disc_head, sym_ctx=sym_ctx)
                 categories = head['categories']
+        if head is not None and head.get('evidence') is not None:
+            width = self._evidence_width(head, len(predictive))
+            logits = np.log(np.maximum(probability, 1e-300))
+            for start in range(0, len(categories), width):
+                stop = min(start + width, len(categories))
+                logits[:, start:stop] += self._level_evidence(head, predictive, np.arange(start, stop),
+                                                              head['evidence'])
+            probability = _softmax(logits)[0]
         if identity is not None:                                # the same reading along the identity levels, for every table
             cells = self._identity_cells(observed, identity['columns'])
             read = self._identity_read(identity, cells, float(identity['kappa']))

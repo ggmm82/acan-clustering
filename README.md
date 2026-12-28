@@ -82,17 +82,57 @@ attese sotto indipendenza. La SVD ne ricava coordinate compatte.
 il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
 parte del profilo che la media dei gruppi non spiega.
 
-La codifica sperimentale usa la stessa scoperta tabulare su coppie
-ordinate di simboli e poi sulle coppie di concetti ottenute. Ogni riga
-riceve le appartenenze degli ultimi blocchi completati. Il lettore può
-conservare anche l’identità di un simbolo precedente quando il training
-indica che distinguere i membri del suo gruppo aiuta a prevedere gli esiti.
-Il grafo e il lettore condiviso producono una sola distribuzione.
+Le coppie ordinate di simboli e poi di concetti formano blocchi di ampiezza
+crescente. Le scale che migliorano il logaritmo della probabilità del
+simbolo successivo nel confronto sul campione entrano nella tabella.
+Per i gruppi in cui distinguere i membri è utile, una statistica a
+dimensione fissa descrive le relazioni ordinate. Per esempio, scambiare
+due colori fra due persone lascia invariate le frequenze ma può
+cambiare le associazioni nella riga.
+
+Per prevedere una classe o un token, il lettore condiviso misura quanto
+ogni concetto cambia le probabilità rispetto ai suoi genitori.
+Una calibrazione incrociata decide se applicare la correzione per
+livello. Il clustering senza bersagli conserva il suo criterio CP.
 
 La [guida al modello](acan/MODEL.md) descrive apprendimento, limiti
 della compressione e inferenza. Per provare la nuova codifica serve un
 addestramento da zero. Le riprese mantengono le coordinate del checkpoint.
 Le tabelle prive di ordine conservano i propri attributi.
+
+### Verifica delle relazioni e della NLL
+
+Il controllo sintetico scambia i colori fra due persone, mantenendo
+invariata la domanda. Le coppie di persone di test sono escluse dal
+training. Ogni domanda ha una risposta di un simbolo. Con i semi 17, 42
+e 73 la codifica ha dato 192 risposte corrette su 192 per ciascun seme,
+anche invertendo le frasi. Sullo stesso test il ramo principale
+(`e3df18d`) risponde correttamente a 48 domande su 192. La grammatica
+è fissa e il vocabolario comprende 29 simboli.
+
+In una prova separata, il modello ha appreso le città di 20 persone.
+Con domande riformulate in italiano e inglese (seme 42) riconosce
+16 città su 20. Inserendo testo fra la domanda e la risposta ne
+riconosce 7 a 4.096 simboli, 1 a 100.000 e 6 a 300.000. Queste
+oscillazioni mostrano che la capacità di elaborare il prefisso
+non garantisce il recupero del fatto richiesto.
+
+Da una copia del repository con le dipendenze installate si può ripetere
+la prova con questi comandi.
+
+```bash
+PYTHONPATH=. python benchmarks/role_binding.py --seed 73
+PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 300000
+python -m unittest discover -s tests -p test_level_evidence.py -v
+python -m unittest discover -s tests -p test_composition.py -v
+```
+
+Sui due campioni naturali ridotti il criterio ha escluso le nuove colonne
+e la correzione dei livelli. La NLL rimane **5,8598** su WikiText-2
+(250.000 parole di training) e **6,1855** sul corpus misto locale
+(500.000 token di training). Si usano 32.000 simboli, 4.096 posizioni
+di calibrazione e 8.192 posizioni di test per corpus. Questi risultati
+non dimostrano un miglioramento sui dialoghi aperti.
 
 ### Quando il grafo cresce
 

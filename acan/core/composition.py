@@ -74,7 +74,7 @@ def fit_pairs(q, starts, seed, sample_size=1024):
     return tuple(layers)
 
 
-def compose_rows(q, layers, carries):
+def compose_rows(q, layers, carries, selected=None):
     """Emit the last completed block at each scale. Only carry unpaired siblings."""
     n = len(q)
     ends = np.arange(n)
@@ -99,7 +99,9 @@ def compose_rows(q, layers, carries):
             q = np.empty((0, len(layer.mass)), np.float32)
             out.append(np.broadcast_to(current, (n, len(current))))
         state.append((pending, current))
-    return np.hstack(out), state
+    if selected is not None:
+        out = [out[i] for i in selected]
+    return (np.hstack(out) if out else np.empty((n, 0), np.float32)), state
 
 
 def _without_row(group, y, prior):
@@ -131,3 +133,93 @@ def split_relevance(parent, child, outcome, categories):
         if len(np.unique(child[rows])) > 1 and ConceptModel._paired_accepts(diff):
             result[key] = diff.mean()
     return result
+
+
+def informative_scales(q, layers, ids, starts, local, vocabulary):
+    """Test each complete block beyond the local columns on training pages.
+
+    Compare leave-one-out reads conditioning on the last category with and
+    without the block's dominant concept. Test its full log score, not
+    just the slope at zero weight. No counts survive this screening.
+    """
+    retained = []
+    offset = np.arange(len(ids))
+    offset -= np.maximum.accumulate(np.where(starts, offset, 0))
+    age = offset
+    complete = np.arange(len(ids))
+    for level, layer in enumerate(layers):
+        ends = np.flatnonzero(offset % 2)
+        q = layer.route(np.column_stack((q[ends - 1], q[ends])))
+        offset = offset[ends] // 2
+        complete = complete[ends]
+        # A block of width w reaches at most 2w-1 symbols back.
+        w = 2 ** (level + 1)
+        if 2 * w - 1 <= local:
+            continue
+        at = np.flatnonzero(~starts[1:] & (age[:-1] >= w - 1))
+        if not len(at):
+            continue
+        which = np.searchsorted(complete, at, side='right') - 1
+        child = q.argmax(1)[which]
+        x, y = ids[at].astype(np.int64), ids[at + 1]
+        prior = (np.bincount(y)[y] - .5) / (len(y) - 1 + .5 * vocabulary)
+        broad = _without_row(x, y, prior)
+        fine = _without_row(x * q.shape[1] + child, y, broad)
+        if ConceptModel._paired_accepts(np.log(fine) - np.log(broad)):
+            retained.append(level)
+    return tuple(retained)
+
+
+def concept_contrasts(parent, useful, residuals):
+    """Centered categorical coordinates inside supported graph concepts.
+
+    Use the full simplex where it fits. For a wider alphabet use the numeric
+    reconstruction residuals of the same graph as a bounded projection.
+    """
+    members = np.flatnonzero(useful)
+    if not len(members):
+        return None
+    d = min(len(members), residuals.shape[1])
+    z = np.zeros((len(parent), d), np.float32)
+    if d == len(members):
+        z[members] = np.eye(d)
+    else:
+        z[members] = residuals[members]
+    for group in np.unique(parent[members]):
+        rows = members[parent[members] == group]
+        z[rows] -= z[rows].mean(axis=0)
+    z /= np.maximum(1., np.linalg.norm(z, axis=1, keepdims=True))
+    return z if np.any(z) else None
+
+
+def relation_rows(z, attributes, state=None):
+    """Ordered second moment of concept contrasts, read strictly before updating.
+
+    The two traces use the same horizon as the existing concept coordinates.
+    Work on bounded chunks even for a single very long input.
+    """
+    from scipy.signal import lfilter
+    n, d = z.shape
+    width = attributes.shape[1]
+    if state is None:
+        state = (np.zeros(d), np.zeros((d, width)), np.zeros(width))
+    past, moment, trace = state
+    decay = 1. - 1. / 8.
+    bound = max(1, (4 << 20) // (8 * d * width))
+    result = np.empty((n, width), np.float32)
+    for start in range(0, n, bound):
+        rows = z[start:start + bound].astype(np.float64, copy=False)
+        hist, _ = lfilter([1.], [1., -decay], rows, axis=0, zi=(decay * past)[None, :])
+        previous = np.vstack((past, hist[:-1]))
+        products = np.einsum('ij,ik->ijk', previous, attributes[start:start + bound])
+        products[0] += moment
+        np.cumsum(products, axis=0, out=products)
+        # Exclude the current outer product so no symbol can recall itself.
+        response = np.empty((len(rows), width), np.float64)
+        response[0] = rows[0] @ moment
+        response[1:] = np.einsum('ij,ijk->ik', rows[1:], products[:-1])
+        response /= np.maximum(1., np.linalg.norm(response, axis=1, keepdims=True))
+        values, _ = lfilter([1.], [1., -decay], response, axis=0, zi=(decay * trace)[None, :])
+        result[start:start + len(values)] = values
+        past, moment, trace = hist[-1].copy(), products[-1].copy(), values[-1].copy()
+    return result, (past, moment, trace)

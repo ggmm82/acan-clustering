@@ -2,7 +2,7 @@
 
 There is one algorithm only. A document becomes a pure numeric causal table via
 :class:`CausalTabularTextEncoder` (dual-role deviance embeddings, local lags,
-concept coordinates, salience-gated temporal traces, and unbounded whole-prefix mean); the tabular :class:`ConceptModel`
+concept coordinates, selected pair layers, relational moments and traces). The tabular :class:`ConceptModel`
 learns its multi-layer concept hierarchy, online morphogenetic splits, hierarchical categorical head,
 closed-form within-concept conditional operator, orthogonal perspectives, and discriminative Concept-FiLM operator
 with the exact same engine used on relational tabular datasets. No n-gram table, no discrete identity hashes, no episodic copy cache, no second model.
@@ -10,12 +10,13 @@ with the exact same engine used on relational tabular datasets. No n-gram table,
 import gc
 import json
 import math
+from itertools import islice
 
 import numpy as np
 import pandas as pd
 
 from acan.core import discriminative, innovation, perspectives
-from acan.core.composition import PairLayer, fit_pairs
+from acan.core.composition import PairLayer, fit_pairs, informative_scales
 from acan.core.concepts import ConceptModel, Encoder
 from .tabular_text import (
     CausalTabularTextEncoder,
@@ -55,7 +56,7 @@ def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
 
 
 class _CausalTableCursor:
-    """Causal cursor: the codec advances one table row in O(D), the tabular model reads p(w_{t+1} | X_t)."""
+    """Causal cursor: the codec advances one row with bounded state, the tabular model reads p(w_{t+1} | X_t)."""
 
     def __init__(self, model, ids=()):
         self.model = model
@@ -75,8 +76,17 @@ class _CausalTableCursor:
             self.disc_E = None
             self.disc_state = None
         self.disc_sym = None
-        for token in ids:
-            self.observe(int(token), remember=True)
+        # Prefill with the same bounded blocks used for scoring. Keep the final
+        # row via observe so that the first draw and later draws share one path.
+        source = iter(ids)
+        while chunk := list(islice(source, 8192)):
+            prefix = np.asarray(chunk[:-1], np.int64)
+            for start, views in self.encoder.blocks(prefix, state=self.state):
+                if self.disc_E is not None:
+                    stop = start + len(views['local_x'])
+                    _, (self.disc_state, self.representatives) = model._disc_block(
+                        prefix[start:stop], disc_head, (self.disc_state, self.representatives))
+            self.observe(int(chunk[-1]), remember=True)
 
     def observe(self, token, remember=True):
         tok = int(token)
@@ -251,16 +261,18 @@ class TabularNextTokenModel:
             layer = ConceptModel(max_concepts=32, covariance=False, seed=self.seed, restarts=1)
             layer.fit(training, encoder=Encoder().fit_chunks([training]))
             coordinates = np.hstack(layer.concept_coordinates(profiles, e_far, mass))
-        layers = ()
+        layers, selected = (), ()
         if events is not None and coordinates is not None:
             seq, starts = ordered.finish(self.eos)
             layers = fit_pairs(coordinates[seq], starts, self.seed)
+            selected = informative_scales(coordinates[seq], layers, seq, starts,
+                                          self.SYMBOLIC_LAGS, self.vocabulary)
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
             target_embeddings=e_y,
             context_embeddings=e_x,
             far_embeddings=e_far,
-            salience=sal, coordinates=coordinates, layers=layers,
+            salience=sal, coordinates=coordinates, layers=layers, selected=selected,
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=3,
             eos=self.eos,
@@ -1370,6 +1382,8 @@ class TabularNextTokenModel:
                           for i, lv in enumerate(levels)]
         shallow = list(head.get('shallow') or ())
         meta['shallow'] = len(shallow)
+        if head.get('evidence') is not None:
+            meta['evidence'] = head['evidence']
         meta['graph_head'] = bool(head.get('graph', True))
         tensors = {
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
@@ -1385,6 +1399,7 @@ class TabularNextTokenModel:
         if enc.concept_dim:
             tensors['enc.coordinates'] = np.ascontiguousarray(enc.coordinates, np.float32)
         meta['pair_depth'] = len(enc.layers)
+        meta['selected_scales'] = list(enc.selected)
         tensors.update(enc.composition_arrays())
         proj = getattr(cm, 'projection', None)
         if proj is not None:
@@ -1585,7 +1600,7 @@ class TabularNextTokenModel:
         except KeyError as exc:
             raise ValueError('Parametri della composizione mancanti.') from exc
         enc = CausalTabularTextEncoder(
-            obj.vocabulary, layers=layers,
+            obj.vocabulary, layers=layers, selected=meta.get('selected_scales'), contrasts=tensors.get('enc.contrasts'),
             target_embeddings=tensors['enc.target_embeddings'],
             context_embeddings=tensors['enc.context_embeddings'],
             far_embeddings=tensors.get('enc.far_embeddings', tensors['enc.context_embeddings']),
@@ -1676,6 +1691,12 @@ class TabularNextTokenModel:
                 head['shallow'] = parts
                 head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
+        if 'evidence' in meta:
+            alpha = np.asarray(meta['evidence'], np.float64)
+            if ('counts' not in head or alpha.shape != (1 + len(head.get('shallow', ())),)
+                    or not np.isfinite(alpha).all() or np.any(np.abs(alpha) > 1.)):
+                raise ValueError('Contributi dei livelli non validi.')
+            head['evidence'] = alpha.tolist()
         cond_meta = meta.get('conditional')
         if cond_meta and 'head.cond.W' in tensors:
             w_arr = tensors['head.cond.W'].astype(np.float32)
