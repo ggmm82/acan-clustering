@@ -2,6 +2,9 @@ name: ACAN verify and release
 on:
   pull_request:
     branches: [main]
+    # Drafts exercise both images locally on the runner. Re-evaluate the
+    # publication conditions on each transition and supersede any older run.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
   workflow_dispatch:
@@ -156,7 +159,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -205,7 +208,7 @@ jobs:
             -w /checks acan-generative:test python scripts/check_lm.py --output /reports/lm-audit.json
       - name: Publish the tested CPU worker candidate
         id: lm-publish
-        if: needs.resolve.outputs.reuse != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: needs.resolve.outputs.reuse != 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
         env:
           REPOSITORY: ${{ github.repository }}
         run: |
@@ -254,7 +257,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -329,7 +332,7 @@ jobs:
           docker exec acan-smoke python /smoke.py
           docker compose config --quiet
       - name: Publish and seal the tested candidate
-        if: needs.resolve.outputs.reuse != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: needs.resolve.outputs.reuse != 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
         env:
           REPOSITORY: ${{ github.repository }}
         run: |
@@ -343,7 +346,7 @@ jobs:
           digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
           python scripts/release_pipeline.py seal --image "$digest"
       - name: Validate the sealed deployment Compose
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
         env:
           TRAEFIK_HOST: ci.hstgr.cloud
         run: |
@@ -352,7 +355,7 @@ jobs:
           docker compose -f reports/runtime/compose.hostinger.yaml config --quiet
           ACAN_LM_SERVICE_TOKEN=ci-validation-token docker compose -f reports/runtime/compose.generative.hostinger.yaml config --quiet
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name != 'pull_request' || (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
         with:
           name: verified-runtime
           path: reports/runtime/
@@ -381,7 +384,7 @@ jobs:
   release:
     name: Publish verified release
     needs: gate
-    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ github.event_name == 'pull_request' && 'preview' || 'release' }}
