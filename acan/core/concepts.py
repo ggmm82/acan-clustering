@@ -1367,12 +1367,13 @@ class ConceptModel:
         tw32 = np.asarray(t_work, dtype=np.float32) if use_fine else None
         mw32 = np.asarray(mu_work, dtype=np.float32) if use_fine else None
         if n == 1:
-            # Fast single-row path for incremental decoding: only touch concepts with non-trivial weight.
+            # Keep the same positive responsibilities as the batched paths.
+            # Even tiny weights can matter after the conditional tilt.
             x32 = x[0].astype(np.float32, copy=False)
             if use_fine:
                 x32 = x32 - (tw32[0] @ mw32)
             w_row = t32[0]
-            active = np.flatnonzero(w_row > 1e-6)
+            active = np.flatnonzero(w_row > 0.)
             if not len(active):
                 active = np.array([int(w_row.argmax())])
             acc = np.zeros(l_dim, dtype=np.float32)
@@ -1392,7 +1393,7 @@ class ConceptModel:
                 if use_fine:
                     xb = xb - (tw32[start:end] @ mw32)
                 tb = t32[start:end]
-                rows_nz, cols_nz = np.nonzero(tb > 1e-5)
+                rows_nz, cols_nz = np.nonzero(tb > 0.)
                 if len(rows_nz) == 0:
                     rows_nz = np.arange(end - start, dtype=np.int64)
                     cols_nz = tb.argmax(axis=1)
@@ -1817,6 +1818,10 @@ class ConceptModel:
         x_std = data[0]
         disc_E_t = np.ascontiguousarray(disc_head['E'].T, dtype=np.float32) if has_disc else None
         disc_b = np.asarray(disc_head['b'], dtype=np.float64) if has_disc else None
+        role = None
+        if has_disc and disc_head.get('role_weights') is not None:
+            context = self._materialize_sym_traces(disc_head, sym_ctx)
+            role = discriminative.role_query(disc_head, prior64, context)
         out = np.empty((n, v), dtype=np.float64)
         for start in range(0, n, chunk):
             end = min(start + chunk, n)
@@ -1842,6 +1847,10 @@ class ConceptModel:
                 logits += float(disc_head['s_prior']) * log_prior
                 d_logits = (theta_disc[start:end] @ disc_E_t).astype(np.float64) + disc_b[None, :] - log_prior[None, :]
                 logits += float(disc_head['s_disc']) * d_logits
+                if role is not None:
+                    for a in range(0, v, 4096):
+                        cols = slice(a, min(a + 4096, v))
+                        logits[:, cols] += discriminative.role_score(disc_head, role[start:end], cols)
             top = logits.max(axis=1, keepdims=True)
             e = np.exp(logits - top)
             out[start:end] = e / np.maximum(e.sum(axis=1, keepdims=True), 1e-300)
@@ -4911,7 +4920,33 @@ class ConceptModel:
                     combined = self._apply_parents(edges[i], combined, dt)
         if coefficients is None:
             return np.stack(features, axis=2)
+        if weights is None:
+            return combined
         return weights.astype(dt, copy=False) @ combined
+
+    def _apply_level_evidence(self, head, predictive, logits):
+        """Only the leaf responsibilities change between draws of a fitted head."""
+        rows, v = logits.shape
+        width = self._evidence_width(head, rows)
+        coefficients = head['evidence']
+        if rows == 1:
+            dt = np.float32 if v > 256 else np.float64
+            size = predictive.shape[1] * v * np.dtype(dt).itemsize
+            if size <= min(16 << 20, self._memory_budget_bytes() // 64):
+                # New counts create a new head. Publish only a complete table.
+                key, table = head.get('_level_table', (None, None))
+                if key != tuple(coefficients):
+                    table = np.empty((predictive.shape[1], v), dt)
+                    for start in range(0, v, width):
+                        stop = min(start + width, v)
+                        table[:, start:stop] = self._level_evidence(
+                            head, None, np.arange(start, stop), coefficients)
+                    head['_level_table'] = (tuple(coefficients), table)
+                logits += predictive.astype(dt, copy=False) @ table
+                return
+        for start in range(0, v, width):
+            stop = min(start + width, v)
+            logits[:, start:stop] += self._level_evidence(head, predictive, np.arange(start, stop), coefficients)
 
     def _evidence_width(self, head, rows):
         parts = [*head.get('shallow', ()), head]
@@ -4928,16 +4963,21 @@ class ConceptModel:
         if head.get('identity') is not None:
             return
         depth = 1 + len(head.get('shallow', ()))
+        disc = head.get('discriminative')
+        horizons = len(disc.get('horizons') or ()) if (
+            disc and disc.get('k_lags') and all(s is not None for s in symbols)) else 0
+        size = depth + horizons
         total = sum(len(y) for _, y, _ in held)
-        n = min(512, total)
-        if n < 4 * (depth + 1):
+        n = min(1024 if horizons else 512, total)
+        if n < 4 * (size + 1):
             return
         v = len(head['prior'])
         # Budget limits workspace, not the number of examples judging the DAG.
         budget = min(96 << 20, self._memory_budget_bytes() // 12)
-        block = max(1, budget // (8 * v * (depth + 8)))
+        block = max(1, budget // (8 * v * (size + 8)))
         pos = np.linspace(0, total - 1, n, dtype=np.int64)
-        cond, disc = head.get('conditional'), head.get('discriminative')
+        cond = head.get('conditional')
+        metric = discriminative.RoleMetric(disc['E'], head['prior']) if horizons else None
 
         def batches():
             offset = 0
@@ -4954,46 +4994,63 @@ class ConceptModel:
                     else:
                         weights = self._reading_weights(shares[-1][idx], head.get('routing_power', 1.))
                         theta = None
+                    context = self._slice_sym_ctx(sym, idx)
                     base = self._apply_reading(
                         self._mix_reading(weights, head['probability']), theta, cond,
-                        head.get('perspectives'), x, head['prior'], disc_head=disc,
-                        sym_ctx=self._slice_sym_ctx(sym, idx))
-                    features = np.empty((len(idx), v, depth), np.float32 if v > 256 else np.float64)
+                        head.get('perspectives'), x, head['prior'], disc_head=disc, sym_ctx=context)
+                    queries = metric.project(context['traces']) if metric else None
+                    features = np.empty((len(idx), v, size), np.float32 if v > 256 else np.float64)
                     width = self._evidence_width(head, len(idx))
                     for a in range(0, v, width):
                         b = min(v, a + width)
-                        features[:, a:b] = self._level_evidence(head, weights, np.arange(a, b))
+                        features[:, a:b, :depth] = self._level_evidence(head, weights, np.arange(a, b))
+                        if metric:
+                            features[:, a:b, depth:] = metric.features(queries, disc['E'], slice(a, b))
                     features -= np.einsum('ij,ijk->ik', base, features)[:, None, :]
                     yield sl, base, features, targets[idx].astype(np.int64)
                 offset += len(targets)
 
-        observed = np.empty((n, depth), np.float64)
-        info = np.zeros((2, depth, depth))
+        observed = np.empty((n, size), np.float64)
+        info = np.zeros((2, size, size))
         for sl, base, features, y in batches():
             observed[sl] = features[np.arange(len(y)), y]
             for i, (p, row) in enumerate(zip(base, features), sl.start):
                 info[i % 2] += row.T @ (p[:, None] * row)
         del features, base
 
-        def step(fisher, score):
-            alpha = np.linalg.solve(fisher + np.eye(depth), score)
+        def step(fisher, score, group):
+            alpha = np.zeros(size)
+            alpha[group] = np.linalg.solve(fisher[group, group] + np.eye(len(score[group])), score[group])
             return alpha / max(1., np.abs(alpha).max())
 
-        # Each example evaluates the step estimated on the opposite fold.
-        alpha = np.stack([step(info[i], observed[i::2].sum(axis=0)) for i in (0, 1)])
-        gains = np.empty(n)
+        # Compare complementary groups on the same held rows and base reading.
+        # Joint estimation includes cross-covariance, so a redundant direction
+        # cannot simply count the same evidence a second time.
+        groups = [slice(0, depth)]
+        if horizons:
+            groups.extend([slice(depth, size), slice(0, size)])
+        alpha = np.array([[step(info[i], observed[i::2].sum(axis=0), g) for i in (0, 1)] for g in groups])
+        gains = np.empty((len(groups), n))
         for sl, base, features, _ in batches():
-            coeff = alpha[1 - np.arange(sl.start, sl.stop) % 2]
-            delta = np.einsum('ijk,ik->ij', features, coeff)
-            top = delta.max(axis=1)
-            gains[sl] = np.einsum('ij,ij->i', observed[sl], coeff) - top - np.log(
-                (base * np.exp(delta - top[:, None])).sum(axis=1))
-        if not all(self._paired_accepts(gains[i::2]) for i in (0, 1)):
-            return
-        # Charge for each fitted scale. A tiny gain on a small sample can
-        # otherwise make every graph level overconfident.
-        if 2. * gains.sum() > depth * np.log(n):
-            head['evidence'] = step(info.sum(axis=0), observed.sum(axis=0, dtype=np.float64)).tolist()
+            other = 1 - np.arange(sl.start, sl.stop) % 2
+            for j, fitted in enumerate(alpha):
+                coeff = fitted[other]
+                delta = np.einsum('ijk,ik->ij', features, coeff)
+                top = delta.max(axis=1)
+                gains[j, sl] = np.einsum('ij,ij->i', observed[sl], coeff) - top - np.log(
+                    (base * np.exp(delta - top[:, None])).sum(axis=1))
+        best, selected = 0., None
+        for group, gain in zip(groups, gains):
+            score = 2. * gain.sum() - (group.stop - group.start) * np.log(n)
+            if score > best and all(self._paired_accepts(gain[i::2]) for i in (0, 1)):
+                best, selected = score, group
+        if selected is not None:
+            result = step(info.sum(axis=0), observed.sum(axis=0), selected)
+            if selected.start == 0:
+                head['evidence'] = result[:depth].tolist()
+            if selected.stop > depth:
+                disc['role_weights'] = result[depth:].tolist()
+                disc['_role_metric'] = metric
 
     def _fit_outcome_head(self, label, categories, counts, identity_parts, vectors, basis, validation, chosen=None,
                           cond=None, persp_states=None, disc_model=None):
@@ -5567,6 +5624,9 @@ class ConceptModel:
             tilt = np.vstack(directions) if directions else None
             theta_disc = np.vstack(disc_theta_parts) if (want_disc and disc_theta_parts) else None
             has_disc = theta_disc is not None
+            role = None
+            if has_disc and disc_head.get('role_weights') is not None:
+                role = discriminative.role_query(disc_head, prior64, self._slice_sym_ctx(sym_ready, slice(start, stop)))
             need_norm = (tilt is not None) or has_persp or has_disc or evidence is not None
             scores = out[start:stop]
             norm = np.full(len(scores), -np.inf)
@@ -5621,6 +5681,8 @@ class ConceptModel:
                     d_lg += b_tile[None, :]
                     d_lg -= lp_c[None, :]
                     logits += dt_l(disc_head['s_disc']) * d_lg
+                    if role is not None:
+                        logits += discriminative.role_score(disc_head, role, cols)
                 if evidence is not None:
                     logits += self._level_evidence(head, weights, cols, evidence)
                 scores[rows] = logits[rows, target[rows] - cols[0]].astype(np.float64)
@@ -5675,12 +5737,8 @@ class ConceptModel:
                                                       disc_head=disc_head, sym_ctx=sym_ctx)
                 categories = head['categories']
         if head is not None and head.get('evidence') is not None:
-            width = self._evidence_width(head, len(predictive))
             logits = np.log(np.maximum(probability, 1e-300))
-            for start in range(0, len(categories), width):
-                stop = min(start + width, len(categories))
-                logits[:, start:stop] += self._level_evidence(head, predictive, np.arange(start, stop),
-                                                              head['evidence'])
+            self._apply_level_evidence(head, predictive, logits)
             probability = _softmax(logits)[0]
         if identity is not None:                                # the same reading along the identity levels, for every table
             cells = self._identity_cells(observed, identity['columns'])

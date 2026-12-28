@@ -92,8 +92,12 @@ cambiare le associazioni nella riga.
 
 Per prevedere una classe o un token, il lettore condiviso misura quanto
 ogni concetto cambia le probabilità rispetto ai suoi genitori.
-Una calibrazione incrociata decide se applicare la correzione per
-livello. Il clustering senza bersagli conserva il suo criterio CP.
+Se la riga contiene anche medie nello stesso spazio dei possibili esiti,
+il lettore confronta la direzione di ciascun candidato con quella delle
+medie. Nel testo le medie descrivono il contesto a due velocità diverse.
+La calibrazione incrociata decide se usare gli scarti dei livelli, le
+direzioni del contesto, entrambi o nessuno dei due. La scoperta senza
+bersagli conserva il criterio CP.
 
 La [guida al modello](acan/MODEL.md) descrive apprendimento, limiti
 della compressione e inferenza. Per provare la nuova codifica serve un
@@ -104,35 +108,61 @@ Le tabelle prive di ordine conservano i propri attributi.
 
 Il controllo sintetico scambia i colori fra due persone, mantenendo
 invariata la domanda. Le coppie di persone di test sono escluse dal
-training. Ogni domanda ha una risposta di un simbolo. Con i semi 17, 42
-e 73 la codifica ha dato 192 risposte corrette su 192 per ciascun seme,
-anche invertendo le frasi. Sullo stesso test il ramo principale
-(`e3df18d`) risponde correttamente a 48 domande su 192. La grammatica
-è fissa e il vocabolario comprende 29 simboli.
+training. Ogni domanda ha una risposta di un simbolo. Con il seme 42
+il modello ha dato 192 risposte corrette su 192 anche invertendo le
+frasi. Sullo stesso test il ramo principale (`e3df18d`) risponde
+correttamente a 48 domande su 192. La grammatica è fissa e il
+vocabolario comprende 29 simboli.
 
-In una prova separata, il modello ha appreso le città di 20 persone.
-Con domande riformulate in italiano e inglese (seme 42) riconosce
-16 città su 20. Inserendo testo fra la domanda e la risposta ne
-riconosce 7 a 4.096 simboli, 1 a 100.000 e 6 a 300.000. Queste
-oscillazioni mostrano che la capacità di elaborare il prefisso
-non garantisce il recupero del fatto richiesto.
+Una prova separata usa le città di 20 persone e domande riformulate
+in italiano e inglese. Aggiunge simboli fra la domanda e la fine
+del turno. Elaborare un prefisso molto lungo non garantisce di
+recuperare il fatto richiesto. Le medie esponenziali della nuova
+lettura attenuano gradualmente le osservazioni più lontane.
 
 Da una copia del repository con le dipendenze installate si può ripetere
 la prova con questi comandi.
 
 ```bash
-PYTHONPATH=. python benchmarks/role_binding.py --seed 73
+PYTHONPATH=. python benchmarks/role_binding.py --seed 42
 PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 300000
 python -m unittest discover -s tests -p test_level_evidence.py -v
 python -m unittest discover -s tests -p test_composition.py -v
 ```
 
-Sui due campioni naturali ridotti il criterio ha escluso le nuove colonne
-e la correzione dei livelli. La NLL rimane **5,8598** su WikiText-2
-(250.000 parole di training) e **6,1855** sul corpus misto locale
-(500.000 token di training). Si usano 32.000 simboli, 4.096 posizioni
-di calibrazione e 8.192 posizioni di test per corpus. Questi risultati
-non dimostrano un miglioramento sui dialoghi aperti.
+Per confrontare la lettura su WikiText-2, usare una cartella con
+`train.txt`, `valid.txt` e `test.txt`. Il vocabolario è costruito
+solo sul training. Per gli ID binari usare `train.bin`, `validation.bin`
+e `test.bin` (interi a 32 bit senza segno, little-endian, fine
+documento con ID 0). Il corpus misto locale non è incluso.
+
+```bash
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/wikitext-2
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/id --binary --train-size 500000
+```
+
+Seme 42, 32.000 simboli, 4.096 posizioni di calibrazione e due blocchi
+di test disgiunti da 8.192 posizioni ciascuno. I coefficienti restano
+fissi durante il test. La NLL è espressa in nat per simbolo.
+
+| Campione | Blocco | Senza correzioni di livello e contesto | Con selezione congiunta |
+|---|---:|---:|---:|
+| WikiText-2, 250.000 parole di training | 1 | 5,8598 | 5,8434 |
+| WikiText-2 | 2 | 5,6763 | 5,6357 |
+| Misto locale, 500.000 token di training | 1 | 6,1855 | 6,1170 |
+| Misto locale | 2 | 6,3790 | 6,2923 |
+
+Il confronto isola la lettura su checkpoint ricalibrati. Su WikiText-2
+sono state selezionate le direzioni del contesto. Sul corpus misto
+hanno contribuito anche gli scarti dei livelli. La selezione delle
+colonne di coppia e delle associazioni soggetto-attributo è rimasta
+inattiva su entrambi i campioni.
+
+Su 133 risposte, fornendo ogni volta i token precedenti corretti, la NLL
+sui primi 24 token al massimo passa da 6,6127 a 6,5401. Scambiare le
+domande fra i dialoghi peggiora di più la NLL media della risposta.
+L'effetto sul solo primo token è debole. Per valutare la pertinenza
+delle risposte generate liberamente serve una verifica separata.
 
 ### Quando il grafo cresce
 

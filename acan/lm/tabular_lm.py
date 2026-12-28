@@ -1493,6 +1493,7 @@ class TabularNextTokenModel:
                 s_prior=float(disc_head['s_prior']),
                 s_graph=float(disc_head['s_graph']),
                 s_disc=float(disc_head['s_disc']),
+                role_weights=disc_head.get('role_weights'),
                 has_concept=bool(has_concept),
             )
             for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma'):
@@ -1809,6 +1810,12 @@ class TabularNextTokenModel:
                 if arr is None or tuple(arr.shape) != shp or not np.isfinite(arr).all():
                     raise ValueError(f'Tensore discriminativo disc.{key} mancante o non valido.')
                 loaded_disc[key] = arr.astype(np.float32, copy=False)
+            if d_meta.get('role_weights') is not None:
+                alpha = np.asarray(d_meta['role_weights'], np.float64)
+                if (not d_k or not d_horiz or alpha.shape != (len(d_horiz),)
+                        or not np.isfinite(alpha).all() or np.any(np.abs(alpha) > 1.)):
+                    raise ValueError('Contributi delle coordinate non validi.')
+                loaded_disc['role_weights'] = alpha.tolist()
             head['discriminative'] = loaded_disc
         cm.observed_targets = {'y': head}
         cm.levels = []
