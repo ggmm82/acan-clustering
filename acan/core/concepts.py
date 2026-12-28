@@ -1674,7 +1674,9 @@ class ConceptModel:
             sym_ready = self._materialize_sym_traces(disc_reading, sym_ctx)
             lags = sym_ready['lags']
             traces = sym_ready.get('traces')
-        x_num = data[0] if (d_num > 0 and data[0].shape[1] == d_num) else None
+        if d_num > data[0].shape[1] or (not k_lags and d_num != data[0].shape[1]):
+            return None
+        x_num = data[0][:, -d_num:] if d_num > 0 else None
         if k_lags == 0 and x_num is None:
             return None
         q_c = None
@@ -2761,7 +2763,8 @@ class ConceptModel:
 
     def fit_chunks(self, read, labels=(), encoder=None, progress=None, resume=None, checkpoint=None,
                    checkpoint_rows=0, calibration=None, review_rows=0, outcome=None, calibration_outcome=None,
-                   embeddings=None, scale_rows=None, live_head_rows=None, calibration_symbolic=None, salience=None):
+                   embeddings=None, scale_rows=None, live_head_rows=None, calibration_symbolic=None, salience=None,
+                   numeric_tail=0):
         """Learn from a table too large to hold, reading the rows as they come.
 
         For pure-numeric streams with an external target basis ``embeddings`` and ``outcome``, the
@@ -2770,6 +2773,8 @@ class ConceptModel:
         tables scan all rows so every category is discovered. The main streaming pass then reads
         every row once, growing concepts and layers online while accumulating exact additive sums
         and refining the unified discriminative exponential-family operator.
+        For mixed rows, numeric_tail is the number of trailing standardized predictors
+        to include alongside the symbolic columns in that same operator.
         """
         def unpack(part):                                        # a row, its outcome, and optional symbolic context
             if isinstance(part, tuple):
@@ -3042,12 +3047,14 @@ class ConceptModel:
             pr = (freq + 0.5) / (freq.sum() + 0.5 * categories)
             init_b = np.log(np.maximum(pr, 1e-12)).astype(np.float32)
             if base_sym is not None and base_sym.get('lags') is not None and basis_arr is not None:
+                if not isinstance(numeric_tail, (int, np.integer)) or not 0 <= numeric_tail <= base_data[0].shape[1]:
+                    raise ValueError('Numero di colonne numeriche aggiuntive non valido.')
                 k_lags = int(base_sym['lags'].shape[1])
                 d_emb = int(basis_arr.shape[1])
                 horizons = discriminative.DEFAULT_TRACE_HORIZONS if base_sym.get('doc_starts') is not None else ()
                 sal_arr = salience if salience is not None else base_sym.get('salience')
                 disc = discriminative.ConceptExponentialFamily(
-                    categories, d_emb, k_lags=k_lags, horizons=horizons, d_num=0, k_concepts=k_c,
+                    categories, d_emb, k_lags=k_lags, horizons=horizons, d_num=numeric_tail, k_concepts=k_c,
                     init_E=basis_arr, init_b=init_b, prior=pr, salience=sal_arr,
                     lr=4e-3, k_neg=384, seed=self.seed,
                 )
@@ -3094,7 +3101,7 @@ class ConceptModel:
                 yk,
                 lags=None if (sk is None or disc.k_lags == 0) else sk.get('lags'),
                 doc_starts=None if (sk is None or disc.k_lags == 0) else sk.get('doc_starts'),
-                x_num=dk[0] if disc.d_num > 0 else None,
+                x_num=dk[0][:, -disc.d_num:] if disc.d_num > 0 else None,
                 q_concept=q_c,
                 batch_size=512,
                 epochs=1,

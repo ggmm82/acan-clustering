@@ -42,7 +42,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
   normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
   la soglia accoppiata 1-SE + penalità AIC $3/n$.
 
-### Risultati verificati (ACAN 14.1)
+### Risultati di riferimento (ACAN 14.1, prima della composizione temporale)
 
 **Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
 
@@ -69,7 +69,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
 | **ACAN 14.1 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
 | **ACAN 14.1 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
 
-Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) il modello scala senza plateau fino a **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
+Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) la valutazione riportata è **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
 
 ### Dal testo al prossimo simbolo
 
@@ -82,13 +82,17 @@ attese sotto indipendenza. La SVD ne ricava coordinate compatte.
 il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
 parte del profilo che la media dei gruppi non spiega.
 
-Ogni riga combina queste coordinate con una traccia delle precedenti,
-i profili vicini e le medie del prefisso. Il grafo impara a prevedere la
-colonna mancante, il simbolo successivo, mentre l'operatore discriminativo
-modulato dai concetti affina la base canonica condivisa $E$ in parallelo
-lungo lo stesso flusso. In generazione si aggiorna lo stato del cursore
-via via che il testo cresce, in memoria costante. C'è un solo motore
-unificato: le tabelle senza ordine continuano a usare i propri attributi.
+La codifica sperimentale usa la stessa scoperta tabulare su coppie
+ordinate di simboli e poi sulle coppie di concetti ottenute. Ogni riga
+riceve le appartenenze degli ultimi blocchi completati. Il lettore può
+conservare anche l’identità di un simbolo precedente quando il training
+indica che distinguere i membri del suo gruppo aiuta a prevedere gli esiti.
+Il grafo e il lettore condiviso producono una sola distribuzione.
+
+La [guida al modello](acan/MODEL.md) descrive apprendimento, limiti
+della compressione e inferenza. Per provare la nuova codifica serve un
+addestramento da zero. Le riprese mantengono le coordinate del checkpoint.
+Le tabelle prive di ordine conservano i propri attributi.
 
 ### Quando il grafo cresce
 

@@ -24,6 +24,7 @@ TABULAR_RUNTIME = (
     'core/perspectives.py',
     'core/discriminative.py',
     'core/concepts.py',
+    'core/composition.py',
     'lm/tabular_text.py',
     'lm/tabular_lm.py',
 )
