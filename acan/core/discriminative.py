@@ -823,3 +823,52 @@ def calibrate_fusion(base_log_fn, theta_disc, E, b_disc, y, prior, tolerance=1.0
     if mean_gain <= float(tolerance) * se + optimism:
         return None
     return (float(best_s[0]), float(best_s[1]), float(best_s[2])), best_nll, base_nll
+
+
+class RoleMetric:
+    """Compare context and outcome coordinates in the same categorical basis.
+
+    Factor a regularized second moment once per frozen reading. Cache only
+    O(d^2 + V) values. Project the small query, never a vocabulary square.
+    """
+
+    def __init__(self, basis, prior):
+        n, d = basis.shape
+        self.centre = (np.asarray(prior, np.float64).ravel() @ basis).astype(np.float32)
+        gram = np.zeros((d, d))
+        for a in range(0, n, 4096):
+            block = basis[a:a + 4096].astype(np.float64)
+            gram += block.T @ block
+        self.transform = np.linalg.inv(np.linalg.cholesky(gram / n + 1e-6 * np.eye(d))).T.astype(np.float32)
+        self.inverse_norm = np.empty(n, np.float32)
+        for a in range(0, n, 4096):
+            z = (basis[a:a + 4096] - self.centre) @ self.transform
+            self.inverse_norm[a:a + len(z)] = 1. / np.maximum(np.linalg.norm(z, axis=1), 1e-6)
+
+    def project(self, traces):
+        rows = np.stack(traces, axis=1)
+        z = (rows - self.centre) @ self.transform
+        z /= np.maximum(np.linalg.norm(z, axis=-1, keepdims=True), 1e-6)
+        z[~np.any(rows, axis=-1)] = 0.
+        return z @ self.transform.T
+
+    def features(self, query, basis, cols):
+        n, k, d = query.shape
+        dots = query.reshape(n * k, d) @ (basis[cols] - self.centre).T
+        dots *= self.inverse_norm[cols]
+        np.clip(dots, 0., 1., out=dots)
+        np.square(dots, out=dots)
+        dots *= np.float32(np.sqrt(d))
+        return dots.reshape(n, k, -1).transpose(0, 2, 1)
+
+
+def role_query(reading, prior, context):
+    metric = reading.get('_role_metric')
+    if metric is None:
+        metric = reading['_role_metric'] = RoleMetric(reading['E'], prior)
+    return metric.project(context['traces'])
+
+
+def role_score(reading, query, cols):
+    f = reading['_role_metric'].features(query, reading['E'], cols)
+    return np.einsum('ijk,k->ij', f, np.asarray(reading['role_weights'], np.float32))

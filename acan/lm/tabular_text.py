@@ -11,11 +11,14 @@ table with one row per position ``t``:
 * the last ``L`` columns of ``encode_table`` are the bounded unit-sphere target vector
   ``Y_t = U_y[w_{t+1}]`` of the next token to predict.
 
-Zero hash collisions on the vocabulary, zero n-gram tables, zero discrete identity columns, and
-``O(D)`` constant streaming state per token for exact bulk/cursor parity.
+Selected ordered concept blocks and within-concept cross moments extend the numeric
+row. State size is independent of document length and includes a fixed matrix
+of contrast-by-attribute moments. Exact symbolic lags are carried separately.
 """
 
 from __future__ import annotations
+
+from acan.core.composition import compose_rows, concept_contrasts, relation_rows, split_relevance
 
 import numpy as np
 import pandas as pd
@@ -68,6 +71,52 @@ def _positive_deviance(observed, expected):
     delta = observed - expected
     divergence = observed * np.log(observed / expected) - delta
     return np.where(delta > 0, np.sqrt(np.maximum(2 * divergence, 0.)), 0.)
+
+
+class SequenceSample:
+    """Uniform reservoir of ordered pages from the same pass used for symbol profiles."""
+
+    def __init__(self, seed, page_size=4096, capacity=16):
+        if page_size <= 0 or capacity <= 0:
+            raise ValueError('La capacità del campione deve essere positiva.')
+        self.rng = np.random.default_rng(seed)
+        self.capacity = capacity
+        self.ids = np.empty(page_size, np.int32)
+        self.starts = np.zeros(page_size, bool)
+        self.used = self.seen = 0
+        self.pages = []
+
+    def add(self, doc):
+        offset = 0
+        while offset < len(doc):
+            size = min(len(self.ids) - self.used, len(doc) - offset)
+            self.ids[self.used:self.used + size] = doc[offset:offset + size]
+            self.starts[self.used] = offset == 0 or self.used == 0
+            offset += size
+            self.used += size
+            if self.used == len(self.ids):
+                self._flush()
+
+    def _flush(self):
+        self.seen += 1
+        slot = self.seen - 1 if self.seen <= self.capacity else self.rng.integers(self.seen)
+        if slot < self.capacity:
+            page = self.ids[:self.used].copy(), self.starts[:self.used].copy()
+            if slot == len(self.pages):
+                self.pages.append(page)
+            else:
+                self.pages[slot] = page
+        self.used = 0
+        self.starts.fill(False)
+
+    def finish(self, eos):
+        if self.used:
+            self._flush()
+        if not self.pages:
+            return np.empty(0, np.int32), np.empty(0, bool)
+        ids, starts = (np.concatenate(part) for part in zip(*self.pages))
+        starts[1:] |= ids[:-1] == eos
+        return ids, starts
 
 
 def profile_events(documents, vocabulary, eos, seed, limit=2_000_000, progress=None):
@@ -332,7 +381,8 @@ class MultiViewTabularEncoder:
     """
 
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, far_embeddings=None,
-                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None):
+                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None,
+                 layers=(), selected=None, contrasts=None):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -366,7 +416,102 @@ class MultiViewTabularEncoder:
                 or (self.coordinates.shape[1] and self.coordinates.shape[1] <= self.context_dim)):
             raise ValueError('Coordinate concettuali incompatibili.')
         self.concept_dim = max(0, self.coordinates.shape[1] - self.context_dim)
+        self.contrasts = contrasts
+        if contrasts is not None and (
+                contrasts.ndim != 2 or contrasts.shape[0] != self.vocabulary
+                or not 0 < contrasts.shape[1] <= self.context_dim
+                or not np.isfinite(contrasts).all() or np.any(contrasts[self.eos])):
+            raise ValueError('Contrasti concettuali non validi.')
+        self.layers = tuple(layers)
+        self.selected = tuple(range(len(layers))) if selected is None else tuple(selected)
+        if (any(type(i) is not int or i < 0 or i >= len(layers) for i in self.selected)
+                or self.selected != tuple(sorted(set(self.selected)))):
+            raise ValueError('Scale di composizione non valide.')
+        width = self.coordinates.shape[1]
+        for layer in self.layers:
+            if layer.mean.size != 2 * width:
+                raise ValueError('Dimensioni dei concetti incompatibili tra livelli.')
+            width = len(layer.mass)
         self._names, self._slices = self._build_schema()
+
+    contrasts = None
+    selected = ()
+    layers = ()  # checkpoints predating ordered composition
+
+    @property
+    def relation_width(self):
+        if self.contrasts is None:
+            return 0
+        return self.vocabulary if self.vocabulary <= self.role_dim + 1 else self.role_dim
+
+    def _relations(self, ids, state):
+        # A category can be a useful *value* even if its own concept has no
+        # siblings to contrast. Encode values in the full outcome space.
+        if self.vocabulary <= self.role_dim + 1:
+            attributes = np.eye(self.vocabulary, dtype=np.float32)[ids]
+            attributes -= 1. / self.vocabulary
+        else:
+            attributes = self.target_embeddings[ids, :self.role_dim]
+        return relation_rows(self.contrasts[ids], attributes, state)
+
+    @property
+    def pair_width(self):
+        return (sum(len(self.layers[i].mass) for i in self.selected)
+                + self.relation_width)
+
+    relevance = None
+
+    @property
+    def has_prefix(self):
+        return self.relevance is not None
+
+    def fit_relevance(self, ids, starts, local, seed):
+        if not self.layers:
+            return
+        boundaries = np.where(np.r_[starts[1:], True], np.arange(len(ids)), len(ids))
+        end = np.minimum.accumulate(boundaries[::-1])[::-1]
+        # Draw one supervised outcome per occurrence beyond the exact local columns.
+        i = np.flatnonzero(end > np.arange(len(ids)) + local)
+        first = i + local + 1
+        stop = np.minimum(end[i] + 1, first + 2**len(self.layers))
+        j = np.random.default_rng(seed).integers(first, stop)
+        parent = self.coordinates[:, :self.concept_dim].argmax(1)
+        gain = np.zeros(self.concept_dim)
+        for k, score in split_relevance(parent[ids[i]], ids[i], ids[j], self.vocabulary).items():
+            gain[k] = score
+        if np.any(gain):
+            self.relevance = gain[parent].astype(np.float32)
+            self.relevance[self.eos] = 0.
+            useful = (self.relevance > 0) & (np.bincount(ids, minlength=self.vocabulary) > 0)
+            self.contrasts = concept_contrasts(parent, useful, self.coordinates[:, self.concept_dim:])
+            self._names, self._slices = self._build_schema()
+
+    def prefix_columns(self, lags, previous=None):
+        """One representative of the most informative category beyond the local columns."""
+        best = -1 if previous is None else previous
+        a = 0
+        for b in np.append(np.flatnonzero(lags[:, 0] == self.eos) + 1, len(lags)):
+            if a == b:
+                continue
+            candidates = lags[a:b, -1]
+            score = np.where(candidates >= 0, self.relevance[candidates], 0.)
+            prior = self.relevance[best] if best >= 0 else 0.
+            peaks = np.maximum.accumulate(np.r_[prior, score])
+            improved = score > peaks[:-1]
+            picks = np.maximum.accumulate(np.where(improved, np.arange(len(score)), -1))
+            candidates[:] = np.where(picks < 0, best, candidates[picks])
+            best = -1 if lags[b - 1, 0] == self.eos else candidates[-1]
+            a = b
+        return lags, best
+
+    def composition_arrays(self):
+        arrays = {f'enc.pair.{i}.{k}': v for i, layer in enumerate(self.layers)
+                  for k, v in vars(layer).items()}
+        if self.contrasts is not None:
+            arrays['enc.contrasts'] = self.contrasts
+        if self.has_prefix:
+            arrays['enc.relevance'] = self.relevance
+        return arrays
 
     def _build_schema(self):
         names, slices = [], {}
@@ -390,6 +535,11 @@ class MultiViewTabularEncoder:
         s_glob = len(names)
         names += [f'global_prefix_{j}' for j in range(self.context_dim)]
         names += ['log_prefix_length', 'salience_0']
+        for index in self.selected:
+            layer = self.layers[index]
+            names.extend(f'concept_pair_{2**(index+1)}_{i}' for i in range(len(layer.mass)))
+        if self.contrasts is not None:
+            names.extend(f'concept_relation_{i}' for i in range(self.relation_width))
         slices['global'] = (s_glob, len(names))
         return names, slices
 
@@ -470,12 +620,19 @@ class MultiViewTabularEncoder:
         glob_arr = ec[:-1] / np.maximum(wc[:-1], 1e-6)
         log_pos = np.log1p(np.arange(pos, pos + T).astype(np.float32))[:, None]
         global_x = np.hstack([glob_arr, log_pos, gs])
+        if self.selected:
+            pairs, state['pairs'] = compose_rows(z, self.layers, state['pairs'], self.selected)
+            global_x = np.column_stack((global_x, pairs))
+        if self.contrasts is not None:
+            relation, state['relation'] = self._relations(seg, state['relation'])
+            global_x = np.column_stack((global_x, relation))
         return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views, global_x=global_x)
 
-    def blocks(self, ids, size=8192):
-        """Yield (start, views) with bounded workspace. Only EOS resets the prefix."""
+    def blocks(self, ids, size=8192, *, state=None):
+        """Yield bounded views. Exhausting the iterator advances the supplied cursor state."""
         ids = np.asarray(ids, np.int64).reshape(-1)
-        state = self.initial_state()
+        if state is None:
+            state = self.initial_state()
         for start in range(0, len(ids), size):
             block = ids[start:start + size]
             if block.min() < 0 or block.max() >= self.vocabulary:
@@ -487,7 +644,7 @@ class MultiViewTabularEncoder:
             offset = 0
             for stop in cuts:
                 yield start + offset, self._segment_views(block[offset:stop], state)
-                state = self.initial_state()
+                state.update(self.initial_state())
                 offset = stop
             if offset < len(block):
                 yield start + offset, self._segment_views(block[offset:], state)
@@ -500,7 +657,7 @@ class MultiViewTabularEncoder:
             return dict(
                 local_x=np.zeros((0, self._slices['local'][1] - self._slices['local'][0]), np.float32),
                 ema_views={h: np.zeros((0, self.context_dim), np.float32) for h in self.ema_horizons},
-                global_x=np.zeros((0, self.context_dim + 2), np.float32),
+                global_x=np.zeros((0, self.context_dim + 2 + self.pair_width), np.float32),
             )
         parts = [views for _, views in self.blocks(ids)]
         if len(parts) == 1:
@@ -585,11 +742,13 @@ class MultiViewTabularEncoder:
             ema_den={h: 0.0 for h in self.ema_horizons},
             glob_num=np.zeros(self.context_dim, np.float32),
             glob_den=np.float32(0.),
+            relation=None,
+            pairs=[(None, np.zeros(len(layer.mass), np.float32)) for layer in self.layers],
             pos_in_doc=0,
         )
 
     def step_views(self, state, token, record=True):
-        """Advance causal streaming state by one ``token`` in ``O(D)`` time and return structured view snapshot."""
+        """Advance one symbol with work independent of the total prefix length."""
         token = int(token)
         if token < 0 or token >= self.vocabulary:
             raise ValueError('Token fuori vocabolario nello stato streaming.')
@@ -633,6 +792,14 @@ class MultiViewTabularEncoder:
         glob_vec = glob_num / max(glob_den, floor)
         global_x = np.concatenate([glob_vec, np.array([np.log1p(np.float32(pos)), g_t], np.float32)])
 
+        carry = state.get('pairs', ())
+        if self.selected:
+            pairs, carry = compose_rows(z[None, :], self.layers, carry, self.selected)
+            global_x = np.concatenate((global_x, pairs[0]))
+        relation_state = state.get('relation')
+        if self.contrasts is not None:
+            relation, relation_state = self._relations(np.array([token]), relation_state)
+            global_x = np.concatenate((global_x, relation[0]))
         if token == self.eos:
             next_state = self.initial_state()
         else:
@@ -651,6 +818,7 @@ class MultiViewTabularEncoder:
                 ema_den=ema_den,
                 glob_num=glob_num,
                 glob_den=glob_den,
+                pairs=carry, relation=relation_state,
                 pos_in_doc=pos + 1,
             )
 

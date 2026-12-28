@@ -42,7 +42,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
   normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
   la soglia accoppiata 1-SE + penalità AIC $3/n$.
 
-### Risultati verificati (ACAN 14.1)
+### Risultati di riferimento (ACAN 14.1, prima della composizione temporale)
 
 **Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
 
@@ -69,7 +69,7 @@ Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algorit
 | **ACAN 14.1 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
 | **ACAN 14.1 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
 
-Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) il modello scala senza plateau fino a **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
+Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) la valutazione riportata è **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
 
 ### Dal testo al prossimo simbolo
 
@@ -82,13 +82,87 @@ attese sotto indipendenza. La SVD ne ricava coordinate compatte.
 il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
 parte del profilo che la media dei gruppi non spiega.
 
-Ogni riga combina queste coordinate con una traccia delle precedenti,
-i profili vicini e le medie del prefisso. Il grafo impara a prevedere la
-colonna mancante, il simbolo successivo, mentre l'operatore discriminativo
-modulato dai concetti affina la base canonica condivisa $E$ in parallelo
-lungo lo stesso flusso. In generazione si aggiorna lo stato del cursore
-via via che il testo cresce, in memoria costante. C'è un solo motore
-unificato: le tabelle senza ordine continuano a usare i propri attributi.
+Le coppie ordinate di simboli e poi di concetti formano blocchi di ampiezza
+crescente. Le scale che migliorano il logaritmo della probabilità del
+simbolo successivo nel confronto sul campione entrano nella tabella.
+Per i gruppi in cui distinguere i membri è utile, una statistica a
+dimensione fissa descrive le relazioni ordinate. Per esempio, scambiare
+due colori fra due persone lascia invariate le frequenze ma può
+cambiare le associazioni nella riga.
+
+Per prevedere una classe o un token, il lettore condiviso misura quanto
+ogni concetto cambia le probabilità rispetto ai suoi genitori.
+Se la riga contiene anche medie nello stesso spazio dei possibili esiti,
+il lettore confronta la direzione di ciascun candidato con quella delle
+medie. Nel testo le medie descrivono il contesto a due velocità diverse.
+La calibrazione incrociata decide se usare gli scarti dei livelli, le
+direzioni del contesto, entrambi o nessuno dei due. La scoperta senza
+bersagli conserva il criterio CP.
+
+La [guida al modello](acan/MODEL.md) descrive apprendimento, limiti
+della compressione e inferenza. Per provare la nuova codifica serve un
+addestramento da zero. Le riprese mantengono le coordinate del checkpoint.
+Le tabelle prive di ordine conservano i propri attributi.
+
+### Verifica delle relazioni e della NLL
+
+Il controllo sintetico scambia i colori fra due persone, mantenendo
+invariata la domanda. Le coppie di persone di test sono escluse dal
+training. Ogni domanda ha una risposta di un simbolo. Con il seme 42
+il modello ha dato 192 risposte corrette su 192 anche invertendo le
+frasi. Sullo stesso test il ramo principale (`e3df18d`) risponde
+correttamente a 48 domande su 192. La grammatica è fissa e il
+vocabolario comprende 29 simboli.
+
+Una prova separata usa le città di 20 persone e domande riformulate
+in italiano e inglese. Aggiunge simboli fra la domanda e la fine
+del turno. Elaborare un prefisso molto lungo non garantisce di
+recuperare il fatto richiesto. Le medie esponenziali della nuova
+lettura attenuano gradualmente le osservazioni più lontane.
+
+Da una copia del repository con le dipendenze installate si può ripetere
+la prova con questi comandi.
+
+```bash
+PYTHONPATH=. python benchmarks/role_binding.py --seed 42
+PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 300000
+python -m unittest discover -s tests -p test_level_evidence.py -v
+python -m unittest discover -s tests -p test_composition.py -v
+```
+
+Per confrontare la lettura su WikiText-2, usare una cartella con
+`train.txt`, `valid.txt` e `test.txt`. Il vocabolario è costruito
+solo sul training. Per gli ID binari usare `train.bin`, `validation.bin`
+e `test.bin` (interi a 32 bit senza segno, little-endian, fine
+documento con ID 0). Il corpus misto locale non è incluso.
+
+```bash
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/wikitext-2
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/id --binary --train-size 500000
+```
+
+Seme 42, 32.000 simboli, 4.096 posizioni di calibrazione e due blocchi
+di test disgiunti da 8.192 posizioni ciascuno. I coefficienti restano
+fissi durante il test. La NLL è espressa in nat per simbolo.
+
+| Campione | Blocco | Senza correzioni di livello e contesto | Con selezione congiunta |
+|---|---:|---:|---:|
+| WikiText-2, 250.000 parole di training | 1 | 5,8598 | 5,8434 |
+| WikiText-2 | 2 | 5,6763 | 5,6357 |
+| Misto locale, 500.000 token di training | 1 | 6,1855 | 6,1170 |
+| Misto locale | 2 | 6,3790 | 6,2923 |
+
+Il confronto isola la lettura su checkpoint ricalibrati. Su WikiText-2
+sono state selezionate le direzioni del contesto. Sul corpus misto
+hanno contribuito anche gli scarti dei livelli. La selezione delle
+colonne di coppia e delle associazioni soggetto-attributo è rimasta
+inattiva su entrambi i campioni.
+
+Su 133 risposte, fornendo ogni volta i token precedenti corretti, la NLL
+sui primi 24 token al massimo passa da 6,6127 a 6,5401. Scambiare le
+domande fra i dialoghi peggiora di più la NLL media della risposta.
+L'effetto sul solo primo token è debole. Per valutare la pertinenza
+delle risposte generate liberamente serve una verifica separata.
 
 ### Quando il grafo cresce
 
