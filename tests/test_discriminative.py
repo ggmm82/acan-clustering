@@ -445,6 +445,78 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             # None of the assigned ConceptBank tokens may be control bytes, U+FFFD, or mid-word suffixes
             self.assertTrue(np.all(assigned >= 150), msg=f'Polluted BPE IDs in ConceptBank: {assigned[:10]}')
 
+    def test_torch_engine_parity_and_portability(self):
+        """Hardware-agnostic PyTorch engine matches pure NumPy to < 1e-4 and pickles cleanly."""
+        import pickle
+        self.assertEqual(discriminative.active_backend('numpy'), 'numpy')
+        torch_mod, _ = discriminative._get_torch()
+        if torch_mod is None:
+            self.skipTest('PyTorch not installed; pure-NumPy fallback verified.')
+        self.assertIn(discriminative.active_backend('torch'), ('cpu', 'cuda'))
+
+        for vocab, d in ((64, 32), (1024, 64)):
+            rng = np.random.default_rng(123 + vocab)
+            sal = rng.uniform(0.2, 1.0, vocab).astype(np.float32)
+            prior = rng.uniform(0.1, 1.0, vocab)
+            prior /= prior.sum()
+            kw = dict(
+                k_lags=5, horizons=(12, 64), use_swiglu=True,
+                d_num=8, k_concepts=4, concept_level=0,
+                prior=prior, salience=sal, lr=4e-3, k_neg=128,
+                state_layers=2, win_size=16, state_heads=4, conv_k=4,
+                seed=42, eos=0,
+            )
+            m_np = discriminative.ConceptExponentialFamily(vocab, d, backend='numpy', **kw)
+            m_pt = discriminative.ConceptExponentialFamily(vocab, d, backend='torch', **kw)
+
+            n_rows = 300
+            y = rng.integers(0, vocab, n_rows, dtype=np.int32)
+            lags = rng.integers(-1, vocab, (n_rows, 5), dtype=np.int32)
+            lags[:, 0] = rng.integers(0, vocab, n_rows, dtype=np.int32)
+            ds = (rng.random(n_rows) < 0.05)
+            ds[0] = True
+            x_num = rng.standard_normal((n_rows, 8)).astype(np.float32)
+            q_c = rng.dirichlet(np.ones(4), n_rows).astype(np.float32)
+
+            for _ in range(3):
+                m_np.step_chunk(y, lags=lags, doc_starts=ds, x_num=x_num, q_concept=q_c)
+                m_pt.step_chunk(y, lags=lags, doc_starts=ds, x_num=x_num, q_concept=q_c)
+
+            r_np = m_np.export_reading()
+            r_pt = m_pt.export_reading()
+            for key in ('E', 'b', 'ln_f', 'W_lin', 'W1', 'b1', 'Wv', 'bv', 'W2', 'gamma', 'G', 'B_concept'):
+                diff = float(np.max(np.abs(r_np[key] - r_pt[key])))
+                self.assertLess(diff, 1e-4, msg=f'V={vocab} {key} parity diff={diff:.2e}')
+            for li in range(len(r_np['state_blocks'])):
+                for key in m_np.state_blocks[li].params:
+                    diff = float(np.max(np.abs(r_np['state_blocks'][li][key] - r_pt['state_blocks'][li][key])))
+                    self.assertLess(diff, 1e-4, msg=f'V={vocab} blk{li}.{key} parity diff={diff:.2e}')
+
+            # extract_state_block parity: torch vs numpy vs single-token streaming cursor
+            seq = rng.integers(1, vocab, 280, dtype=np.int64)
+            seq[35] = 0
+            seq[190] = 0
+            h_np, _ = discriminative.extract_state_block(seq, r_pt, chunk_len=32, backend='numpy')
+            h_pt, _ = discriminative.extract_state_block(seq, r_pt, chunk_len=None, backend='torch')
+            st_cur = discriminative.initial_hybrid_state(r_pt, batch=1)
+            h_cur = np.empty_like(h_np)
+            for t, tok in enumerate(seq):
+                h_cur[t], st_cur = discriminative.step_state_stack(st_cur, int(tok), r_pt)
+            self.assertLess(float(np.max(np.abs(h_pt - h_np))), 1e-5)
+            self.assertLess(float(np.max(np.abs(h_pt - h_cur))), 1e-5)
+
+            # Pickle portability (both engine and reading cache) + adapt_concepts continuation
+            blob = pickle.dumps((m_pt, r_pt))
+            m_pt2, r_pt2 = pickle.loads(blob)
+            self.assertIsNone(m_pt2._torch_engine)
+            m_pt2.adapt_concepts(np.array([0, 0, 1, 2, 3]))
+            self.assertEqual(m_pt2.k_concepts, 5)
+            q_c5 = rng.dirichlet(np.ones(5), n_rows).astype(np.float32)
+            m_pt2.step_chunk(y, lags=lags, doc_starts=ds, x_num=x_num, q_concept=q_c5)
+            self.assertEqual(m_pt2.rows_seen, 4 * n_rows)
+            h_pt2, _ = discriminative.extract_state_block(seq[:40], r_pt2, backend='torch')
+            self.assertLess(float(np.max(np.abs(h_pt2 - h_pt[:40]))), 1e-5)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -677,16 +677,17 @@ class MultiViewTabularEncoder:
         state.update(glob_den=wc[-1, 0], glob_num=ec[-1].copy(), pos_in_doc=pos + T)
         glob_arr = ec[:-1] / np.maximum(wc[:-1], 1e-6)
         log_pos = np.log1p(np.arange(pos, pos + T).astype(np.float32))[:, None]
-        global_x = np.hstack([glob_arr, log_pos, gs])
+        global_parts = [glob_arr, log_pos, gs]
         if self.selected:
             pairs, state['pairs'] = compose_rows(z, self.layers, state['pairs'], self.selected)
-            global_x = np.column_stack((global_x, pairs))
+            global_parts.append(pairs)
         if self.contrasts is not None:
             relation, state['relation'] = self._relations(seg, state['relation'])
-            global_x = np.column_stack((global_x, relation))
+            global_parts.append(relation)
         if self.concept_bank is not None:
             bank_arr, state['bank'] = concept_bank_rows(seg, self.concept_bank, state.get('bank'), eos=self.eos)
-            global_x = np.column_stack((global_x, bank_arr))
+            global_parts.append(bank_arr)
+        global_x = np.hstack(global_parts)
         return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views, global_x=global_x)
 
     def blocks(self, ids, size=8192, *, state=None):

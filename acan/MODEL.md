@@ -404,7 +404,7 @@ Il controllo complementare misura la NLL su testi naturali con il vocabolario co
 
 ## Informatica
 
-ACAN 15.0 implementa la teoria descritta nella sezione matematica in algebra lineare densa e sparsa compressa (CSR) su processori multicore standard, senza framework di differenziazione automatica né dipendenza da GPU nell'apprendimento tabellare e sequenziale, con un solo motore unificato, persistenza binaria sicura priva di codice eseguibile ed esportazione autonoma del modello.
+ACAN 15.0 implementa la teoria descritta nella sezione matematica con un unico motore unificato ad accelerazione automatica agnostica all'hardware: utilizza automaticamente PyTorch su GPU CUDA quando disponibile oppure kernel multi-core fusi su CPU (attenzione su finestra scalata, normalizzazione RMS fusa, riduzione sparsa sulle sole righe attive del vocabolario e ottimizzatore multi-tensore a copia nulla sui buffer NumPy), ricadendo in modo trasparente sul riferimento analitico puro NumPy/SciPy in algebra lineare densa e sparsa compressa (CSR) con parità numerica garantita entro la singola precisione, persistenza binaria sicura portabile fra CPU e GPU ed esportazione autonoma del modello.
 
 ---
 
@@ -466,9 +466,14 @@ Siano $n$ e $m$ righe e colonne di una tabella; nel dominio testuale siano $T$ l
 
 ### 6 · Modalità di esecuzione consigliate e dimensionamento hardware
 
-#### 6.1 · Risorse del processo
+#### 6.1 · Risorse del processo e accelerazione automatica
 
-Il motore usa NumPy, SciPy e BLAS sulla CPU. Il costo cresce con le dimensioni delle righe, i concetti attivi, le connessioni e il vocabolario. La memoria di picco comprende anche la proposta di crescita, le matrici temporanee di calibrazione e la scrittura dello stato. Il limite del contenitore riguarda l’intero processo. Il budget interno guida il dimensionamento del grafo.
+Il motore si adatta automaticamente all'hardware disponibile senza modificare l'algoritmo né il formato dei checkpoint:
+- su **GPU CUDA** esegue gli strati di attenzione a stato concettuale ibrido, lo strato SwiGLU Concept-FiLM e l'aggiornamento sparso sui soli simboli attivi direttamente su dispositivo (con blocchi estesi per saturare il parallelismo GPU) e sincronizza i pesi solo al salvataggio o alla calibrazione;
+- su **CPU multi-core** utilizza PyTorch fuso a copia nulla sui buffer NumPy/SciPy/BLAS scalando automaticamente fino a 32 thread in base ai core o alla quota cgroup del contenitore, senza raddoppiare l'impronta in RAM;
+- in assenza di PyTorch ricade automaticamente sul motore analitico puro NumPy/SciPy con parità numerica entro la singola precisione.
+
+Il costo cresce con le dimensioni delle righe, i concetti attivi, le connessioni e il vocabolario. La memoria di picco comprende anche la proposta di crescita, le matrici temporanee di calibrazione e la scrittura dello stato. Il limite del contenitore riguarda l’intero processo e il budget interno guida il dimensionamento del grafo. I checkpoint e gli stati di pausa sono sempre serializzati in forma portabile indipendente dal dispositivo: è possibile mettere in pausa un addestramento su GPU e riprenderlo su CPU o viceversa senza perdita di continuità.
 
 #### 6.2 · Interpretare la curva
 
@@ -476,6 +481,6 @@ Confrontare perdite ottenute sullo stesso vocabolario e sulle stesse posizioni. 
 
 #### 6.3 · Modalità operative raccomandate
 
-1. **Stack Docker isolato con volume persistente (produzione / VPS / server dedicato):** distribuire il file Compose sigillato del rilascio verificato con frontend leggero e servizio worker dedicato su volume persistente, assegnando al worker tutti i core dedicabili (idealmente da $4$ a $8$ core) e la quota massima di RAM libera sul nodo; evitare di limitare il worker a $1$ singolo core quando l'host dispone di più core.
-2. **Esecuzione nativa locale su workstation Linux/macOS:** per addestramenti esplorativi o dataset molto grandi in ambiente controllato, l'esecuzione diretta in ambiente virtuale Python 3.12 elimina l'overhead di virtualizzazione e sfrutta direttamente la banda di memoria della workstation e lo storage NVMe locale.
-3. **Ripresa.** Prima di aggiornare il nodo usare la pausa con salvataggio. Per trasferire il modello verificare sul destinatario la versione del lettore e la RAM richiesta dai conteggi, dai momenti e dalla distribuzione sul vocabolario.
+1. **Stack Docker isolato con volume persistente (VPS / server dedicato / nodo GPU):** distribuire il file Compose del rilascio verificato con frontend leggero e servizio worker dedicato su volume persistente, assegnando al worker tutti i core dedicabili (fino a $32$ thread automatici) e la quota massima di RAM libera; se il nodo dispone di una GPU NVIDIA con runtime CUDA esposto al contenitore, il motore la rileva e la utilizza automaticamente.
+2. **Esecuzione nativa locale su workstation Linux/macOS (CPU o GPU):** per addestramenti esplorativi o dataset molto grandi in ambiente controllato, l'esecuzione diretta in ambiente virtuale Python 3.12 elimina l'overhead di virtualizzazione e sfrutta direttamente tutti i core CPU, l'eventuale GPU CUDA e lo storage NVMe locale.
+3. **Ripresa portabile.** Prima di aggiornare o migrare il nodo usare la pausa con salvataggio. Lo stato salvato e il checkpoint binario sono identici su CPU multi-core, GPU CUDA e puro NumPy: per trasferire il modello è sufficiente verificare sul destinatario la versione del lettore e la RAM richiesta dai conteggi, dai momenti e dalla distribuzione sul vocabolario.

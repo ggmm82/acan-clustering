@@ -27,14 +27,14 @@ def _effective_cpu_quota():
 
 
 def _configure_blas_threads():
-    """Set BLAS/OpenMP threads from ACAN_LM_THREADS or cgroup CPU quota (capped at 8) before NumPy loads."""
+    """Set BLAS/OpenMP/PyTorch threads from ACAN_LM_THREADS or cgroup CPU quota (capped at 32) before NumPy/Torch load."""
     explicit = os.environ.get('ACAN_LM_THREADS', '').strip()
     if explicit.isdigit() and int(explicit) > 0:
-        threads = str(min(int(explicit), 32))
+        threads = str(min(int(explicit), 64))
         for var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
             os.environ[var] = threads
         return int(threads)
-    threads = str(max(1, min(_effective_cpu_quota(), 8)))
+    threads = str(max(1, min(_effective_cpu_quota(), 32)))
     for var in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
         os.environ.setdefault(var, threads)
     return int(threads)

@@ -6,8 +6,7 @@ la modellazione linguistica generativa attraverso **due soli pilastri**: una sol
 codifica causale testo-tabella (`tabular-next`) e un unico motore algoritmico
 integrato multi-concetto (`ConceptModel`), senza motori separati, senza tabelle
 di n-grammi, senza memorie associative esterne e senza attenzione quadratica.
-Motore algebrico su CPU (NumPy/SciPy + OpenBLAS multi-thread), PyTorch
-opzionale. Richiede Python 3.12 o successivo.
+Accelerazione automatica agnostica all'hardware: PyTorch su GPU CUDA quando disponibile oppure kernel multi-core fusi su CPU a copia nulla (con fallback analitico esatto in puro NumPy/SciPy). Richiede Python 3.12 o successivo.
 
 ## Il modello unico (ACAN 15.0)
 
@@ -107,7 +106,8 @@ trasforma una sequenza di qualsiasi lunghezza in righe tabellari causali:
 
 - Su 3 passate consecutive su WikiText-2 (`500k × 3 = 1,5M` token, `val@8192`), ACAN 15.0 migliora `v10` a ogni passata di **−0,095 / −0,107 / −0,202 nat** (`5,7685 → 5,6959 → 5,8080` contro `5,8638 → 5,8028 → 6,0098`).
 - Parità numerica sul checkpoint `v11` da 2M: `save/load max_diff = 0,00`, `bulk vs cursore O(1) max_diff = 2,15e-6`, compatibilità di lettura confermata sui checkpoint `v4`–`v10`.
-- **Contesto a 300.000 token:** prefill in **23,49 s** su 2 vCPU (`prob_sum = 1,000000`, `peak_rss = 839 MiB`, memoria di stato strettamente costante $\mathcal{O}(1)$).
+- **Contesto a 300.000 token (`d=128`, `L=2`):** prefill in **15,87 s** su 2 vCPU con accelerazione automatica PyTorch CPU (`18.898 tok/s`, **+33%** rispetto ai `21,08 s` in puro NumPy; memoria di stato strettamente costante $\mathcal{O}(1)$).
+- **Accelerazione automatica su 250k token WikiText-2 (`d=128`, `V=31.998`, 2 vCPU):** `193,6 s` (`eval_nll = 6,0001`) contro `222,7 s` (`eval_nll = 5,9996`) in puro NumPy — parità numerica esatta (`< 1e-4` su tutti i parametri) e scalabilità automatica su più core CPU (fino a 32 thread) e GPU CUDA.
 
 #### 3. Dialogo ChatML, concetti simultanei, relazioni e lungo contesto
 
@@ -177,20 +177,17 @@ Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 15.0 è un motore algebrico **interamente su CPU** (algebra lineare densa e
-sparsa OpenBLAS/NumPy/SciPy, senza dipendenza da PyTorch né framework autodiff):
-**una GPU non accelera il motore unificato**; le prestazioni e la capacità del
-modello dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM
-disponibile**. Il worker adatta automaticamente thread BLAS
-(`OPENBLAS_NUM_THREADS`, fino a 8 thread per processo in base alla quota cgroup
-CPU o a `ACAN_LM_THREADS`) e capacità concettuale al budget di memoria
-(`ACAN_LM_MEMORY`).
+ACAN 15.0 usa **un solo algoritmo e un solo formato checkpoint (`v11` `.safetensors`)** su qualunque macchina, accelerando automaticamente in base all'hardware disponibile (nessuna configurazione manuale richiesta):
 
-| Profilo macchina | Risorse consigliate | Corpus consigliato | Configurazione Docker |
+- **GPU NVIDIA CUDA:** rileva automaticamente CUDA ed esegue gli strati `HybridConceptStateBlock`, `SwiGLU Concept-FiLM`, il campionamento softmax sparso sulle sole righe attive e `_foreach` AdamW direttamente su GPU (con blocchi estesi `C=128, B=8`).
+- **CPU multi-core (AVX2 / AVX-512 / Apple Silicon):** utilizza kernel PyTorch fusi (`SDPA`, `F.rms_norm`, `_foreach` AdamW) **a copia nulla** sui buffer NumPy (zero RAM duplicata) scalando automaticamente fino a **32 thread** in base ai core o alla quota cgroup (`ACAN_LM_THREADS` opzionale).
+- **Fallback puro NumPy/SciPy:** in assenza di PyTorch (o con `ACAN_BACKEND=numpy`) esegue il riferimento analitico esatto con parità numerica `< 1e-4`. I checkpoint e gli stati di pausa sono 100% portabili fra GPU, CPU e puro NumPy.
+
+| Profilo macchina | Risorse | Corpus consigliato | Configurazione Docker |
 |---|---|---|---|
 | **VPS leggero / prototipi** | 2–4 vCPU, 4–8 GB RAM | 1–10M token | `ACAN_LM_CPUS=2..4`, `ACAN_LM_MEMORY=4g..6g` |
-| **Workstation / server medio (consigliato)** | 8–16 core CPU, 16–32 GB RAM | 10–100M token | `ACAN_LM_CPUS=8`, `ACAN_LM_MEMORY=16g..24g` |
-| **Server dedicato** | 16–32 core CPU, 64+ GB RAM | 100M+ token | `ACAN_LM_CPUS=8..16`, `ACAN_LM_MEMORY=48g+` |
+| **Workstation / server multi-core** | 8–32 core CPU, 16–64 GB RAM | 10–100M+ token | `ACAN_LM_CPUS=8..32`, `ACAN_LM_MEMORY=16g..48g` |
+| **Nodo con GPU NVIDIA CUDA** | GPU CUDA (8–24+ GB VRAM) + 4–16 CPU | 50M–1B+ token | Esporre runtime NVIDIA/CUDA al contenitore worker |
 
 ## Installazione per lo sviluppo
 
