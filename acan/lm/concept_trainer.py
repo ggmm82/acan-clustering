@@ -138,7 +138,7 @@ def record_answers(directory, model, tokenizer, state, questions=None, new_token
         for q_idx, question in enumerate(questions or QUESTIONS):
             ids = tokenizer(chat_prompt(question))['input_ids']
             evidence = []
-            produced = model.generate(ids, new_tokens, stop=stop, temperature=.7, seed=q_idx, evidence=evidence)
+            produced = model.generate(ids, new_tokens, stop=stop, temperature=.5, top_p=.9, seed=q_idx, evidence=evidence)
             answers.append(dict(question=question, answer=readable(tokenizer, produced).strip()))
             paths.append(answer_path(model, ids, produced, tokenizer, state, evidence))
     entry = dict(step=state['step'], tokens_trained=state.get('tokens_trained'), validation_nll=state.get('validation_nll'),

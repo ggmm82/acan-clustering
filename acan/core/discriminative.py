@@ -1242,8 +1242,8 @@ class ConceptExponentialFamily:
         return theta, (h_pre, sig, s1, zv, h, h_mod, g_row, q32, rms_inv, normed)
 
     def lr_scale(self):
-        """Smooth decay that stays responsive on 45M+ token streams while annealing late-stage variance."""
-        return float(max(0.15, 1.0 / np.sqrt(1.0 + self.rows_seen / 2_000_000.0)))
+        """Smooth decay that stays responsive on 45M-200M+ token streams while annealing late-stage variance."""
+        return float(max(0.25, 1.0 / np.sqrt(1.0 + self.rows_seen / 10_000_000.0)))
 
     def step_batch(self, y, *, lags=None, traces=None, x_num=None, q_concept=None,
                    last_salient=None, lr_scale=None):

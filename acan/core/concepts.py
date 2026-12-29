@@ -4438,7 +4438,7 @@ class ConceptModel:
             d_head, d_loss = self._calibrate_discriminative(
                 None, dict(prior=prior), th_d_in, y, best_cond, best_persp, data, tol_p,
                 out.get('disc'), sym_ctx=sym_ctx, log_base=eval_p,
-                max_rows=(256 if is_large else 512), max_steps=1,
+                max_rows=512, max_steps=6,
             )
             if d_head is not None and d_loss is not None:
                 best_disc = d_head

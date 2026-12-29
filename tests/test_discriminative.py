@@ -407,6 +407,44 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             rel = abs(fd - an) / max(abs(fd), abs(an), 1e-2)
             self.assertLess(rel, 2e-2, msg=f'Gradient mismatch on {name}: an={an}, fd={fd}')
 
+    def test_nucleus_sampling_and_clean_bpe_concept_bank(self):
+        from acan.lm.tabular_lm import _draw_token
+        probs = np.array([0.45, 0.35, 0.05, 0.05, 0.05, 0.05], dtype=np.float64)
+        self.assertEqual(_draw_token(probs, temperature=0.0, top_p=0.5), 0)
+        rng = np.random.default_rng(123)
+        draws = {_draw_token(probs, temperature=1.0, top_p=0.75, rng=rng) for _ in range(100)}
+        self.assertTrue(draws.issubset({0, 1}), msg=f'Unexpected tail draw under top_p=0.75: {draws}')
+
+        # Verify whole-word BPE filter excludes control bytes & mid-word suffixes from ConceptBank slots
+        V = 600
+        def decode_tok(ids):
+            t = int(ids[0])
+            if t == 0:
+                return '<eos>'
+            if t == 1:
+                return '\x02'
+            if t == 2:
+                return '\ufffd'
+            if t < 150:
+                return f'suff{t}'       # mid-word BPE fragment (no leading space)
+            return f' parola{t}'        # whole-word / word-start BPE token
+
+        rng_seq = np.random.default_rng(9)
+        docs = []
+        for _ in range(40):
+            base = rng_seq.integers(150, V, size=120)
+            # Inject mid-word fragments and control tokens frequently
+            base[::7] = rng_seq.integers(1, 150, size=len(base[::7]))
+            docs.append(np.concatenate([base, [0]]))
+        lm = TabularNextTokenModel(V, eos=0, embed_dim=16, auto_dim=False, seed=3, decode=decode_tok)
+        enc = lm._ensure_causal_encoder(docs)
+        bank = enc.concept_bank
+        if bank is not None and bank.width > 0:
+            assigned = np.flatnonzero(bank.slot_of >= 0)
+            self.assertGreater(len(assigned), 0)
+            # None of the assigned ConceptBank tokens may be control bytes, U+FFFD, or mid-word suffixes
+            self.assertTrue(np.all(assigned >= 150), msg=f'Polluted BPE IDs in ConceptBank: {assigned[:10]}')
+
 
 if __name__ == '__main__':
     unittest.main()

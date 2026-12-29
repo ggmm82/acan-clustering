@@ -39,7 +39,7 @@ CONCEPT_MEMORY_FORMAT = 'acan-unified-tabular-concept-model/v10'
 STATE_CONCEPT_FORMAT = 'acan-unified-tabular-concept-model/v11'
 
 
-def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
+def _draw_token(probabilities, temperature=0.0, seed=0, rng=None, top_p=1.0):
     probs = np.asarray(probabilities, dtype=np.float64).reshape(-1)
     probs = np.maximum(probs, 0.0)
     total = float(probs.sum())
@@ -55,6 +55,17 @@ def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
         log_p -= log_p.max()
         probs = np.exp(log_p)
         probs /= probs.sum()
+    p_cut = float(top_p if top_p is not None else 1.0)
+    if 0.0 < p_cut < 1.0 and len(probs) > 1:
+        order = np.argsort(probs)[::-1]
+        sorted_p = probs[order]
+        cum = np.cumsum(sorted_p)
+        k = int(np.searchsorted(cum, p_cut, side='left')) + 1
+        keep = order[:min(max(k, 1), len(probs))]
+        kept_p = probs[keep]
+        kept_p = kept_p / max(float(kept_p.sum()), 1e-300)
+        gen = np.random.default_rng(int(seed)) if rng is None else rng
+        return int(keep[int(gen.choice(len(keep), p=kept_p))])
     gen = np.random.default_rng(int(seed)) if rng is None else rng
     return int(gen.choice(len(probs), p=probs))
 
@@ -292,6 +303,34 @@ class TabularNextTokenModel:
             ey_u = np.where(ey_n > 1e-8, ey_sub / np.maximum(ey_n, 1e-8), 0.0)
             profiles = np.hstack((ex_u, 0.5 * ey_u)).astype(np.float64)
             observed_types = np.flatnonzero(mass > 0)
+            valid_bank = None
+            if self.decode is not None:
+                valid_bank = np.zeros(self.vocabulary, dtype=bool)
+                word_start = np.zeros(self.vocabulary, dtype=bool)
+                for vid in observed_types:
+                    iv = int(vid)
+                    if iv == self.eos:
+                        continue
+                    try:
+                        txt = str(self.decode([iv]))
+                    except Exception:
+                        txt = ''
+                    stripped = txt.strip()
+                    if not stripped or '\ufffd' in txt or not stripped.isprintable():
+                        continue
+                    if any(ord(ch) < 32 for ch in txt if ch not in '\t\n\r'):
+                        continue
+                    valid_bank[iv] = True
+                    # On BPE vocabularies, word-initial tokens carry a leading space; exclude
+                    # mid-word suffixes (e.g. "-icidio", "-mità") from polluting CP concept slots.
+                    if (txt[0].isspace() or txt[0] in ('\u0120', '\u2581')) and len(stripped) >= 3:
+                        if sum(1 for ch in stripped if ch.isalpha()) >= 2:
+                            word_start[iv] = True
+                if self.vocabulary > 512 and int(word_start.sum()) >= 256:
+                    valid_bank = word_start
+                clean_types = np.flatnonzero((mass > 0) & valid_bank)
+                if len(clean_types) >= 32:
+                    observed_types = clean_types
             if len(observed_types) <= 1024:
                 ids = observed_types
             else:
@@ -308,19 +347,6 @@ class TabularNextTokenModel:
             coordinates = np.hstack(layer.concept_coordinates(profiles, e_far, mass))
             part = cohesive_concept_partition(layer, profiles, mass)
             if int(part.max()) >= 0:
-                valid_bank = None
-                if self.decode is not None:
-                    valid_bank = np.ones(self.vocabulary, dtype=bool)
-                    for vid in np.flatnonzero((mass > 0) & (part >= 0)):
-                        if int(vid) == self.eos:
-                            valid_bank[int(vid)] = False
-                            continue
-                        try:
-                            txt = str(self.decode([int(vid)]))
-                        except Exception:
-                            txt = ''
-                        if not txt or '\ufffd' in txt or not txt.strip():
-                            valid_bank[int(vid)] = False
                 concept_bank = fit_concept_bank(
                     part, e_far, e_y, mass, sal, eos=self.eos, valid_mask=valid_bank,
                 )
@@ -1195,19 +1221,21 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None, evidence=None):
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, top_p=1.0,
+                 seed=0, cursor=None, evidence=None):
         """Decode tokens directly from the model's predictive distribution (no external guards)."""
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
         stop_set = {int(t) for t in (stop or ()) if t is not None}
         temp = float(temperature) if temperature is not None else 0.0
+        p_cut = float(top_p) if top_p is not None else 1.0
         rng = np.random.default_rng(int(seed))
         prompt_list = [int(t) for t in prompt]
         cur = self.cursor(prompt_list) if cursor is None else cursor
         produced = []
         for _ in range(max(0, n_new)):
             dist = cur.distribution()
-            token = _draw_token(dist, temperature=temp, rng=rng)
+            token = _draw_token(dist, temperature=temp, rng=rng, top_p=p_cut)
             if stop_set and token in stop_set:
                 break
             if evidence is not None:
