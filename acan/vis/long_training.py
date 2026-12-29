@@ -795,6 +795,9 @@ def _tabular_footprint_view(item):
     disc_level = live.get('disc_level') if live.get('disc_level') is not None else shape.get('disc_level')
     use_swiglu = bool(shape.get('use_swiglu'))
     sal_horizons = shape.get('sal_horizons') or []
+    state_layers = int(shape.get('state_layers') or 0)
+    state_heads = int(shape.get('state_heads') or 0)
+    win_size = int(shape.get('win_size') or 0)
     bank_slots = int(shape.get('bank_slots') or 0)
     bank_width = int(shape.get('bank_width') or 0)
     relation_width = int(shape.get('relation_width') or 0)
@@ -826,12 +829,14 @@ def _tabular_footprint_view(item):
             extras_disc.append(f"tracce salienti congelate ({', '.join(str(h) for h in sal_horizons)})")
         if extras_disc:
             disc_txt += ' · ' + ' · '.join(extras_disc)
+    state_txt = (f'{state_layers} strati · {state_heads} teste (finestra locale W={win_size} + stato ricorrente illimitato O(1))'
+                 if state_layers > 0 else '—')
     bank_txt = (f'{bank_slots:,} slot coesivi ({bank_width:,} col.) · decadimento incrociato nullo'
                 if bank_slots > 0 else '—')
     rel_txt = f'{relation_width:,} col. ortogonali (lettura congelata)' if relation_width > 0 else '—'
 
     panel = html.Div([
-        html.H6('Come il testo diventa una tabella multi-concetto per il grafo gerarchico (ACAN 14.1)', className='mt-3 mb-1'),
+        html.H6('Come il testo diventa una tabella multi-concetto con stato ibrido lineare (ACAN 15.0)', className='mt-3 mb-1'),
         html.Ul([
             html.Li([html.B('Una riga per posizione. '),
                      f"Il grafo legge le informazioni causali già disponibili ({horizons_txt}). "
@@ -840,18 +845,20 @@ def _tabular_footprint_view(item):
             html.Li("La CP sui profili lessicali scopre autonomamente slot concettuali coesivi e ortogonali (banca multi-concetto "
                     "a decadimento incrociato nullo) e relazioni soggetto–attributo a lettura congelata su contesti lunghi."),
             html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione e combina gerarchia a concetti, "
-                    "operatore condizionale, prospettive ortogonali e testa discriminativa SwiGLU Concept-FiLM con tracce salienti congelate."),
+                    "operatore condizionale, prospettive ortogonali e strati di attenzione a stato concettuale ibrido O(T)/O(1) "
+                    "(finestra causale locale + stato lineare ricorrente illimitato) modulati da SwiGLU Concept-FiLM."),
         ], className='small mb-0'),
     ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
 
     rows = [
         ('Modello e tabella', [
-            ('Architettura', 'ACAN 14.1 · unico ConceptModel tabellare multi-concetto (zero n-gram, zero memoria episodica, zero ontologie manuali)'),
+            ('Architettura', 'ACAN 15.0 · unico ConceptModel tabellare con attenzione a stato ibrido O(T)/O(1) (zero attenzione quadratica, zero n-gram, zero ontologie manuali)'),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
             ('Blocchi causali della riga', horizons_txt),
             ('Banca multi-concetto (CP)', bank_txt),
             ('Associazioni relazionali', rel_txt),
+            ('Attenzione a stato ibrido', state_txt),
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
             ('Modulazione Concept-FiLM', disc_txt),
@@ -1021,55 +1028,97 @@ def graph_section(item):
 MAX_GRAPH_CONCEPTS_PER_LEVEL = 8
 
 
-def _level_label(layer, total):
+def _level_label(layer, total, is_bank=False):
+    if is_bank:
+        return {1: 'Contesto (ingresso)', 2: 'Slot Concettuali Ortogonali (CP)', 3: 'Composizione Multi-Concetto'}.get(layer, f'Livello {layer}')
     if layer == 1:
-        return 'Livello 1 · generale'
-    return f'Livello {layer}' + (' · foglie' if layer == total else '')
+        return 'Livello 1 · concetti generali'
+    return f'Livello {layer}' + (' · foglie predittive' if layer == total else ' · specializzazione')
 
 
-def _short_word(words):
+def _short_word(words, limit=2):
+    picked = []
     for w in (words or []):
         s = str(w).strip()
-        if s:
-            return s[:14] + ('…' if len(s) > 14 else '')
-    return '—'
+        if s and s not in picked:
+            picked.append(s[:12] + ('…' if len(s) > 12 else ''))
+            if len(picked) >= limit:
+                break
+    return ', '.join(picked) if picked else '—'
 
 
 def _concept_name(n):
+    if n.get('kind') == 'bank_slot':
+        return ', '.join((n.get('enters') or ())[:4]) or f"Slot {n.get('concept', 0)}"
+    if n.get('kind') in ('bank_root', 'bank_compose'):
+        return n.get('role') or n.get('id')
     return f"{', '.join((n.get('enters') or [])[:2])} → {', '.join((n.get('follows') or [])[:2])}"
 
 
 def _node_badge(n, show_head=False):
+    kind = n.get('kind')
+    if kind == 'bank_root':
+        return '<b>Contesto</b><br>tutti i simboli'
+    if kind == 'bank_compose':
+        return '<b>Composizione</b><br>stato multi-concetto'
+    if kind == 'bank_slot':
+        m_cnt = int(n.get('members') or 0)
+        dim_s = int(n.get('dim') or 0)
+        head_lbl = f"Slot {n['concept']} ({m_cnt} sim · {dim_s}d)" if m_cnt else f"Slot {n['concept']}"
+        return f"<b>{head_lbl}</b><br>{_short_word(n.get('enters'), limit=3)}"
     prefix = f"V{n['group']}·C{n['concept']}" if show_head else f"C{n['concept']}"
     mass = f"{n['mass']:.2%}" if n['mass'] < .01 else f"{n['mass']:.1%}"
-    return f"{prefix} ({mass})<br>{_short_word(n.get('enters'))} → {_short_word(n.get('follows'))}"
+    ent = _short_word(n.get('enters'), limit=1)
+    fol = _short_word(n.get('follows'), limit=2)
+    return f"<b>{prefix}</b> ({mass})<br>{ent} → {fol}"
+
+
+def _network_graph_legend(has_bank=False):
+    swatch = lambda style: html.Span(style={**dict(display='inline-block', width='18px', height='12px',
+                                                   marginRight='6px', verticalAlign='middle'), **style})
+    items = [
+        (swatch(dict(background='#1c7ed6', borderRadius='50%')), 'Concetto generale (Livello 1)'),
+        (swatch(dict(background='#5c7cfa', borderRadius='50%')), 'Specializzazione intermedia'),
+        (swatch(dict(background='#0ca678', borderRadius='50%')), 'Foglia predittiva'),
+        *([(swatch(dict(background='#e67700', borderRadius='3px')), 'Slot Concettuale Ortogonale (Banca CP, decadimento incrociato nullo)')] if has_bank else []),
+        (swatch(dict(borderTop='3px solid #2c6fbb', height='0', marginTop='5px')), 'Eredità gerarchica / flusso multi-concetto (spessore = peso)'),
+        (swatch(dict(borderTop='3px dashed #d9480f', height='0', marginTop='5px')), 'Confine / co-attivazione sullo stesso livello'),
+    ]
+    return html.Div(
+        [html.Span([mark, html.Span(text)], className='small me-3 d-inline-block') for mark, text in items],
+        className='border rounded px-2 py-1 mt-1 bg-white',
+    )
 
 
 def network_graph_view(graph):
-    """The inspectable top-down graph of concepts, abstractions and multi-parent sub-concepts."""
+    """The inspectable, self-explanatory multi-concept graph (hierarchical CP DAG + orthogonal concept views)."""
     if not graph or not graph.get('nodes'):
         return None
     heads = sorted({int(n.get('group', 1)) for n in graph['nodes']})
+    group_labels = {int(k): str(v) for k, v in (graph.get('group_labels') or {}).items()}
     default_head = heads[0] if heads else 1
-    head_options = ([dict(label=f'Punto di vista {h}', value=h) for h in heads]
-                    + ([dict(label='Tutte le viste (principali)', value=0)] if len(heads) > 1 else []))
+    head_options = ([dict(label=group_labels.get(h, f'Punto di vista {h}'), value=h) for h in heads]
+                    + ([dict(label='Tutte le viste (mappa multi-concetto)', value=0)] if len(heads) > 1 else []))
+    has_bank = any(n.get('kind') == 'bank_slot' for n in graph['nodes'])
     selector = (dbc.Row([
-        dbc.Col(html.Small('Vista:', className='text-muted fw-semibold'), width='auto'),
+        dbc.Col(html.Small('Dimensione / Vista:', className='text-muted fw-semibold'), width='auto'),
         dbc.Col(dbc.RadioItems(id='lm-network-head', options=head_options, value=default_head, inline=True,
                                persistence=True, persistence_type='session', className='small')),
     ], className='align-items-center mb-1') if len(heads) > 1 else
-        html.Div(dbc.RadioItems(id='lm-network-head', options=[dict(label='Vista 1', value=default_head)],
+        html.Div(dbc.RadioItems(id='lm-network-head', options=[dict(label=group_labels.get(default_head, 'Vista 1'), value=default_head)],
                                 value=default_head, style={'display': 'none'})))
-    note = html.P(f"Sono visibili {len(graph['nodes'])} nodi su {graph.get('total', len(graph['nodes']))}. "
-                  "Il campione segue i rami dal generale al particolare. Le linee blu collegano i livelli. "
-                  "Il grigio indica un solo figlio principale con un unico padre. "
-                  "Due nodi possono avere le stesse parole più frequenti e distribuzioni diverse. "
-                  "Seleziona un nodo per vedere i legami e la quota dei genitori rappresentata.",
-                  className='small text-muted mt-1')
-    return html.Div([html.H6('Il grafo ispezionabile dei concetti, strato per strato', className='mt-3'),
+    note = html.P(
+        f"Sono visibili {len(graph['nodes'])} nodi su {graph.get('total', len(graph['nodes']))}. "
+        "Ogni nodo mostra le parole distintive rispetto alla media del corpus (contesto in ingresso → esiti predetti) "
+        "oppure gli slot concettuali ortogonali scoperti dalla CP. "
+        "Seleziona un nodo per leggere i legami, la quota ereditata dai genitori e i simboli rappresentativi.",
+        className='small text-muted mt-1 mb-1',
+    )
+    return html.Div([html.H6('Grafo multi-concetto autoesplicativo (gerarchia CP e dimensioni ortogonali)', className='mt-3'),
                      selector,
                      dcc.Graph(id='lm-network-graph', figure=network_graph_figure(graph, head=default_head),
                                config={'displayModeBar': False}),
+                     _network_graph_legend(has_bank=has_bank),
                      dcc.Store(id='lm-network-data', data=graph), html.Div(id='lm-network-info'), note])
 
 
@@ -1079,6 +1128,7 @@ def network_graph_figure(graph, selected=None, head=1):
     if not all_nodes:
         return go.Figure()
     heads = sorted({int(n.get('group', 1)) for n in all_nodes})
+    group_labels = {int(k): str(v) for k, v in (graph.get('group_labels') or {}).items()}
     chosen_head = int(head) if head is not None else (heads[0] if heads else 1)
     if chosen_head > 0 and chosen_head not in heads:
         chosen_head = heads[0]
@@ -1088,6 +1138,7 @@ def network_graph_figure(graph, selected=None, head=1):
     pool = [n for n in all_nodes if chosen_head == 0 or n.get('group') == chosen_head]
     layers = sorted({n['layer'] for n in pool})
     total_layers = max(layers) if layers else 1
+    is_bank_view = chosen_head > 0 and any(n.get('kind') == 'bank_slot' for n in pool)
 
     # Keep any neighbor of the selected concept visible even if outside top-8 mass.
     pinned = set()
@@ -1103,16 +1154,18 @@ def network_graph_figure(graph, selected=None, head=1):
 
     visible_nodes, omitted = [], 0
     place = {}
+    cap_per_layer = 16 if is_bank_view else MAX_GRAPH_CONCEPTS_PER_LEVEL
     for lyr in layers:
         in_layer = sorted([n for n in pool if n['layer'] == lyr], key=lambda n: (-n['mass'], n['group'], n['concept']))
-        top = in_layer[:MAX_GRAPH_CONCEPTS_PER_LEVEL]
+        top = in_layer[:cap_per_layer]
         top_ids = {n['id'] for n in top}
-        extra = [n for n in in_layer[MAX_GRAPH_CONCEPTS_PER_LEVEL:] if n['id'] in pinned and n['id'] not in top_ids]
+        extra = [n for n in in_layer[cap_per_layer:] if n['id'] in pinned and n['id'] not in top_ids]
         row_nodes = sorted(top + extra, key=lambda n: (n['group'], -n['mass'], n['concept']))
         omitted += max(0, len(in_layer) - len(row_nodes))
         count = len(row_nodes)
+        spacing = 1.55 if is_bank_view else 1.45
         for idx, n in enumerate(row_nodes):
-            x_pos = (idx - (count - 1) / 2.) * 1.35
+            x_pos = (idx - (count - 1) / 2.) * spacing
             place[n['id']] = (x_pos, float(lyr))
             visible_nodes.append(n)
 
@@ -1121,6 +1174,9 @@ def network_graph_figure(graph, selected=None, head=1):
     if selected in place:
         shown = [e for e in edges_pool if selected in (e['source'], e['target'])]
         near = {selected} | {e['source'] for e in shown} | {e['target'] for e in shown}
+    elif is_bank_view:
+        shown = list(edges_pool)
+        near = None
     else:
         strongest, by_child = {}, {}
         for e in edges_pool:
@@ -1146,22 +1202,60 @@ def network_graph_figure(graph, selected=None, head=1):
         inside = e['kind'] == 'legge'
         xs = [x0, (x0 + x1) / 2., x1]
         ys = [y0, y0 - .22, y1] if inside else [y0, (y0 + y1) / 2., y1]
-        rel = 'legge nel contesto' if inside else ('continuità' if e.get('continuation') else 'specializza in')
+        rel = ('legge nel contesto' if inside else
+               'slot ortogonale' if e.get('kind') == 'slot' else
+               'continuità' if e.get('continuation') else 'specializza in')
         pshare = f" · quota padre {e['parent_share']:.0%}" if not inside and 'parent_share' in e else ''
         strength = e.get('parent_share', e['weight']) if not inside else e['weight']
+        edge_color = ('rgba(217,72,15,.65)' if inside else
+                      'rgba(230,119,0,.58)' if e.get('kind') == 'slot' else
+                      '#adb5bd' if e.get('continuation') else 'rgba(44,111,187,.52)')
         figure.add_scatter(x=xs, y=ys, mode='lines', showlegend=False, hoverinfo='text',
                            hovertext=f"{e['source']} → {e['target']} ({rel}) · peso {e['weight']:.2f}{pshare}",
-                           line=dict(width=1.3 + 4. * min(float(strength), 1.),
+                           line=dict(width=1.4 + 3.8 * min(float(strength), 1.),
                                      dash='dot' if inside else 'solid',
-                                     color=('rgba(217,72,15,.65)' if inside else
-                                            '#adb5bd' if e.get('continuation') else 'rgba(44,111,187,.52)')))
+                                     color=edge_color))
 
     faded = lambda n: near is not None and n['id'] not in near
     level_palette = {1: '#1c7ed6', total_layers: '#0ca678'}
-    node_colors = [
-        '#dee2e6' if faded(n) else ('#d9480f' if n['id'] == selected else level_palette.get(n['layer'], '#5c7cfa'))
-        for n in visible_nodes
-    ]
+    def _node_color(n):
+        if faded(n):
+            return '#dee2e6'
+        if n['id'] == selected:
+            return '#d9480f'
+        k = n.get('kind')
+        if k == 'bank_slot':
+            return '#e67700'
+        if k == 'bank_root':
+            return '#1c7ed6'
+        if k == 'bank_compose':
+            return '#0ca678'
+        return level_palette.get(n['layer'], '#5c7cfa')
+
+    def _node_symbol(n):
+        k = n.get('kind')
+        if k == 'bank_slot':
+            return 'square'
+        if k == 'bank_compose':
+            return 'diamond'
+        return 'circle'
+
+    def _node_hover(n):
+        k = n.get('kind')
+        if k == 'bank_slot':
+            return (f"<b>Slot Concettuale Ortogonale {n['concept']}</b> "
+                    f"({int(n.get('members') or 0):,} simboli · {int(n.get('dim') or 0)} col. ortogonali)<br>"
+                    f"Parole tipiche scoperte dalla CP: {', '.join(n.get('enters') or ())}<br>"
+                    "Decadimento incrociato nullo: gli altri slot restano intatti.")
+        if k in ('bank_root', 'bank_compose'):
+            return f"<b>{n.get('role', n['id'])}</b><br>{', '.join(n.get('enters') or ())}"
+        g_idx = int(n.get('group', 1))
+        g_name = group_labels.get(g_idx, f'vista {g_idx}')
+        return (f"<b>{n.get('role', 'concetto').capitalize()} {n['id']}</b> "
+                f"({g_name} · {n['mass']:.1%})<br>"
+                f"Contesto distintivo: {', '.join(n.get('enters') or ())}<br>"
+                f"Token distintivi predetti: {', '.join(n.get('follows') or ())}")
+
     show_head = chosen_head == 0 and len(heads) > 1
     figure.add_scatter(
         x=[place[n['id']][0] for n in visible_nodes],
@@ -1171,37 +1265,34 @@ def network_graph_figure(graph, selected=None, head=1):
         textposition='bottom center',
         showlegend=False,
         customdata=[n['id'] for n in visible_nodes],
-        textfont=dict(size=11, color=['#adb5bd' if faded(n) else '#212529' for n in visible_nodes]),
+        textfont=dict(size=10.5, color=['#adb5bd' if faded(n) else '#212529' for n in visible_nodes]),
         marker=dict(
-            size=[18 + 28 * min(float(n['mass']), 1.) for n in visible_nodes],
-            color=node_colors,
+            size=[20 + 26 * min(float(n['mass']), 1.) for n in visible_nodes],
+            color=[_node_color(n) for n in visible_nodes],
+            symbol=[_node_symbol(n) for n in visible_nodes],
             line=dict(width=2, color='#ffffff'),
         ),
-        hovertext=[
-            f"<b>{n.get('role', 'concetto').capitalize()} {n['id']}</b> (vista {n['group']} · {n['mass']:.1%})<br>"
-            f"Contesto riconosciuto: {', '.join(n.get('enters') or ())}<br>"
-            f"Token predetti: {', '.join(n.get('follows') or ())}"
-            for n in visible_nodes
-        ],
+        hovertext=[_node_hover(n) for n in visible_nodes],
         hoverinfo='text',
     )
     max_cols = max(1, max(sum(1 for n in visible_nodes if n['layer'] == lyr) for lyr in layers))
-    half_span = max(2.2, (max_cols * 1.35) / 2. + .7)
-    view_title = f'Punto di vista {chosen_head}' if chosen_head > 0 else 'Tutte le viste'
+    spacing = 1.55 if is_bank_view else 1.45
+    half_span = max(2.4, (max_cols * spacing) / 2. + .8)
+    view_title = group_labels.get(chosen_head, f'Punto di vista {chosen_head}') if chosen_head > 0 else 'Tutte le viste (mappa multi-concetto)'
     extra_note = f' · principali su +{omitted} concetti minori' if omitted > 0 else ''
     figure.update_layout(
-        height=max(260, 155 * len(layers) + 85),
-        margin=dict(l=180, r=30, t=45, b=45),
+        height=max(290, 160 * len(layers) + 95),
+        margin=dict(l=215, r=30, t=48, b=50),
         plot_bgcolor='#f8f9fa',
-        title=f'Gerarchia dei concetti ({view_title}{extra_note})',
+        title=f'Grafo dei concetti · {view_title}{extra_note}',
         uirevision=f'network-graph:{chosen_head}',
         clickmode='event',
         hovermode='closest',
         xaxis=dict(visible=False, range=[-half_span, half_span]),
         yaxis=dict(
             tickvals=[float(lyr) for lyr in layers],
-            ticktext=[_level_label(lyr, total_layers) for lyr in layers],
-            range=[max(layers) + .55, min(layers) - .4],
+            ticktext=[_level_label(lyr, total_layers, is_bank=is_bank_view) for lyr in layers],
+            range=[max(layers) + .6, min(layers) - .45],
             gridcolor='rgba(0,0,0,0.06)',
             zeroline=False,
         ),
@@ -1210,16 +1301,30 @@ def network_graph_figure(graph, selected=None, head=1):
 
 
 def network_graph_info(graph, selected):
-    """What a chosen concept is: its layer, where its positions come from and go to in the layers around, and its tokens."""
+    """Self-explanatory inspector card for any selected hierarchical concept or orthogonal multi-concept slot."""
     by = {n['id']: n for n in graph['nodes']}
     if selected not in by:
         return None
     n = by[selected]
+    group_labels = {int(k): str(v) for k, v in (graph.get('group_labels') or {}).items()}
+    v_label = group_labels.get(int(n.get('group', 1)), f"vista {n.get('group', 1)}")
+    if n.get('kind') == 'bank_slot':
+        return dbc.Alert([
+            html.Div([html.B(f"Slot Concettuale Ortogonale {n['concept']}"),
+                      f" ({v_label}) · {int(n.get('members') or 0):,} simboli · {int(n.get('dim') or 0)} coordinate ortogonali"]),
+            html.Div([html.B('Parole distintive scoperte dalla CP: '), ', '.join(n.get('enters') or ()) or '—'], className='small mt-1'),
+            html.Div('Questo slot si aggiorna solo quando compare un simbolo della sua famiglia semantica, '
+                     'mantenendo intatti tutti gli altri concetti estratti dal contesto.', className='small text-muted mt-1'),
+        ], color='warning', className='py-2 px-3 my-2 small')
     out = sorted([e for e in graph['edges'] if e['source'] == selected], key=lambda e: -e['weight'])
     into = sorted([e for e in graph['edges'] if e['target'] == selected],
                   key=lambda e: -(e.get('parent_share', e['weight'])))
-    out_label = lambda e: 'le sue posizioni vanno nello strato dopo in' if e['kind'] == 'porta a' else 'legge nel contesto'
-    in_label = lambda e: 'le sue posizioni arrivano dallo strato prima da' if e['kind'] == 'porta a' else 'è letto da'
+    out_label = lambda e: ('contribuisce a' if e['kind'] == 'slot' else
+                           'si specializza nello strato successivo in' if e['kind'] == 'porta a' else
+                           'confine condiviso con')
+    in_label = lambda e: ('riceve da' if e['kind'] == 'slot' else
+                          'eredita dallo strato superiore da' if e['kind'] == 'porta a' else
+                          'confine condiviso con')
     in_metric = lambda e: (f"{e['parent_share']:.0%} delle posizioni" if e['kind'] == 'porta a' and 'parent_share' in e
                            else f"{e['weight']:.2f}")
     rows = [html.Tr([html.Td(in_label(e)), html.Td(f"{e['source']} · {_concept_name(by[e['source']])}"), html.Td(in_metric(e))])
@@ -1230,9 +1335,10 @@ def network_graph_info(graph, selected):
     coverage = (f" · {n['parent_count']} genitori, quota visibile {n['displayed_share']:.1%}"
                 if n.get('parent_count') else '')
     return html.Div([html.P([html.B(f"{role_title} {n['id']}"), coverage,
-                             f" (livello {n['layer']}, punto di vista {n['group']}, {n['mass']:.1%} della vista) · "
-                             f"contesto riconosciuto: {', '.join(n['enters'])} · token predetti: {', '.join(n['follows'])}"],
-                            className='small mb-1'),
+                             f" (livello {n['layer']}, {v_label}, massa {n['mass']:.1%}) · ",
+                             html.B('contesto distintivo: '), ', '.join(n.get('enters') or ()) or '—', ' · ',
+                             html.B('esiti distintivi predetti: '), ', '.join(n.get('follows') or ()) or '—'],
+                            className='small mb-1 mt-2'),
                      dbc.Table(html.Tbody(rows), size='sm', bordered=True, className='small') if rows else
                      html.P('Nessun altro collegamento nel campione visibile.', className='small text-muted')])
 
@@ -1317,14 +1423,14 @@ layout = html.Div([
          dbc.Accordion([dbc.AccordionItem([
              dbc.Label('Modello generativo'),
              dcc.Dropdown(id='lm-long-architecture', clearable=False, value='tabular-next',
-                          options=[dict(label='ACAN 14.1 · tabellare unificato a grafo di concetti', value='tabular-next')]),
+                          options=[dict(label='ACAN 15.0 · tabellare unificato a grafo di concetti e stato ibrido', value='tabular-next')]),
              html.Small("Il testo diventa una tabella di profili, appartenenze, residui, banca multi-concetto (CP), "
                         "associazioni relazionali congelate e tracce del prefisso. Lo stesso ConceptModel delle tabelle "
-                        "predice il prossimo simbolo.", className='text-muted d-block mb-2'),
+                        "combina il grafo gerarchico con l'attenzione a stato concettuale ibrido O(T)/O(1) per predire il prossimo simbolo.", className='text-muted d-block mb-2'),
              dbc.Row([dbc.Col(dbc.InputGroup([dbc.InputGroupText('Salva ogni'), dbc.Input(id='lm-long-save', type='number', value=10, min=1, max=10000), dbc.InputGroupText('passi')]), md=6),
                       dbc.Col(dbc.InputGroup([dbc.InputGroupText('Tieni per sempre ogni'), dbc.Input(id='lm-long-milestone', type='number', value=100, min=0, max=10000000), dbc.InputGroupText('passi')]), md=6)],
                      className='mb-1'),
-             html.Small("Ogni corpus viene letto in streaming additivo (una o più passate configurabili) con continuità esatta fra testi della stessa coda (warm-start da checkpoint v10, retrocompatibile v4–v9) e revisione morfogenetica periodica (validata paired 1-SE). "
+             html.Small("Ogni corpus viene letto in streaming additivo (una o più passate configurabili) con continuità esatta fra testi della stessa coda (warm-start da checkpoint v11, retrocompatibile v4–v10) e revisione morfogenetica periodica (validata paired 1-SE). "
                         "Si salva periodicamente, a ogni pausa e alla fine; «0» non tiene salvataggi permanenti.", className='text-muted d-block mb-2'),
              dbc.Label('Profilo del modello'),
              dcc.Dropdown(id='lm-long-tabular-profile', clearable=False, value='auto', options=[

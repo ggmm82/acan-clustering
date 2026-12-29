@@ -1,4 +1,4 @@
-"""Unified Discriminative Concept-Indexed Exponential-Family Operator (ACAN 14).
+"""Unified Discriminative Concept-Indexed Exponential-Family Operator (ACAN 15.0).
 
 Refines a shared canonical target/symbol basis ``E in R^{V x d}`` and a concept-modulated
 exponential-family natural parameter ``theta(x, S)`` directly by exact log-likelihood residuals
@@ -420,12 +420,619 @@ class DenseAdam:
         param += eff_lr * (self.m / bc1) / (np.sqrt(self.v / bc2) + self.eps)
 
 
+DEFAULT_STATE_LAYERS = 2
+DEFAULT_STATE_WIN_SIZE = 64
+DEFAULT_STATE_CONV_K = 4
+
+
+def _rmsnorm_fwd(x, w, eps=1e-5):
+    inv = np.float32(1.0) / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(eps))
+    n = x * inv
+    return n * w, (n, inv)
+
+
+def _rmsnorm_bwd(dy, w, cache):
+    n, inv = cache
+    axes = tuple(range(dy.ndim - 1))
+    dw = np.sum(dy * n, axis=axes)
+    dn = dy * w
+    dot = np.mean(dn * n, axis=-1, keepdims=True)
+    dx = inv * (dn - n * dot)
+    return dx, dw
+
+
+def _silu_fwd(x):
+    xc = np.clip(x, -20.0, 20.0)
+    s = np.float32(1.0) / (np.float32(1.0) + np.exp(-xc))
+    return x * s, (x, s)
+
+
+def _silu_bwd(dy, cache):
+    x, s = cache
+    return dy * (s * (np.float32(1.0) + x * (np.float32(1.0) - s)))
+
+
+def _auto_state_heads(d, preferred=4):
+    """Pick the largest head count <= preferred that evenly divides d."""
+    d_i = max(1, int(d))
+    for cand in (int(preferred), 4, 2, 1):
+        if cand >= 1 and d_i % cand == 0:
+            return cand
+    return 1
+
+
+class HybridConceptStateBlock:
+    """Strictly O(T)-time, O(1)-memory Algebraic Concept-State attention layer (ACAN 15).
+
+    Combines in a single unified causal block:
+    - Pre-RMSNorm + causal depthwise short convolution (K=4) with exact EOS segment masking;
+    - ``h_win`` exact sliding-window causal softmax heads (fixed window W, multi-scale ALiBi
+      relative decay slopes, exact ring-buffer carry across chunks and EOS resets) in O(T * W) = O(T);
+    - ``h_rec`` unbounded gated linear concept-state heads (S_t = alpha_t S_{t-1} + beta_t k_t v_t^T,
+      data-dependent retention alpha_t and write gate beta_t, exact carry across 300k+ tokens) in O(T);
+    - SiLU output gate + Pre-RMSNorm SwiGLU FFN with residual connections.
+
+    Provides exact chunkwise parallel forward/backward AND exact O(W + dh^2) = O(1)-memory
+    single-token streaming cursor ``step_token`` with floating-point parity across arbitrary EOS resets.
+    """
+
+    def __init__(self, d, n_heads=4, h_win=None, win_size=DEFAULT_STATE_WIN_SIZE,
+                 conv_k=DEFAULT_STATE_CONV_K, h_mult=3, lr=4e-3, seed=0):
+        rng = np.random.default_rng(int(seed))
+        self.d = int(d)
+        self.n_heads = _auto_state_heads(self.d, n_heads)
+        if h_win is None:
+            self.h_win = 3 if self.n_heads >= 4 else (1 if self.n_heads >= 2 else 1)
+        else:
+            self.h_win = int(min(max(0, int(h_win)), self.n_heads))
+        self.h_rec = self.n_heads - self.h_win
+        self.win_size = max(1, int(win_size))
+        self.dh = self.d // self.n_heads
+        self.conv_k = max(1, int(conv_k))
+        self.H_ffn = max(self.d, int(self.d * int(h_mult)))
+        s_in = np.float32(1.0 / np.sqrt(max(self.d, 1)))
+        s_out = np.float32(0.5 / np.sqrt(max(self.d, 1)))
+
+        self.ln1 = np.ones(self.d, dtype=np.float32)
+        self.conv_w = np.zeros((self.conv_k, self.d), dtype=np.float32)
+        self.conv_w[0] = 1.0
+        if self.conv_k > 1:
+            self.conv_w[1:] = (rng.standard_normal((self.conv_k - 1, self.d)) * 0.05).astype(np.float32)
+        self.conv_b = np.zeros(self.d, dtype=np.float32)
+
+        self.Wqkvg = (rng.standard_normal((self.d, 4 * self.d)) * s_in).astype(np.float32)
+        self.Wo = (rng.standard_normal((self.d, self.d)) * s_out).astype(np.float32)
+
+        if self.h_win > 1:
+            self.alibi_slopes = np.geomspace(0.25, 0.03, self.h_win).astype(np.float32)
+        elif self.h_win == 1:
+            self.alibi_slopes = np.array([0.08], dtype=np.float32)
+        else:
+            self.alibi_slopes = np.zeros(0, dtype=np.float32)
+
+        if self.h_rec > 0:
+            self.Wab = (rng.standard_normal((self.d, 2 * self.h_rec)) * s_in).astype(np.float32)
+            init_a = np.linspace(2.2, 4.6, self.h_rec, dtype=np.float32)
+            init_b = np.zeros(self.h_rec, dtype=np.float32)
+            self.bab = np.concatenate([init_a, init_b]).astype(np.float32)
+        else:
+            self.Wab = np.zeros((self.d, 0), dtype=np.float32)
+            self.bab = np.zeros(0, dtype=np.float32)
+
+        self.ln2 = np.ones(self.d, dtype=np.float32)
+        self.W1 = (rng.standard_normal((self.d, self.H_ffn)) * s_in).astype(np.float32)
+        self.Wv = (rng.standard_normal((self.d, self.H_ffn)) * s_in).astype(np.float32)
+        self.W2 = (rng.standard_normal((self.H_ffn, self.d)) * np.float32(0.5 / np.sqrt(max(self.H_ffn, 1)))).astype(np.float32)
+
+        self.params = ['ln1', 'conv_w', 'conv_b', 'Wqkvg', 'Wo', 'ln2', 'W1', 'Wv', 'W2']
+        if self.h_rec > 0:
+            self.params += ['Wab', 'bab']
+        self.lr = float(lr)
+        self.opts = {
+            name: DenseAdam(getattr(self, name).shape, lr=lr,
+                            wd=(0.0 if name in ('ln1', 'ln2', 'conv_b', 'bab') else 1e-4))
+            for name in self.params
+        }
+
+    def init_state(self, B=1):
+        w_buf = max(self.win_size - 1, 0)
+        return (
+            np.zeros((B, self.conv_k - 1, self.d), dtype=np.float32),
+            np.zeros((B, self.h_win, w_buf, self.dh), dtype=np.float32),
+            np.zeros((B, self.h_win, w_buf, self.dh), dtype=np.float32),
+            np.zeros((B, w_buf), dtype=bool),
+            np.zeros((B, self.h_rec, self.dh, self.dh), dtype=np.float32),
+        )
+
+    def forward_chunk(self, x, state=None, doc_starts=None, need_cache=True):
+        """Process ``x: (B, C, d)`` with exact EOS segment masking ``doc_starts: (B, C)``."""
+        B, C, d = x.shape
+        H, dh = self.n_heads, self.dh
+        hw, hr, W = self.h_win, self.h_rec, self.win_size
+        w_buf = max(W - 1, 0)
+        if state is None:
+            conv_buf, K_buf, V_buf, valid_buf, S0 = self.init_state(B)
+        else:
+            conv_buf, K_buf, V_buf, valid_buf, S0 = state
+
+        ds = np.zeros((B, C), dtype=bool) if doc_starts is None else np.asarray(doc_starts, dtype=bool)
+        if ds[:, 0].any():
+            keep0 = ~ds[:, 0]
+            kf = keep0.astype(np.float32)
+            conv_buf = conv_buf * kf[:, None, None]
+            if hw > 0 and w_buf > 0:
+                K_buf = K_buf * kf[:, None, None, None]
+                V_buf = V_buf * kf[:, None, None, None]
+                valid_buf = valid_buf & keep0[:, None]
+            if hr > 0:
+                S0 = S0 * kf[:, None, None, None]
+
+        xn, c_ln1 = _rmsnorm_fwd(x, self.ln1)
+
+        seg_id = np.cumsum(ds.astype(np.int32), axis=1)
+        buf_seg_c = np.zeros((B, self.conv_k - 1), dtype=np.int32)
+        seg_pad_c = np.concatenate([buf_seg_c, seg_id], axis=1)
+        x_pad = np.concatenate([conv_buf, xn], axis=1)
+        xc = np.broadcast_to(self.conv_b, (B, C, d)).copy()
+        conv_masks = []
+        for k in range(self.conv_k):
+            start = self.conv_k - 1 - k
+            if k == 0:
+                xc += xn * self.conv_w[0]
+                conv_masks.append(None)
+            else:
+                m_k = (seg_pad_c[:, start:start + C] == seg_id).astype(np.float32)
+                xc += (x_pad[:, start:start + C, :] * m_k[:, :, None]) * self.conv_w[k]
+                conv_masks.append(m_k)
+        if self.conv_k > 1:
+            keep_tail_c = (seg_pad_c[:, -self.conv_k + 1:] == seg_id[:, -1:]).astype(np.float32)
+            next_conv_buf = x_pad[:, -self.conv_k + 1:, :] * keep_tail_c[:, :, None]
+        else:
+            next_conv_buf = conv_buf
+        xc_act, c_csilu = _silu_fwd(xc)
+
+        xc2 = xc_act.reshape(B * C, d)
+        qkvg = (xc2 @ self.Wqkvg).reshape(B, C, 4, H, dh)
+        Q_all = qkvg[:, :, 0].transpose(0, 2, 1, 3)
+        K_all = qkvg[:, :, 1].transpose(0, 2, 1, 3)
+        V_all = qkvg[:, :, 2].transpose(0, 2, 1, 3)
+        G_out, c_gout = _silu_fwd(qkvg[:, :, 3].reshape(B, C, d))
+
+        O_parts = []
+        win_cache = None
+        next_K_buf, next_V_buf, next_valid_buf = K_buf, V_buf, valid_buf
+        if hw > 0:
+            Qw, Kw, Vw = Q_all[:, :hw], K_all[:, :hw], V_all[:, :hw]
+            K_cat = np.concatenate([K_buf, Kw], axis=2) if w_buf > 0 else Kw
+            V_cat = np.concatenate([V_buf, Vw], axis=2) if w_buf > 0 else Vw
+            L_kv = w_buf + C
+            if w_buf > 0:
+                buf_seg_w = np.where(valid_buf, 0, -1).astype(np.int32)
+                seg_kv = np.concatenate([buf_seg_w, seg_id], axis=1)
+            else:
+                seg_kv = seg_id
+
+            q_pos = (w_buf + np.arange(C, dtype=np.int32))[:, None]
+            k_pos = np.arange(L_kv, dtype=np.int32)[None, :]
+            dist = q_pos - k_pos
+            in_win = (dist >= 0) & (dist < W)
+            same_seg_w = (seg_id[:, :, None] == seg_kv[:, None, :])
+            mask_w = in_win[None, :, :] & same_seg_w
+
+            inv_sq = np.float32(1.0 / np.sqrt(max(dh, 1)))
+            scores = np.matmul(Qw, K_cat.transpose(0, 1, 3, 2)) * inv_sq
+            alibi = (-self.alibi_slopes[:, None, None] * np.maximum(dist, 0).astype(np.float32)[None, :, :])
+            scores = scores + alibi[None, :, :, :]
+            scores = np.where(mask_w[:, None, :, :], scores, np.float32(-1e9))
+            mx = scores.max(axis=-1, keepdims=True)
+            ex = np.where(mask_w[:, None, :, :], np.exp(scores - mx), np.float32(0.0))
+            P_w = ex / np.maximum(ex.sum(axis=-1, keepdims=True), np.float32(1e-30))
+            O_w = np.matmul(P_w, V_cat)
+            O_parts.append(O_w)
+
+            if w_buf > 0:
+                last_seg = seg_id[:, -1:]
+                next_valid_buf = (seg_kv[:, -w_buf:] == last_seg)
+                nv_f = next_valid_buf.astype(np.float32)[:, None, :, None]
+                next_K_buf = K_cat[:, :, -w_buf:, :] * nv_f
+                next_V_buf = V_cat[:, :, -w_buf:, :] * nv_f
+            if need_cache:
+                win_cache = (Qw, K_cat, V_cat, P_w, inv_sq)
+
+        rec_cache = None
+        S_next = S0
+        if hr > 0:
+            Qr, Kr, Vr = Q_all[:, hw:], K_all[:, hw:], V_all[:, hw:]
+            q_inv = np.float32(1.0) / np.sqrt(np.sum(Qr * Qr, axis=-1, keepdims=True) + np.float32(1e-5))
+            k_inv = np.float32(1.0) / np.sqrt(np.sum(Kr * Kr, axis=-1, keepdims=True) + np.float32(1e-5))
+            Qn = Qr * q_inv
+            Kn = Kr * k_inv
+
+            ab = (xc2 @ self.Wab + self.bab).reshape(B, C, 2, hr).transpose(0, 3, 1, 2)
+            a_pre = np.clip(ab[:, :, :, 0], -15.0, 15.0)
+            b_pre = np.clip(ab[:, :, :, 1], -15.0, 15.0)
+            log_alpha = -np.logaddexp(0.0, -a_pre.astype(np.float64))
+            alpha = np.exp(log_alpha).astype(np.float32)
+            beta = (np.float32(1.0) / (np.float32(1.0) + np.exp(-b_pre))).astype(np.float32)
+            Ke = Kn * beta[:, :, :, None]
+
+            Gamma = np.cumsum(log_alpha, axis=-1)
+            same_seg_r = (seg_id[:, :, None] == seg_id[:, None, :])
+            tril = np.tril(np.ones((C, C), dtype=bool))[None, :, :] & same_seg_r
+            diff_G = Gamma[:, :, :, None] - Gamma[:, :, None, :]
+            tril_h = tril[:, None, :, :]
+            M = np.where(tril_h, np.exp(np.where(tril_h, diff_G, -100.0)), 0.0).astype(np.float32)
+
+            QK = np.matmul(Qn, Ke.transpose(0, 1, 3, 2))
+            A = QK * M
+            O_intra = np.matmul(A, Vr)
+
+            in_seg0 = (seg_id == 0)[:, None, :]
+            eG = np.where(in_seg0, np.exp(Gamma), 0.0).astype(np.float32)
+            Q_dec = Qn * eG[:, :, :, None]
+            O_r = O_intra + np.matmul(Q_dec, S0)
+            O_parts.append(O_r)
+
+            last_seg_mask = (seg_id == seg_id[:, -1:])[:, None, :]
+            G_last = Gamma[:, :, -1:]
+            still_seg0 = (seg_id[:, -1] == 0).astype(np.float32)[:, None, None, None]
+            eG_last = np.exp(G_last).astype(np.float32)[:, :, :, None] * still_seg0
+            eG_tail = np.where(last_seg_mask, np.exp(np.where(last_seg_mask, G_last - Gamma, -100.0)), 0.0).astype(np.float32)
+            S_next = S0 * eG_last + np.matmul((Ke * eG_tail[:, :, :, None]).transpose(0, 1, 3, 2), Vr)
+            if need_cache:
+                rec_cache = (Vr, q_inv, k_inv, Qn, Kn, Ke, alpha, beta, M, QK, A, eG, Q_dec, S0)
+
+        O_h = np.concatenate(O_parts, axis=1) if len(O_parts) > 1 else O_parts[0]
+        O_flat = O_h.transpose(0, 2, 1, 3).reshape(B, C, d)
+        O_gated = O_flat * G_out
+        x1 = x + (O_gated.reshape(B * C, d) @ self.Wo).reshape(B, C, d)
+
+        x1n, c_ln2 = _rmsnorm_fwd(x1, self.ln2)
+        x1n2 = x1n.reshape(B * C, d)
+        s1, c_s1 = _silu_fwd(x1n2 @ self.W1)
+        hv = x1n2 @ self.Wv
+        hm = s1 * hv
+        y = x1 + (hm @ self.W2).reshape(B, C, d)
+
+        cache = None
+        if need_cache:
+            cache = (
+                x, c_ln1, x_pad, conv_masks, xc_act, c_csilu,
+                G_out, c_gout, O_flat, O_gated, win_cache, rec_cache,
+                c_ln2, x1n2, c_s1, s1, hv, hm,
+            )
+        return y, (next_conv_buf, next_K_buf, next_V_buf, next_valid_buf, S_next), cache
+
+    def backward_chunk(self, dy, cache):
+        (
+            x, c_ln1, x_pad, conv_masks, xc_act, c_csilu,
+            G_out, c_gout, O_flat, O_gated, win_cache, rec_cache,
+            c_ln2, x1n2, c_s1, s1, hv, hm,
+        ) = cache
+        B, C, d = x.shape
+        H, dh = self.n_heads, self.dh
+        hw, hr = self.h_win, self.h_rec
+        w_buf = max(self.win_size - 1, 0)
+        grads = {}
+
+        dy2 = dy.reshape(B * C, d)
+        grads['W2'] = hm.T @ dy2
+        dhm = dy2 @ self.W2.T
+        dh1_pre = _silu_bwd(dhm * hv, c_s1)
+        dhv = dhm * s1
+        grads['W1'] = x1n2.T @ dh1_pre
+        grads['Wv'] = x1n2.T @ dhv
+        dx1_ffn, grads['ln2'] = _rmsnorm_bwd((dh1_pre @ self.W1.T + dhv @ self.Wv.T).reshape(B, C, d), self.ln2, c_ln2)
+        dx1 = dy + dx1_ffn
+
+        dx1_2 = dx1.reshape(B * C, d)
+        grads['Wo'] = O_gated.reshape(B * C, d).T @ dx1_2
+        dO_gated = (dx1_2 @ self.Wo.T).reshape(B, C, d)
+        dO_flat = dO_gated * G_out
+        dG_out_pre = _silu_bwd(dO_gated * O_flat, c_gout)
+        dO_h = dO_flat.reshape(B, C, H, dh).transpose(0, 2, 1, 3)
+
+        dQ_parts, dK_parts, dV_parts = [], [], []
+        dab = None
+
+        if hw > 0:
+            Qw, K_cat, V_cat, P_w, inv_sq = win_cache
+            dOw = dO_h[:, :hw]
+            dP = np.matmul(dOw, V_cat.transpose(0, 1, 3, 2))
+            dV_cat = np.matmul(P_w.transpose(0, 1, 3, 2), dOw)
+            dot_p = np.sum(dP * P_w, axis=-1, keepdims=True)
+            dS = P_w * (dP - dot_p) * inv_sq
+            dQw = np.matmul(dS, K_cat)
+            dK_cat = np.matmul(dS.transpose(0, 1, 3, 2), Qw)
+            dQ_parts.append(dQw)
+            dK_parts.append(dK_cat[:, :, w_buf:, :] if w_buf > 0 else dK_cat)
+            dV_parts.append(dV_cat[:, :, w_buf:, :] if w_buf > 0 else dV_cat)
+
+        if hr > 0:
+            Vr, q_inv, k_inv, Qn, Kn, Ke, alpha, beta, M, QK, A, eG, Q_dec, S0 = rec_cache
+            dOr = dO_h[:, hw:]
+            dA = np.matmul(dOr, Vr.transpose(0, 1, 3, 2))
+            dVr = np.matmul(A.transpose(0, 1, 3, 2), dOr)
+            dQ_dec = np.matmul(dOr, S0.transpose(0, 1, 3, 2))
+            dQK = dA * M
+            dM_M = (dA * QK) * M
+            dQn = np.matmul(dQK, Ke) + dQ_dec * eG[:, :, :, None]
+            dKe = np.matmul(dQK.transpose(0, 1, 3, 2), Qn)
+
+            dGamma = np.sum(dM_M, axis=-1) - np.sum(dM_M, axis=-2) + np.sum(dQ_dec * Q_dec, axis=-1)
+            dlog_alpha = np.cumsum(dGamma[:, :, ::-1], axis=-1)[:, :, ::-1]
+            da_pre = dlog_alpha * (np.float32(1.0) - alpha)
+            dbeta = np.sum(dKe * Kn, axis=-1)
+            db_pre = dbeta * (beta * (np.float32(1.0) - beta))
+            dKn = dKe * beta[:, :, :, None]
+
+            dQr = q_inv * (dQn - Qn * np.sum(dQn * Qn, axis=-1, keepdims=True))
+            dKr = k_inv * (dKn - Kn * np.sum(dKn * Kn, axis=-1, keepdims=True))
+            dQ_parts.append(dQr)
+            dK_parts.append(dKr)
+            dV_parts.append(dVr)
+            dab = np.stack([da_pre, db_pre], axis=-1).transpose(0, 2, 3, 1).reshape(B * C, 2 * hr)
+
+        dQ = np.concatenate(dQ_parts, axis=1) if len(dQ_parts) > 1 else dQ_parts[0]
+        dK = np.concatenate(dK_parts, axis=1) if len(dK_parts) > 1 else dK_parts[0]
+        dV = np.concatenate(dV_parts, axis=1) if len(dV_parts) > 1 else dV_parts[0]
+        dqkvg = np.stack([
+            dQ.transpose(0, 2, 1, 3),
+            dK.transpose(0, 2, 1, 3),
+            dV.transpose(0, 2, 1, 3),
+            dG_out_pre.reshape(B, C, H, dh),
+        ], axis=2).reshape(B * C, 4 * d)
+
+        xc2 = xc_act.reshape(B * C, d)
+        grads['Wqkvg'] = xc2.T @ dqkvg
+        dxc_act_2 = dqkvg @ self.Wqkvg.T
+        if hr > 0 and dab is not None:
+            grads['Wab'] = xc2.T @ dab
+            grads['bab'] = dab.sum(axis=0)
+            dxc_act_2 = dxc_act_2 + dab @ self.Wab.T
+        dxc_act = dxc_act_2.reshape(B, C, d)
+
+        dxc = _silu_bwd(dxc_act, c_csilu)
+        grads['conv_b'] = dxc.sum(axis=(0, 1))
+        dconv_w = np.zeros_like(self.conv_w)
+        dxn = np.zeros_like(x)
+        for k in range(self.conv_k):
+            start = self.conv_k - 1 - k
+            if k == 0:
+                dconv_w[0] = np.sum(dxc * x_pad[:, start:start + C, :], axis=(0, 1))
+                dxn += dxc * self.conv_w[0]
+            else:
+                m_k = conv_masks[k][:, :, None]
+                dconv_w[k] = np.sum(dxc * (x_pad[:, start:start + C, :] * m_k), axis=(0, 1))
+                if k < C:
+                    dxn[:, :-k, :] += (dxc[:, k:, :] * m_k[:, k:, :]) * self.conv_w[k]
+        grads['conv_w'] = dconv_w
+
+        dx_attn, grads['ln1'] = _rmsnorm_bwd(dxn, self.ln1, c_ln1)
+        return dx1 + dx_attn, grads
+
+    def step_token(self, x_t, state, reset_before=False):
+        """Exact O(W + dh^2) = O(1)-memory single-token streaming step matching forward_chunk."""
+        d, H, dh = self.d, self.n_heads, self.dh
+        hw, hr, W = self.h_win, self.h_rec, self.win_size
+        w_buf = max(W - 1, 0)
+        conv_buf, K_buf, V_buf, valid_buf, S = state
+        if reset_before:
+            conv_buf = np.zeros_like(conv_buf)
+            K_buf = np.zeros_like(K_buf)
+            V_buf = np.zeros_like(V_buf)
+            valid_buf = np.zeros_like(valid_buf)
+            S = np.zeros_like(S)
+
+        xn, _ = _rmsnorm_fwd(x_t, self.ln1)
+        xc = self.conv_b + xn * self.conv_w[0]
+        for k in range(1, self.conv_k):
+            xc = xc + conv_buf[self.conv_k - 1 - k] * self.conv_w[k]
+        next_buf = np.vstack([conv_buf[1:], xn[None, :]]) if self.conv_k > 1 else conv_buf
+        xc_act, _ = _silu_fwd(xc)
+
+        qkvg = (xc_act @ self.Wqkvg).reshape(4, H, dh)
+        Q_all, K_all, V_all = qkvg[0], qkvg[1], qkvg[2]
+        G_out, _ = _silu_fwd(qkvg[3].reshape(d))
+
+        O_parts = []
+        next_K_buf, next_V_buf, next_valid_buf = K_buf, V_buf, valid_buf
+        if hw > 0:
+            Qw, Kw, Vw = Q_all[:hw], K_all[:hw], V_all[:hw]
+            if w_buf > 0:
+                K_cat = np.concatenate([K_buf, Kw[:, None, :]], axis=1)
+                V_cat = np.concatenate([V_buf, Vw[:, None, :]], axis=1)
+                mask = np.append(valid_buf, True)
+            else:
+                K_cat = Kw[:, None, :]
+                V_cat = Vw[:, None, :]
+                mask = np.array([True])
+            dist = np.arange(len(mask) - 1, -1, -1, dtype=np.float32)
+            inv_sq = np.float32(1.0 / np.sqrt(max(dh, 1)))
+            sc = np.einsum('hd,hwd->hw', Qw, K_cat) * inv_sq - self.alibi_slopes[:, None] * dist[None, :]
+            sc = np.where(mask[None, :], sc, np.float32(-1e9))
+            mx = sc.max(axis=-1, keepdims=True)
+            ex = np.where(mask[None, :], np.exp(sc - mx), np.float32(0.0))
+            pw = ex / np.maximum(ex.sum(axis=-1, keepdims=True), np.float32(1e-30))
+            O_w = np.einsum('hw,hwd->hd', pw, V_cat)
+            O_parts.append(O_w)
+            if w_buf > 0:
+                next_K_buf = K_cat[:, 1:, :].copy()
+                next_V_buf = V_cat[:, 1:, :].copy()
+                next_valid_buf = mask[1:].copy()
+
+        S_next = S
+        if hr > 0:
+            Qr, Kr, Vr = Q_all[hw:], K_all[hw:], V_all[hw:]
+            Qn = Qr / np.sqrt(np.sum(Qr * Qr, axis=-1, keepdims=True) + np.float32(1e-5))
+            Kn = Kr / np.sqrt(np.sum(Kr * Kr, axis=-1, keepdims=True) + np.float32(1e-5))
+            ab = (xc_act @ self.Wab + self.bab).reshape(2, hr)
+            a_pre = np.clip(ab[0], -15.0, 15.0)
+            b_pre = np.clip(ab[1], -15.0, 15.0)
+            alpha = np.exp(-np.logaddexp(0.0, -a_pre.astype(np.float64))).astype(np.float32)
+            beta = (np.float32(1.0) / (np.float32(1.0) + np.exp(-b_pre))).astype(np.float32)
+            Ke = Kn * beta[:, None]
+            S_next = S * alpha[:, None, None] + Ke[:, :, None] * Vr[:, None, :]
+            O_r = np.einsum('hk,hkv->hv', Qn, S_next)
+            O_parts.append(O_r)
+
+        O_h = np.concatenate(O_parts, axis=0) if len(O_parts) > 1 else O_parts[0]
+        x1 = x_t + (O_h.reshape(d) * G_out) @ self.Wo
+        x1n, _ = _rmsnorm_fwd(x1, self.ln2)
+        s1, _ = _silu_fwd(x1n @ self.W1)
+        return x1 + (s1 * (x1n @ self.Wv)) @ self.W2, (next_buf, next_K_buf, next_V_buf, next_valid_buf, S_next)
+
+    def apply_grads(self, grads, lr_scale=1.0):
+        for name in self.params:
+            g = grads[name]
+            gn = float(np.linalg.norm(g))
+            if gn > 5.0:
+                g = g * np.float32(5.0 / gn)
+            self.opts[name].update(getattr(self, name), g, lr_scale=lr_scale)
+
+    def export_weights(self):
+        out = dict(
+            d=int(self.d),
+            n_heads=int(self.n_heads),
+            h_win=int(self.h_win),
+            win_size=int(self.win_size),
+            conv_k=int(self.conv_k),
+            H_ffn=int(self.H_ffn),
+            alibi_slopes=np.array(self.alibi_slopes, dtype=np.float32, copy=True),
+        )
+        for name in self.params:
+            out[name] = np.array(getattr(self, name), dtype=np.float32, copy=True)
+        return out
+
+    @classmethod
+    def from_weights(cls, w_dict, lr=4e-3, seed=0):
+        d = int(w_dict['d'])
+        H_ffn = int(w_dict['H_ffn'])
+        blk = cls(
+            d,
+            n_heads=int(w_dict['n_heads']),
+            h_win=int(w_dict['h_win']),
+            win_size=int(w_dict['win_size']),
+            conv_k=int(w_dict['conv_k']),
+            h_mult=max(1, H_ffn // max(d, 1)),
+            lr=lr,
+            seed=seed,
+        )
+        if blk.H_ffn != H_ffn:
+            blk.H_ffn = H_ffn
+            blk.W1 = np.empty((d, H_ffn), dtype=np.float32)
+            blk.Wv = np.empty((d, H_ffn), dtype=np.float32)
+            blk.W2 = np.empty((H_ffn, d), dtype=np.float32)
+            for name in ('W1', 'Wv', 'W2'):
+                blk.opts[name] = DenseAdam(getattr(blk, name).shape, lr=lr, wd=1e-4)
+        if w_dict.get('alibi_slopes') is not None:
+            blk.alibi_slopes = np.array(w_dict['alibi_slopes'], dtype=np.float32, copy=True)
+        for name in blk.params:
+            getattr(blk, name)[...] = np.asarray(w_dict[name], dtype=np.float32)
+        return blk
+
+
+def _reading_state_blocks(reading):
+    """Lazily cache HybridConceptStateBlock wrappers on an exported reading dict for fast inference."""
+    blocks = reading.get('_state_block_objs')
+    if blocks is not None:
+        return blocks
+    raw = reading.get('state_blocks') or ()
+    blocks = [HybridConceptStateBlock.from_weights(w) if isinstance(w, dict) else w for w in raw]
+    reading['_state_block_objs'] = blocks
+    return blocks
+
+
+def initial_hybrid_state(reading, batch=1):
+    """Constant O(L * (W * d + d^2 / H)) streaming state for HybridConceptStateBlock stack."""
+    blocks = _reading_state_blocks(reading)
+    if batch == 1:
+        b_states = [tuple(arr[0] for arr in blk.init_state(1)) for blk in blocks]
+        return (b_states, True)
+    return ([blk.init_state(batch) for blk in blocks], np.ones(batch, dtype=bool))
+
+
+def step_state_stack(state, token, reading):
+    """Advance HybridConceptStateBlock stack by one token in O(1) memory; matches extract_state_block."""
+    blocks = _reading_state_blocks(reading)
+    if state is None:
+        state = initial_hybrid_state(reading, batch=1)
+    b_states, prev_eos = state
+    tok = int(token)
+    eos = int(reading.get('eos', 0))
+    E = reading['E']
+    emb_scale = np.float32(reading.get('emb_scale', np.sqrt(max(int(reading['d']), 1))))
+    x = E[tok] * emb_scale if 0 <= tok < len(E) else np.zeros(int(reading['d']), dtype=np.float32)
+    next_states = []
+    for blk, st in zip(blocks, b_states):
+        x, nst = blk.step_token(x, st, reset_before=bool(prev_eos))
+        next_states.append(nst)
+    h, _ = _rmsnorm_fwd(x, reading['ln_f'])
+    return h.astype(np.float32, copy=False), (next_states, tok == eos)
+
+
+def extract_state_block(tokens, reading, state=None, chunk_len=64, doc_starts=None):
+    """Compute causal HybridConceptStateBlock outputs ``h_state: (T, d)`` for a token sequence.
+
+    Matches ``step_state_stack`` to float32 precision across arbitrary chunk boundaries and EOS resets.
+    """
+    ids = np.asarray(tokens, dtype=np.int64).reshape(-1)
+    T = len(ids)
+    d = int(reading['d'])
+    blocks = _reading_state_blocks(reading)
+    if state is None:
+        b_states_1, prev_eos = initial_hybrid_state(reading, batch=1)
+    else:
+        b_states_1, prev_eos = state
+    if T == 0:
+        return np.zeros((0, d), dtype=np.float32), (b_states_1, prev_eos)
+
+    eos = int(reading.get('eos', 0))
+    E = reading['E']
+    emb_scale = np.float32(reading.get('emb_scale', np.sqrt(max(d, 1))))
+    ln_f = reading['ln_f']
+    # Promote single-stream state (no batch axis) to B=1 for forward_chunk
+    b_states = [tuple(arr[None, ...] for arr in st) for st in b_states_1]
+    ds_ext = None if doc_starts is None else np.asarray(doc_starts, dtype=bool).reshape(-1)
+
+    out = np.empty((T, d), dtype=np.float32)
+    for a in range(0, T, max(1, int(chunk_len))):
+        stop = min(a + max(1, int(chunk_len)), T)
+        seg = ids[a:stop]
+        seg_len = stop - a
+        if ds_ext is not None:
+            ds = ds_ext[a:stop][None, :]
+        else:
+            ds = np.zeros((1, seg_len), dtype=bool)
+            ds[0, 0] = bool(prev_eos)
+            if seg_len > 1:
+                ds[0, 1:] = (seg[:-1] == eos)
+        prev_eos = bool(seg[-1] == eos)
+        valid = (seg >= 0) & (seg < len(E))
+        if valid.all():
+            xb = (E[seg] * emb_scale)[None, :, :]
+        else:
+            xb = np.zeros((1, seg_len, d), dtype=np.float32)
+            if valid.any():
+                xb[0, valid] = E[seg[valid]] * emb_scale
+        for li, blk in enumerate(blocks):
+            xb, b_states[li], _ = blk.forward_chunk(xb, b_states[li], doc_starts=ds, need_cache=False)
+        hn, _ = _rmsnorm_fwd(xb, ln_f)
+        out[a:stop] = hn[0]
+
+    next_states_1 = [tuple(arr[0] for arr in st) for st in b_states]
+    return out, (next_states_1, prev_eos)
+
+
 class ConceptExponentialFamily:
-    """Unified discriminative SwiGLU Concept-FiLM exponential-family operator (pure NumPy/SciPy)."""
+    """Unified discriminative Hybrid Concept-State + SwiGLU Concept-FiLM operator (ACAN 15)."""
 
     def __init__(self, vocab, d_emb, *, k_lags=0, horizons=(), sal_horizons=(), sal_tau=0.50,
                  use_swiglu=True, d_num=0, k_concepts=0, concept_level=-1, h_dim=None,
                  init_E=None, init_b=None, prior=None, salience=None, lr=4e-3, k_neg=384,
+                 state_layers=0, win_size=DEFAULT_STATE_WIN_SIZE, state_heads=4,
+                 conv_k=DEFAULT_STATE_CONV_K, state_ffn_mult=None,
+                 skip_lags=None, skip_traces=None,
                  seed=0, eos=0):
         rng = np.random.default_rng(int(seed))
         self.vocab = int(vocab)
@@ -442,7 +1049,40 @@ class ConceptExponentialFamily:
         self.d_num = max(0, int(d_num))
         self.k_concepts = max(0, int(k_concepts))
         self.concept_level = int(concept_level) if self.k_concepts > 0 else -1
-        self.D_u = (self.k_lags + self.n_traces) * self.d + self.d_num
+        self.state_layers = max(0, int(state_layers)) if (self.k_lags > 0 and self.d >= 8) else 0
+        self.win_size = max(1, int(win_size))
+        self.conv_k = max(1, int(conv_k))
+        self.use_sampled = self.vocab > 512
+
+        if self.state_layers > 0:
+            self.skip_lags = min(3, self.k_lags) if skip_lags is None else max(0, min(int(skip_lags), self.k_lags))
+            self.skip_traces = self.n_reg_traces if skip_traces is None else max(0, min(int(skip_traces), self.n_traces))
+            self.D_u = (1 + self.skip_lags + self.skip_traces) * self.d + self.d_num
+            self.emb_scale = np.float32(np.sqrt(max(self.d, 1)))
+            ffn_mult = int(state_ffn_mult) if state_ffn_mult is not None else (3 if self.use_sampled else 2)
+            self.state_heads = _auto_state_heads(self.d, state_heads)
+            self.state_blocks = [
+                HybridConceptStateBlock(
+                    self.d, n_heads=self.state_heads, win_size=self.win_size,
+                    conv_k=self.conv_k, h_mult=ffn_mult, lr=lr,
+                    seed=int(seed) + 101 * (li + 1),
+                )
+                for li in range(self.state_layers)
+            ]
+            self.ln_f = np.ones(self.d, dtype=np.float32)
+            self.opt_lnf = DenseAdam(self.ln_f.shape, lr=lr, wd=0.0)
+            self._stream0_state = None
+        else:
+            self.skip_lags = 0
+            self.skip_traces = 0
+            self.D_u = (self.k_lags + self.n_traces) * self.d + self.d_num
+            self.emb_scale = np.float32(1.0)
+            self.state_heads = 0
+            self.state_blocks = []
+            self.ln_f = None
+            self.opt_lnf = None
+            self._stream0_state = None
+
         if h_dim is None:
             if self.use_swiglu and self.vocab > 512:
                 h_dim = int(min(384, max(64, 3 * self.d)))
@@ -452,8 +1092,9 @@ class ConceptExponentialFamily:
                 h_dim = int(min(256, max(64, 2 * self.d)))
         self.H = int(h_dim)
         self.k_neg = int(min(max(64, int(k_neg)), max(self.vocab - 1, 1)))
-        self.use_sampled = self.vocab > 512
-        if self.d_num > 0 and self.k_lags > 0:
+        if self.d_num > 0 and self.state_layers > 0:
+            self.num_scale = np.float32(min(1.5, 1.5 * np.sqrt(float(self.d) / float(self.d_num))))
+        elif self.d_num > 0 and self.k_lags > 0:
             # Energy-matched scaling so multi-concept bank + delta binding have O(1) parity with lags/traces.
             sym_blocks = max(self.k_lags + self.n_traces, 1)
             self.num_scale = np.float32(min(1.0, np.sqrt(float(sym_blocks) / float(self.d_num))))
@@ -465,6 +1106,10 @@ class ConceptExponentialFamily:
 
         if init_E is not None:
             self.E = np.array(init_E, dtype=np.float32, copy=True)
+            if self.state_layers > 0:
+                rms_e = float(np.sqrt(np.mean(self.E * self.E)))
+                if rms_e > 1e-6:
+                    self.E *= np.float32((1.0 / np.sqrt(max(self.d, 1))) / rms_e)
         else:
             self.E = (rng.standard_normal((self.vocab, self.d)) * np.sqrt(1.0 / max(self.d, 1))).astype(np.float32)
         if init_b is not None:
@@ -481,7 +1126,11 @@ class ConceptExponentialFamily:
         self.prior = pr.astype(np.float64)
         self._set_proposal(pr)
 
-        self.W_lin = np.zeros((self.D_u, self.d), dtype=np.float32)
+        if self.state_layers > 0:
+            # Small random W_lin breaks tied-embedding identity-residual self-repetition at step 0.
+            self.W_lin = (rng.standard_normal((self.D_u, self.d)) * np.float32(0.02 / np.sqrt(max(self.D_u, 1)))).astype(np.float32)
+        else:
+            self.W_lin = np.zeros((self.D_u, self.d), dtype=np.float32)
         self.W1 = (rng.standard_normal((self.D_u, self.H)) * np.sqrt(2.0 / max(self.D_u, 1))).astype(np.float32)
         self.b1 = np.zeros(self.H, dtype=np.float32)
         if self.use_swiglu:
@@ -490,7 +1139,8 @@ class ConceptExponentialFamily:
         else:
             self.Wv = None
             self.bv = None
-        self.W2 = (rng.standard_normal((self.H, self.d)) * np.sqrt(1.0 / max(self.H, 1))).astype(np.float32)
+        w2_scale = (0.25 / np.sqrt(max(self.H, 1))) if self.state_layers > 0 else np.sqrt(1.0 / max(self.H, 1))
+        self.W2 = (rng.standard_normal((self.H, self.d)) * np.float32(w2_scale)).astype(np.float32)
         self.gamma = np.full(self.d, 2.0, dtype=np.float32)
 
         # Concept-FiLM modulation parameters tied to ACAN's hierarchical concept layer
@@ -498,8 +1148,11 @@ class ConceptExponentialFamily:
         self.B_concept = np.zeros((self.k_concepts, self.d), dtype=np.float32) if self.k_concepts else None
 
         self.lr = float(lr)
-        self.opt_E = SparseAdam(self.E.shape, lr=lr * 1.5, wd=1e-4)
-        self.opt_b = SparseAdam(self.b.shape, lr=lr * 1.5, wd=0.0)
+        eps_e = 1e-5 if (self.state_layers > 0 and self.use_sampled) else 1e-6
+        eps_b = 1e-4 if (self.state_layers > 0 and self.use_sampled) else 1e-6
+        lr_b = (lr * 1.2) if (self.state_layers > 0 and self.use_sampled) else (lr * 1.5)
+        self.opt_E = SparseAdam(self.E.shape, lr=lr * 1.5, eps=eps_e, wd=1e-4)
+        self.opt_b = SparseAdam(self.b.shape, lr=lr_b, eps=eps_b, wd=0.0)
         self.opt_Wlin = DenseAdam(self.W_lin.shape, lr=lr, wd=1e-4)
         self.opt_W1 = DenseAdam(self.W1.shape, lr=lr, wd=1e-4)
         self.opt_b1 = DenseAdam(self.b1.shape, lr=lr, wd=0.0)
@@ -774,9 +1427,202 @@ class ConceptExponentialFamily:
             self.opt_Bc.update(self.B_concept, dBc, scale)
         self.rows_seen += n
 
+    def step_sequence_batch(self, x_b, y_b, ds_b, states, *, lags_b=None, traces_b=None,
+                            x_num_b=None, q_c_b=None, lr_scale=None):
+        """One contiguous chunkwise BPTT step through the HybridConceptStateBlock stack + Concept-FiLM head."""
+        B, C = x_b.shape
+        N = B * C
+        if not N:
+            return states
+        d = self.d
+        scale = self.lr_scale() if lr_scale is None else float(lr_scale)
+        inv_n = np.float32(1.0 / N)
+        x_flat = x_b.reshape(N).astype(np.int32, copy=False)
+        y_flat = y_b.reshape(N).astype(np.int32, copy=False)
+        valid_x = (x_flat >= 0) & (x_flat < self.vocab)
+        if valid_x.all():
+            x = (self.E[x_flat] * self.emb_scale).reshape(B, C, d)
+        else:
+            x = np.zeros((N, d), dtype=np.float32)
+            if valid_x.any():
+                x[valid_x] = self.E[x_flat[valid_x]] * self.emb_scale
+            x = x.reshape(B, C, d)
+
+        caches = []
+        next_states = []
+        for li, blk in enumerate(self.state_blocks):
+            st_i = None if states is None else states[li]
+            x, nst, cache = blk.forward_chunk(x, st_i, doc_starts=ds_b, need_cache=True)
+            caches.append(cache)
+            next_states.append(nst)
+
+        h_n, c_lnf = _rmsnorm_fwd(x, self.ln_f)
+        h_flat = h_n.reshape(N, d)
+        skip_scale = np.float32(self.emb_scale / np.sqrt(max(self.skip_lags + self.skip_traces, 1)))
+        if self.skip_lags == 0 and self.skip_traces == 0 and self.d_num == 0:
+            u = h_flat
+        else:
+            u = np.zeros((N, self.D_u), dtype=np.float32)
+            u[:, :d] = h_flat
+            off = d
+            if self.skip_lags > 0 and lags_b is not None:
+                for lag_i in range(self.skip_lags):
+                    col = lags_b[:, lag_i]
+                    v_l = (col >= 0) & (col < self.vocab)
+                    if v_l.any():
+                        u[v_l, off:off + d] = self.E[col[v_l]] * skip_scale
+                    off += d
+            else:
+                off += self.skip_lags * d
+            if self.skip_traces > 0 and traces_b is not None:
+                for ti in range(min(self.skip_traces, len(traces_b))):
+                    u[:, off:off + d] = traces_b[ti] * skip_scale
+                    off += d
+                off += max(0, self.skip_traces - len(traces_b)) * d
+            else:
+                off += self.skip_traces * d
+            if self.d_num > 0 and x_num_b is not None:
+                u[:, off:off + self.d_num] = np.tanh(
+                    np.asarray(x_num_b, dtype=np.float32) * np.float32(0.5)
+                ) * self.num_scale
+
+        theta, (h_pre, sig, s1, zv, h, h_mod, g_row, q32, rms_inv, normed) = self._forward_u(u, q_concept=q_c_b)
+
+        if not self.use_sampled:
+            logits = theta @ self.E.T + self.b[None, :]
+            mx = logits.max(axis=1, keepdims=True)
+            ex = np.exp(logits - mx)
+            P = ex / np.maximum(ex.sum(axis=1, keepdims=True), np.float32(1e-30))
+            P *= inv_n
+            G_lg = -P
+            G_lg[np.arange(N), y_flat] += inv_n
+            g_theta = G_lg @ self.E
+            dE_full = G_lg.T @ theta
+            db_full = G_lg.sum(axis=0)
+            all_v = np.arange(self.vocab, dtype=np.int32)
+        else:
+            neg_ids = np.searchsorted(self.q_cdf, self.rng.random(self.k_neg)).astype(np.int32)
+            E_pos = self.E[y_flat]
+            E_neg = self.E[neg_ids]
+            sp = np.einsum('ij,ij->i', theta, E_pos) + self.b[y_flat] - self.log_q[y_flat]
+            sn = theta @ E_neg.T + (self.b[neg_ids] - self.log_q[neg_ids])[None, :]
+            mx = np.maximum(sp, sn.max(axis=1))
+            ep_v = np.exp(sp - mx)
+            en_v = np.exp(sn - mx[:, None])
+            inv_Z = np.float32(1.0) / np.maximum(ep_v + en_v.sum(axis=1), np.float32(1e-30))
+            err_p = (np.float32(1.0) - ep_v * inv_Z) * inv_n
+            P_n = (en_v * inv_Z[:, None]) * inv_n
+            g_theta = err_p[:, None] * E_pos - P_n @ E_neg
+
+        # Backprop through Concept-FiLM SwiGLU head
+        d_gamma = (g_theta * normed).sum(axis=0)
+        g_normed = g_theta * self.gamma[None, :]
+        dot = np.mean(g_normed * normed, axis=1, keepdims=True)
+        g_raw = rms_inv * (g_normed - normed * dot)
+        dW_lin = u.T @ g_raw
+        dW2 = h_mod.T @ g_raw
+        gh_mod = g_raw @ self.W2.T
+        if q32 is not None:
+            dBc = q32.T @ g_raw
+            dG = q32.T @ (gh_mod * h)
+            gh = gh_mod * g_row
+        else:
+            dBc = dG = None
+            gh = gh_mod
+        if zv is not None:
+            gzv = gh * s1
+            gs1 = gh * zv
+            dWv = u.T @ gzv
+            dbv = gzv.sum(axis=0)
+        else:
+            gzv = dWv = dbv = None
+            gs1 = gh
+        gh_pre = gs1 * (sig * (np.float32(1.0) + h_pre * (np.float32(1.0) - sig)))
+        dW1 = u.T @ gh_pre
+        db1 = gh_pre.sum(axis=0)
+
+        d_grad_u = (1 + self.skip_lags) * d
+        g_u_emb = g_raw @ self.W_lin[:d_grad_u].T + gh_pre @ self.W1[:d_grad_u].T
+        if gzv is not None:
+            g_u_emb += gzv @ self.Wv[:d_grad_u].T
+        g_h_flat = g_u_emb[:, :d]
+        dx, d_lnf = _rmsnorm_bwd(g_h_flat.reshape(B, C, d), self.ln_f, c_lnf)
+
+        # Backprop through HybridConceptStateBlock layers in reverse
+        for li in range(len(self.state_blocks) - 1, -1, -1):
+            dx, grads = self.state_blocks[li].backward_chunk(dx, caches[li])
+            self.state_blocks[li].apply_grads(grads, lr_scale=scale)
+
+        dx_emb = (dx * self.emb_scale).reshape(N, d)
+        if not self.use_sampled:
+            if valid_x.any():
+                ids_v = x_flat[valid_x]
+                inc_x = sparse.csr_matrix(
+                    (np.ones(len(ids_v), dtype=np.float32), (ids_v, np.arange(len(ids_v), dtype=np.int32))),
+                    shape=(self.vocab, len(ids_v)),
+                )
+                dE_full += inc_x @ dx_emb[valid_x]
+            if self.skip_lags > 0 and lags_b is not None:
+                for lag_i in range(self.skip_lags):
+                    col = lags_b[:, lag_i]
+                    v_l = (col >= 0) & (col < self.vocab)
+                    if v_l.any():
+                        ids_l = col[v_l]
+                        g_l = g_u_emb[v_l, (1 + lag_i) * d:(2 + lag_i) * d] * skip_scale
+                        inc_l = sparse.csr_matrix(
+                            (np.ones(len(ids_l), dtype=np.float32), (ids_l, np.arange(len(ids_l), dtype=np.int32))),
+                            shape=(self.vocab, len(ids_l)),
+                        )
+                        dE_full += inc_l @ g_l
+            self.opt_E.update(self.E, all_v, dE_full, scale)
+            self.opt_b.update(self.b, all_v, db_full, scale)
+        else:
+            id_parts = [y_flat, neg_ids]
+            gE_parts = [err_p[:, None] * theta, -(P_n.T @ theta)]
+            if valid_x.any():
+                id_parts.append(x_flat[valid_x])
+                gE_parts.append(dx_emb[valid_x])
+            if self.skip_lags > 0 and lags_b is not None:
+                for lag_i in range(self.skip_lags):
+                    col = lags_b[:, lag_i]
+                    v_l = (col >= 0) & (col < self.vocab)
+                    if v_l.any():
+                        id_parts.append(col[v_l].astype(np.int32, copy=False))
+                        gE_parts.append(g_u_emb[v_l, (1 + lag_i) * d:(2 + lag_i) * d] * skip_scale)
+            all_ids = np.concatenate(id_parts)
+            u_ids, inv = np.unique(all_ids, return_inverse=True)
+            g_cat = np.vstack(gE_parts)
+            inc = sparse.csr_matrix(
+                (np.ones(len(all_ids), dtype=np.float32), (inv, np.arange(len(all_ids), dtype=np.int32))),
+                shape=(len(u_ids), len(all_ids)),
+            )
+            dE_u = inc @ g_cat
+            n_b = N + len(neg_ids)
+            b_w = np.concatenate([err_p, -P_n.sum(axis=0)])
+            db_all = np.bincount(inv[:n_b], weights=b_w, minlength=len(u_ids)).astype(np.float32)
+            nz_b = np.flatnonzero(db_all != 0.0)
+            self.opt_E.update(self.E, u_ids, dE_u, scale)
+            if len(nz_b):
+                self.opt_b.update(self.b, u_ids[nz_b], db_all[nz_b], scale)
+
+        self.opt_lnf.update(self.ln_f, d_lnf, scale)
+        self.opt_Wlin.update(self.W_lin, dW_lin, scale)
+        self.opt_W1.update(self.W1, dW1, scale)
+        self.opt_b1.update(self.b1, db1, scale)
+        if dWv is not None and self.opt_Wv is not None:
+            self.opt_Wv.update(self.Wv, dWv, scale)
+            self.opt_bv.update(self.bv, dbv, scale)
+        self.opt_W2.update(self.W2, dW2, scale)
+        self.opt_g.update(self.gamma, d_gamma, scale)
+        if q32 is not None and dG is not None:
+            self.opt_G.update(self.G, dG, scale)
+            self.opt_Bc.update(self.B_concept, dBc, scale)
+        self.rows_seen += N
+        return next_states
+
     def step_chunk(self, y, *, lags=None, doc_starts=None, x_num=None, q_concept=None,
                    batch_size=512, epochs=1):
-        """Stream a chunk of rows through mini-batch updates, recomputing causal traces over live E."""
+        """Stream a chunk of rows through mini-batch updates (contiguous BPTT when state_layers > 0)."""
         y_arr = np.asarray(y, dtype=np.int32)
         n = len(y_arr)
         if not n:
@@ -784,6 +1630,79 @@ class ConceptExponentialFamily:
         self.freq += np.bincount(y_arr, minlength=self.vocab)
         if self.rows_seen < 65_536 or (self.rows_seen % 500_000 < n):
             self.refresh_proposal()
+
+        if self.state_layers > 0 and lags is not None:
+            lags_arr = np.asarray(lags, dtype=np.int32)
+            x_tok = lags_arr[:, 0]
+            if doc_starts is None:
+                ds_all = np.zeros(n, dtype=bool)
+                ds_all[0] = True
+            else:
+                ds_all = np.asarray(doc_starts, dtype=bool)
+            n_ep = max(1, int(epochs))
+            C = min(64, n)
+            max_b = 4 if self.use_sampled else 2
+            B = min(max_b, max(1, n // (2 * C))) if n >= 2 * C else 1
+            stream_len = (n // (B * C)) * C
+            n_steps = stream_len // C if C > 0 else 0
+            for ep in range(n_ep):
+                reg_traces = (
+                    recompute_traces_from_lags(self.E, x_tok, self.salience, ds_all, self.horizons)
+                    if (self.skip_traces > 0 and self.n_reg_traces > 0) else None
+                )
+                states = [blk.init_state(B) for blk in self.state_blocks]
+                if ep == 0 and n_ep == 1 and self._stream0_state is not None and not bool(ds_all[0]):
+                    for li in range(len(self.state_blocks)):
+                        for part_b, part_prev in zip(states[li], self._stream0_state[li]):
+                            part_b[0] = part_prev
+                if n_steps > 0:
+                    offs = [b * stream_len for b in range(B)]
+                    for step in range(n_steps):
+                        a = step * C
+                        x_b = np.stack([x_tok[o + a:o + a + C] for o in offs], axis=0)
+                        y_b = np.stack([y_arr[o + a:o + a + C] for o in offs], axis=0)
+                        ds_b = np.stack([ds_all[o + a:o + a + C] for o in offs], axis=0)
+                        if step == 0:
+                            if ep > 0 or n_ep > 1 or self._stream0_state is None:
+                                ds_b[0, 0] = True
+                            if B > 1:
+                                ds_b[1:, 0] = True
+                        lb = (np.vstack([lags_arr[o + a:o + a + C, :self.skip_lags] for o in offs])
+                              if self.skip_lags > 0 else None)
+                        tb = ([np.vstack([tr[o + a:o + a + C] for o in offs]) for tr in reg_traces[:self.skip_traces]]
+                              if reg_traces is not None else None)
+                        xn_b = (np.vstack([x_num[o + a:o + a + C] for o in offs])
+                                if (self.d_num > 0 and x_num is not None) else None)
+                        qc_b = (np.vstack([q_concept[o + a:o + a + C] for o in offs])
+                                if (q_concept is not None and self.k_concepts > 0) else None)
+                        states = self.step_sequence_batch(
+                            x_b, y_b, ds_b, states, lags_b=lb, traces_b=tb, x_num_b=xn_b, q_c_b=qc_b,
+                        )
+                tail_start = B * stream_len
+                if tail_start < n:
+                    st1 = ([tuple(arr[-1:].copy() for arr in st) for st in states]
+                           if n_steps > 0 else [blk.init_state(1) for blk in self.state_blocks])
+                    for a in range(tail_start, n, C):
+                        stop = min(a + C, n)
+                        x_t = x_tok[a:stop][None, :]
+                        y_t = y_arr[a:stop][None, :]
+                        ds_t = ds_all[a:stop][None, :].copy()
+                        if a == tail_start and n_steps == 0:
+                            ds_t[0, 0] = True
+                        lt = lags_arr[a:stop, :self.skip_lags] if self.skip_lags > 0 else None
+                        tt = ([tr[a:stop] for tr in reg_traces[:self.skip_traces]]
+                              if reg_traces is not None else None)
+                        xn_t = x_num[a:stop] if (self.d_num > 0 and x_num is not None) else None
+                        qc_t = q_concept[a:stop] if (q_concept is not None and self.k_concepts > 0) else None
+                        st1 = self.step_sequence_batch(
+                            x_t, y_t, ds_t, st1, lags_b=lt, traces_b=tt, x_num_b=xn_t, q_c_b=qc_t,
+                        )
+                    if ep == n_ep - 1 and n_ep == 1:
+                        self._stream0_state = [tuple(arr[0].copy() for arr in st) for st in st1]
+                elif ep == n_ep - 1 and n_ep == 1 and n_steps > 0:
+                    self._stream0_state = [tuple(arr[-1].copy() for arr in st) for st in states]
+            return
+
         for _ in range(max(1, int(epochs))):
             traces = None
             last_sal = None
@@ -815,7 +1734,7 @@ class ConceptExponentialFamily:
 
     def export_reading(self, s_prior=1.0, s_graph=1.0, s_disc=0.0, concept_level=-1):
         """Return a compact, optimizer-free inference dictionary for checkpoints and fast evaluation."""
-        return dict(
+        out = dict(
             vocab=int(self.vocab),
             d=int(self.d),
             eos=int(self.eos),
@@ -824,6 +1743,13 @@ class ConceptExponentialFamily:
             sal_horizons=tuple(int(h) for h in self.sal_horizons),
             sal_tau=float(self.sal_tau),
             use_swiglu=bool(self.use_swiglu),
+            state_layers=int(self.state_layers),
+            state_heads=int(self.state_heads),
+            win_size=int(self.win_size),
+            conv_k=int(self.conv_k),
+            emb_scale=float(self.emb_scale),
+            skip_lags=int(self.skip_lags),
+            skip_traces=int(self.skip_traces),
             d_num=int(self.d_num),
             k_concepts=int(self.k_concepts),
             concept_level=int(concept_level),
@@ -844,34 +1770,79 @@ class ConceptExponentialFamily:
             s_graph=float(s_graph),
             s_disc=float(s_disc),
         )
+        if self.state_layers > 0:
+            out['ln_f'] = np.array(self.ln_f, dtype=np.float32, copy=True)
+            out['state_blocks'] = [blk.export_weights() for blk in self.state_blocks]
+        return out
 
 
-def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None):
+def compute_theta(reading, *, lags=None, traces=None, state_h=None, x_num=None, q_concept=None):
     """Compute discriminative natural parameters ``theta in R^{N x d}`` from an exported reading."""
     E = reading['E']
     d = int(reading['d'])
+    state_layers = int(reading.get('state_layers', 0))
     k_lags = int(reading['k_lags'])
-    n_traces = len(reading.get('horizons') or ()) + len(reading.get('sal_horizons') or ())
     d_num = int(reading.get('d_num', 0))
-    D_u = (k_lags + n_traces) * d + d_num
-    n = len(lags) if lags is not None else len(x_num)
-    if not n:
-        return np.zeros((0, d), dtype=np.float32)
-    u = np.zeros((n, D_u), dtype=np.float32)
-    off = 0
-    if k_lags > 0 and lags is not None:
-        for lag in range(k_lags):
-            col = lags[:, lag]
-            valid = col >= 0
-            if valid.any():
-                u[valid, off:off + d] = E[col[valid]]
-            off += d
-    if n_traces > 0 and traces is not None:
-        for arr in traces:
-            u[:, off:off + d] = arr
-            off += d
-    if d_num > 0 and x_num is not None:
-        u[:, off:off + d_num] = np.asarray(x_num, dtype=np.float32) * np.float32(reading.get('num_scale', 1.0))
+
+    if state_layers > 0:
+        if state_h is None:
+            return None
+        n = len(state_h)
+        if not n:
+            return np.zeros((0, d), dtype=np.float32)
+        skip_lags = int(reading.get('skip_lags', 0))
+        skip_traces = int(reading.get('skip_traces', 0))
+        emb_scale = np.float32(reading.get('emb_scale', 1.0))
+        skip_scale = np.float32(emb_scale / np.sqrt(max(skip_lags + skip_traces, 1)))
+        if skip_lags == 0 and skip_traces == 0 and d_num == 0:
+            u = np.asarray(state_h, dtype=np.float32)
+        else:
+            D_u = (1 + skip_lags + skip_traces) * d + d_num
+            u = np.zeros((n, D_u), dtype=np.float32)
+            u[:, :d] = np.asarray(state_h, dtype=np.float32)
+            off = d
+            if skip_lags > 0 and lags is not None:
+                for lag_i in range(min(skip_lags, lags.shape[1])):
+                    col = lags[:, lag_i]
+                    valid = (col >= 0) & (col < E.shape[0])
+                    if valid.any():
+                        u[valid, off:off + d] = E[col[valid]] * skip_scale
+                    off += d
+                off += max(0, skip_lags - lags.shape[1]) * d
+            else:
+                off += skip_lags * d
+            if skip_traces > 0 and traces is not None:
+                for ti in range(min(skip_traces, len(traces))):
+                    u[:, off:off + d] = traces[ti] * skip_scale
+                    off += d
+                off += max(0, skip_traces - len(traces)) * d
+            else:
+                off += skip_traces * d
+            if d_num > 0 and x_num is not None:
+                u[:, off:off + d_num] = np.tanh(
+                    np.asarray(x_num, dtype=np.float32) * np.float32(0.5)
+                ) * np.float32(reading.get('num_scale', 1.0))
+    else:
+        n_traces = len(reading.get('horizons') or ()) + len(reading.get('sal_horizons') or ())
+        D_u = (k_lags + n_traces) * d + d_num
+        n = len(lags) if lags is not None else len(x_num)
+        if not n:
+            return np.zeros((0, d), dtype=np.float32)
+        u = np.zeros((n, D_u), dtype=np.float32)
+        off = 0
+        if k_lags > 0 and lags is not None:
+            for lag in range(k_lags):
+                col = lags[:, lag]
+                valid = col >= 0
+                if valid.any():
+                    u[valid, off:off + d] = E[col[valid]]
+                off += d
+        if n_traces > 0 and traces is not None:
+            for arr in traces:
+                u[:, off:off + d] = arr
+                off += d
+        if d_num > 0 and x_num is not None:
+            u[:, off:off + d_num] = np.asarray(x_num, dtype=np.float32) * np.float32(reading.get('num_scale', 1.0))
 
     h_pre = u @ reading['W1'] + reading['b1']
     sig = 1.0 / (1.0 + np.exp(-np.clip(h_pre, -20.0, 20.0)))
@@ -894,7 +1865,7 @@ def compute_theta(reading, *, lags=None, traces=None, x_num=None, q_concept=None
 
 
 def calibrate_fusion(base_log_fn, theta_disc, E, b_disc, y, prior, tolerance=1.0,
-                     tile_width=4096, max_steps=2):
+                     tile_width=4096, max_steps=6):
     """Single-pass vocabulary-tiled convex Newton-Fisher calibration of (s_prior, s_graph, s_disc).
 
     Combines ACAN's calibrated graph/conditional/perspective log-probabilities ``log p_base(v | x)``

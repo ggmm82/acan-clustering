@@ -321,13 +321,13 @@ def cohesive_concept_partition(layer, profiles, counts, min_cos=0.90, leaf_cos=0
 
 
 def fit_concept_bank(parent, residuals, target_embeddings, counts, salience, eos=0,
-                     max_slots=16, max_width=64, alpha=0.90):
+                     max_slots=16, max_width=64, alpha=0.90, valid_mask=None):
     """Build an autonomous ConceptBank from CP-discovered cohesive dictionary concepts.
 
-    Ignores unassigned tokens (``parent < 0``) and EOS, allocates orthogonal intra-concept
-    contrast coordinates per slot (exact Helmert simplex for small concepts so even
-    distributionally identical peers remain 100% distinguishable, truncated SVD for large
-    concepts), and caps total width to ``max_width``.
+    Ignores unassigned tokens (``parent < 0``), EOS, and optional ``valid_mask == False``
+    byte-level fragments, allocates orthogonal intra-concept contrast coordinates per slot
+    (exact Helmert simplex for small concepts so even distributionally identical peers remain
+    100% distinguishable, truncated SVD for large concepts), and caps total width to ``max_width``.
     """
     parent = np.asarray(parent, dtype=np.int64).reshape(-1)
     V = len(parent)
@@ -339,6 +339,8 @@ def fit_concept_bank(parent, residuals, target_embeddings, counts, salience, eos
     if V < 4 or res.shape[0] != V or tgt.shape[0] != V:
         return None
     observed = (counts > 0) & (parent >= 0) & (np.arange(V) != int(eos))
+    if valid_mask is not None and len(valid_mask) == V:
+        observed = observed & np.asarray(valid_mask, dtype=bool)
     if int(observed.sum()) < 2:
         return None
 

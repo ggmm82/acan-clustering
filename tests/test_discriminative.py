@@ -1,4 +1,4 @@
-"""Regression tests for ACAN 14.0 unified discriminative Concept-FiLM exponential-family operator."""
+"""Regression tests for ACAN 15.0 unified Hybrid Concept-State + Concept-FiLM discriminative operator."""
 import json
 import os
 import tempfile
@@ -9,7 +9,12 @@ import pandas as pd
 
 from acan import ConceptModel
 from acan.core import discriminative
-from acan.lm.tabular_lm import CONCEPT_MEMORY_FORMAT, DISCRIMINATIVE_FORMAT, TabularNextTokenModel
+from acan.lm.tabular_lm import (
+    CONCEPT_MEMORY_FORMAT,
+    DISCRIMINATIVE_FORMAT,
+    STATE_CONCEPT_FORMAT,
+    TabularNextTokenModel,
+)
 
 
 class DiscriminativeOperatorTests(unittest.TestCase):
@@ -181,7 +186,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             lm.save(ckpt)
             raw = TabularNextTokenModel._load_safetensors_native(ckpt)
             meta = json.loads(raw['tabular_concept_model.meta'].tobytes().decode('utf-8'))
-            self.assertEqual(meta['format'], CONCEPT_MEMORY_FORMAT)
+            self.assertEqual(meta['format'], STATE_CONCEPT_FORMAT)
 
             loaded = TabularNextTokenModel.load(ckpt)
             # Exact save/load parity
@@ -352,6 +357,55 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             self.assertEqual(s2['status'], 'completed', msg=s2.get('error'))
             self.assertTrue(s2['checkpoint'])
             self.assertGreater(int(s2['progress']['tokens_trained']), int(s1['progress']['tokens_trained']))
+
+    def test_hybrid_concept_state_block_parity_and_gradients(self):
+        rng = np.random.default_rng(17)
+        blk = discriminative.HybridConceptStateBlock(
+            d=16, n_heads=4, h_win=3, win_size=6, conv_k=4, h_mult=2, seed=7,
+        )
+        x = rng.normal(size=(2, 10, 16)).astype(np.float32)
+        ds = np.zeros((2, 10), dtype=bool)
+        ds[0, 4] = True
+        ds[1, 0] = True
+        ds[1, 7] = True
+        st0 = blk.init_state(2)
+        st0 = (
+            rng.normal(size=st0[0].shape).astype(np.float32) * 0.2,
+            rng.normal(size=st0[1].shape).astype(np.float32) * 0.2,
+            rng.normal(size=st0[2].shape).astype(np.float32) * 0.2,
+            np.ones(st0[3].shape, dtype=bool),
+            rng.normal(size=st0[4].shape).astype(np.float32) * 0.2,
+        )
+        w_out = rng.normal(size=(2, 10, 16)).astype(np.float32)
+        y_c, st_c, cache = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=True)
+        _, grads = blk.backward_chunk(w_out, cache)
+
+        # Exact EOS-aware chunkwise vs O(1) token-by-token cursor parity
+        for b in range(2):
+            st_b = tuple(arr[b].copy() for arr in st0)
+            for t in range(10):
+                yt, st_b = blk.step_token(x[b, t], st_b, reset_before=bool(ds[b, t]))
+                np.testing.assert_allclose(yt, y_c[b, t], rtol=1e-5, atol=1e-5)
+            for a_st, c_st in zip(st_b, st_c):
+                np.testing.assert_allclose(
+                    a_st.astype(np.float32), c_st[b].astype(np.float32), rtol=1e-5, atol=1e-5,
+                )
+
+        # Finite-difference gradient check across every parameter of HybridConceptStateBlock
+        eps = 5e-3
+        for name in blk.params:
+            p = getattr(blk, name)
+            idx = tuple(min(1, s - 1) for s in p.shape)
+            orig = float(p[idx])
+            p[idx] = orig + eps
+            yp, _, _ = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=False)
+            p[idx] = orig - eps
+            ym, _, _ = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=False)
+            p[idx] = orig
+            fd = float(np.sum((yp - ym) * w_out) / (2.0 * eps))
+            an = float(grads[name][idx])
+            rel = abs(fd - an) / max(abs(fd), abs(an), 1e-2)
+            self.assertLess(rel, 2e-2, msg=f'Gradient mismatch on {name}: an={an}, fd={fd}')
 
 
 if __name__ == '__main__':

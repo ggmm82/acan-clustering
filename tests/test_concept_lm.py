@@ -116,7 +116,7 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
                     cfg_exp = json.loads(archive.read('config.json').decode('utf-8'))
                     self.assertEqual(cfg_exp['model_type'], 'acan-tabular')
                     self.assertEqual(cfg_exp['weights_file'], 'model.safetensors')
-                    self.assertEqual(cfg_exp['acan_version'], '14.1.0')
+                    self.assertEqual(cfg_exp['acan_version'], '15.0.0')
 
 
 if __name__ == '__main__':

@@ -176,8 +176,8 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     The text table is learned as the tabular model learns a table: incremental scale & predictive
     subspace warmup, initial hierarchy on the prefix, then exact additive sums over every row as
     the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
-    rows. The state saved after each phase lets the next run go on from there, and a completed v10
-    (or legacy v4–v9) checkpoint can warm-start the next corpus in a multi-corpus queue additively.
+    rows. The state saved after each phase lets the next run go on from there, and a completed v11
+    (or legacy v4–v10) checkpoint can warm-start the next corpus in a multi-corpus queue additively.
     """
     from .concept_trainer import calibration_pieces, record_answers
 
@@ -303,6 +303,12 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
                 network['use_swiglu'] = bool(event['use_swiglu'])
             if event.get('sal_horizons') is not None:
                 network['sal_horizons'] = [int(h) for h in event['sal_horizons']]
+            if event.get('state_layers') is not None:
+                network['state_layers'] = int(event['state_layers'])
+            if event.get('state_heads') is not None:
+                network['state_heads'] = int(event['state_heads'])
+            if event.get('win_size') is not None:
+                network['win_size'] = int(event['win_size'])
             state['network'] = network
         elif event.get('cond_concepts') is not None or event.get('disc_concepts') is not None:
             network = dict(state.get('network') or {})
@@ -316,6 +322,12 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
                 network['use_swiglu'] = bool(event['use_swiglu'])
             if event.get('sal_horizons') is not None:
                 network['sal_horizons'] = [int(h) for h in event['sal_horizons']]
+            if event.get('state_layers') is not None:
+                network['state_layers'] = int(event['state_layers'])
+            if event.get('state_heads') is not None:
+                network['state_heads'] = int(event['state_heads'])
+            if event.get('win_size') is not None:
+                network['win_size'] = int(event['win_size'])
             state['network'] = network
         if event.get('model_bytes') or event.get('parameters'):
             network = dict(state.get('network') or {})

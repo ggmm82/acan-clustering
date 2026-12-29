@@ -1593,8 +1593,10 @@ class ConceptModel:
             n_cur = 0
         if sym_ctx.get('traces') is not None:
             out['traces'] = [arr[idx] for arr in sym_ctx['traces']]
-            if '_traces_e_id' in sym_ctx:
-                out['_traces_e_id'] = sym_ctx['_traces_e_id']
+        if sym_ctx.get('state_h') is not None:
+            out['state_h'] = sym_ctx['state_h'][idx]
+        if '_traces_e_id' in sym_ctx:
+            out['_traces_e_id'] = sym_ctx['_traces_e_id']
         if sym_ctx.get('doc_starts') is not None:
             out['doc_starts'] = sym_ctx['doc_starts'][idx]
         if sym_ctx.get('salience') is not None:
@@ -1624,82 +1626,116 @@ class ConceptModel:
         return self._route(levels[lv_idx], local, weights)[0].astype(np.float32)
 
     @staticmethod
-    def _materialize_sym_traces(disc_reading, sym_ctx):
-        """Precompute full-document causal traces ONCE on ``sym_ctx`` so chunked loops slice in O(1)."""
+    def _materialize_sym_traces(disc_reading, sym_ctx, require_traces=False):
+        """Precompute full-document causal state_h / traces ONCE on ``sym_ctx`` so chunked loops slice in O(1)."""
         if disc_reading is None or sym_ctx is None or sym_ctx.get('lags') is None:
             return sym_ctx
+        state_layers = int(disc_reading.get('state_layers', 0))
         k_lags = int(disc_reading.get('k_lags', 0))
         horizons = tuple(disc_reading.get('horizons') or ())
         sal_horizons = tuple(disc_reading.get('sal_horizons') or ())
         sal_tau = float(disc_reading.get('sal_tau', 0.50))
         n_total = len(horizons) + len(sal_horizons)
-        if k_lags <= 0 or n_total <= 0:
+        need_state = state_layers > 0 and sym_ctx.get('state_h') is None
+        need_traces = (
+            k_lags > 0 and n_total > 0
+            and (sym_ctx.get('traces') is None or len(sym_ctx['traces']) != n_total)
+            and (state_layers == 0 or require_traces
+                 or int(disc_reading.get('skip_traces', 0)) > 0
+                 or disc_reading.get('role_weights') is not None)
+        )
+        if not need_state and not need_traces:
             return sym_ctx
-        if sym_ctx.get('traces') is not None and len(sym_ctx['traces']) == n_total:
-            return sym_ctx
+
+        out = dict(sym_ctx)
         E_cur = disc_reading['E']
         eos_id = int(sym_ctx.get('eos', disc_reading.get('eos', 0)))
-        if sym_ctx.get('source_docs') is not None:
-            sal = sym_ctx.get('salience')
-            tr_parts = [[] for _ in range(n_total)]
-            for doc_ids, pos_idx in sym_ctx['source_docs']:
-                _, tr_doc, _ = discriminative.extract_symbolic_block(
-                    doc_ids, E_cur, sal, horizons=horizons, k_lags=k_lags, eos=eos_id,
-                    sal_horizons=sal_horizons, sal_tau=sal_tau,
+        sel = sym_ctx.get('sel')
+
+        if need_state:
+            if sym_ctx.get('source_docs') is not None:
+                h_parts = []
+                for doc_ids, pos_idx in sym_ctx['source_docs']:
+                    h_doc, _ = discriminative.extract_state_block(doc_ids, disc_reading)
+                    h_parts.append(h_doc[pos_idx])
+                full_h = np.vstack(h_parts)
+                out['state_h'] = full_h[sel] if sel is not None else full_h
+            else:
+                lags = sym_ctx['lags']
+                doc_starts = sym_ctx.get('doc_starts')
+                if doc_starts is None:
+                    doc_starts = np.zeros(len(lags), dtype=bool)
+                    if len(doc_starts):
+                        doc_starts[0] = True
+                h_seq, _ = discriminative.extract_state_block(
+                    lags[:, 0], disc_reading, doc_starts=doc_starts,
                 )
-                for hi, arr in enumerate(tr_doc):
-                    tr_parts[hi].append(arr[pos_idx])
-            full_tr = [np.vstack(parts) for parts in tr_parts]
-            sel = sym_ctx.get('sel')
-            traces = [arr[sel] for arr in full_tr] if sel is not None else full_tr
-        else:
-            lags = sym_ctx['lags']
-            doc_starts = sym_ctx.get('doc_starts')
-            if doc_starts is None:
-                doc_starts = np.zeros(len(lags), dtype=bool)
-                if len(doc_starts):
-                    doc_starts[0] = True
-            traces = []
-            if horizons:
-                traces.extend(discriminative.recompute_traces_from_lags(
-                    E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts, horizons=horizons,
-                ))
-            if sal_horizons:
-                traces.extend(discriminative.recompute_salient_traces_from_lags(
-                    E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts,
-                    horizons=sal_horizons, sal_tau=sal_tau, eos=eos_id,
-                ))
-        out = dict(sym_ctx)
-        out['traces'] = traces
+                out['state_h'] = h_seq
+
+        if need_traces:
+            if sym_ctx.get('source_docs') is not None:
+                sal = sym_ctx.get('salience')
+                tr_parts = [[] for _ in range(n_total)]
+                for doc_ids, pos_idx in sym_ctx['source_docs']:
+                    _, tr_doc, _ = discriminative.extract_symbolic_block(
+                        doc_ids, E_cur, sal, horizons=horizons, k_lags=k_lags, eos=eos_id,
+                        sal_horizons=sal_horizons, sal_tau=sal_tau,
+                    )
+                    for hi, arr in enumerate(tr_doc):
+                        tr_parts[hi].append(arr[pos_idx])
+                full_tr = [np.vstack(parts) for parts in tr_parts]
+                out['traces'] = [arr[sel] for arr in full_tr] if sel is not None else full_tr
+            else:
+                lags = sym_ctx['lags']
+                doc_starts = sym_ctx.get('doc_starts')
+                if doc_starts is None:
+                    doc_starts = np.zeros(len(lags), dtype=bool)
+                    if len(doc_starts):
+                        doc_starts[0] = True
+                traces = []
+                if horizons:
+                    traces.extend(discriminative.recompute_traces_from_lags(
+                        E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts, horizons=horizons,
+                    ))
+                if sal_horizons:
+                    traces.extend(discriminative.recompute_salient_traces_from_lags(
+                        E_cur, lags[:, 0], sym_ctx.get('salience'), doc_starts,
+                        horizons=sal_horizons, sal_tau=sal_tau, eos=eos_id,
+                    ))
+                out['traces'] = traces
         return out
 
     def _disc_theta(self, disc_reading, data, sym_ctx=None):
         """Compute natural parameters theta_disc(x, S) for a discriminative reading, or None if unavailable."""
         if disc_reading is None:
             return None
+        state_layers = int(disc_reading.get('state_layers', 0))
         k_lags = int(disc_reading.get('k_lags', 0))
         d_num = int(disc_reading.get('d_num', 0))
-        lags = traces = None
-        if k_lags > 0:
+        lags = traces = state_h = None
+        if k_lags > 0 or state_layers > 0:
             if sym_ctx is None or sym_ctx.get('lags') is None:
                 return None
             sym_ready = self._materialize_sym_traces(disc_reading, sym_ctx)
             lags = sym_ready['lags']
             traces = sym_ready.get('traces')
-        if d_num > data[0].shape[1] or (not k_lags and d_num != data[0].shape[1]):
+            state_h = sym_ready.get('state_h')
+        if d_num > data[0].shape[1] or (not k_lags and not state_layers and d_num != data[0].shape[1]):
             return None
         x_num = data[0][:, -d_num:] if d_num > 0 else None
-        if k_lags == 0 and x_num is None:
+        if k_lags == 0 and state_layers == 0 and x_num is None:
             return None
         q_c = None
         if disc_reading.get('G') is not None:
             q_c = self._disc_concept_weights(data, disc_reading.get('concept_level', -1))
             if q_c is not None and q_c.shape[1] != disc_reading['G'].shape[0]:
                 q_c = None
-        return discriminative.compute_theta(disc_reading, lags=lags, traces=traces, x_num=x_num, q_concept=q_c)
+        return discriminative.compute_theta(
+            disc_reading, lags=lags, traces=traces, state_h=state_h, x_num=x_num, q_concept=q_c,
+        )
 
     def _calibrate_discriminative(self, weights, head, theta, y, conditional, persp_head, data, tolerance,
-                                  disc_model, sym_ctx=None, log_base=None, max_rows=512, max_steps=2):
+                                  disc_model, sym_ctx=None, log_base=None, max_rows=512, max_steps=6):
         """Calibrate single-normalization convex fusion (s_prior, s_graph, s_disc) via Newton-Fisher."""
         if disc_model is None or len(y) < 16 or int(getattr(disc_model, 'rows_seen', 0)) < 32:
             return None, None
@@ -1726,11 +1762,12 @@ class ConceptModel:
         c_lvl = (pref_lvl if (disc_model.k_concepts > 0 and 0 <= pref_lvl < len(g_lvs)
                               and len(g_lvs[pref_lvl]['C']) == disc_model.k_concepts) else -1)
         export = disc_model.export_reading(concept_level=c_lvl)
-        # Ensure calibration uses fresh causal traces computed over disc_model's CURRENT E
-        if sym_s is not None and sym_s.get('lags') is not None and export['horizons']:
+        # Ensure calibration uses fresh causal state_h/traces computed over disc_model's CURRENT weights
+        if sym_s is not None and sym_s.get('lags') is not None and (export['horizons'] or export.get('state_layers', 0) > 0):
             sym_eval = dict(sym_s)
             if sym_eval.get('_traces_e_id') != (id(disc_model.E), int(disc_model.rows_seen)):
                 sym_eval.pop('traces', None)
+                sym_eval.pop('state_h', None)
         else:
             sym_eval = sym_s
         theta_d = self._disc_theta(export, data_s, sym_ctx=sym_eval)
@@ -3098,9 +3135,11 @@ class ConceptModel:
                 disc = discriminative.ConceptExponentialFamily(
                     categories, d_emb, k_lags=k_lags, horizons=horizons,
                     sal_horizons=sal_horizons, sal_tau=sal_tau, use_swiglu=True,
+                    state_layers=discriminative.DEFAULT_STATE_LAYERS if d_emb >= 8 else 0,
+                    win_size=discriminative.DEFAULT_STATE_WIN_SIZE,
                     d_num=numeric_tail, k_concepts=k_c,
                     init_E=basis_arr, init_b=init_b, prior=pr, salience=sal_arr,
-                    lr=4e-3, k_neg=384, seed=self.seed, eos=eos_id,
+                    lr=4e-3, k_neg=512 if categories > 512 else 384, seed=self.seed, eos=eos_id,
                 )
             elif (base_sym is None and not getattr(self.encoder, 'categorical', None)
                   and base_data[0].shape[1] >= 2 and categories <= 256 and cond_basis is not None
@@ -4462,14 +4501,13 @@ class ConceptModel:
         calibration = self._rows_at(data, fit)
         sym_base = sym_ctx
         disc_cur = out.get('disc')
-        if disc_cur is not None and sym_base is not None and sym_base.get('lags') is not None and disc_cur.horizons:
+        if disc_cur is not None and sym_base is not None and sym_base.get('lags') is not None and (
+            disc_cur.horizons or getattr(disc_cur, 'state_layers', 0) > 0
+        ):
             sym_clean = dict(sym_base)
             sym_clean.pop('traces', None)
-            sym_base = self._materialize_sym_traces(
-                dict(E=disc_cur.E, k_lags=disc_cur.k_lags, horizons=disc_cur.horizons,
-                     sal_horizons=disc_cur.sal_horizons, sal_tau=disc_cur.sal_tau, eos=disc_cur.eos),
-                sym_clean,
-            )
+            sym_clean.pop('state_h', None)
+            sym_base = self._materialize_sym_traces(disc_cur.export_reading(), sym_clean)
             sym_base['_traces_e_id'] = (id(disc_cur.E), int(disc_cur.rows_seen))
         sym_fit = self._slice_sym_ctx(sym_base, fit)
         sym_judge = self._slice_sym_ctx(sym_base, judge)
@@ -4796,7 +4834,7 @@ class ConceptModel:
             if t_basis is not None:
                 cond = self._init_cond_stats(t_basis, label=t_label)
                 self.outcome['cond'] = cond
-                if cond is not None:
+                if cond is not None and t_cats <= 512:
                     self.outcome['innovation'] = innovation.allocate(
                         cond.get('B'), t_cats, self._memory_budget_bytes())
             if getattr(self, 'perspectives', None):
@@ -5022,7 +5060,7 @@ class ConceptModel:
             for (shares, targets, data), sym in zip(held, symbols):
                 first, stop = np.searchsorted(pos, [offset, offset + len(targets)])
                 if first < stop:
-                    sym = self._materialize_sym_traces(disc, sym)
+                    sym = self._materialize_sym_traces(disc, sym, require_traces=bool(horizons))
                 for start in range(first, stop, block):
                     sl = slice(start, min(start + block, stop))
                     idx = pos[sl] - offset
@@ -5316,7 +5354,7 @@ class ConceptModel:
                 cal_predictive, head, cal_theta, cal_y_all, head.get('conditional'),
                 head.get('perspectives'), cal_x_all, tol_p, disc_model,
                 sym_ctx=cal_sym, log_base=cal_log_base,
-                max_rows=(512 if is_large else len(cal_y_all)), max_steps=2,
+                max_rows=(512 if is_large else len(cal_y_all)), max_steps=6,
             )
             if d_head is not None:
                 head['discriminative'] = d_head
@@ -5330,7 +5368,9 @@ class ConceptModel:
             if chosen.get('evidence') is not None:
                 head['evidence'] = chosen['evidence']
         elif held:
-            self._calibrate_evidence(head, held, held_syms)
+            dh_cur = head.get('discriminative')
+            if not (dh_cur is not None and int(dh_cur.get('state_layers', 0) or 0) > 0 and float(dh_cur.get('s_disc', 0.0)) > 0.0):
+                self._calibrate_evidence(head, held, held_syms)
         return head
 
     def fit_observed_target(self, label, categories, chunks, validation, hierarchical=False, embeddings=None,

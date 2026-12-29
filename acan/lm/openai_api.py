@@ -117,7 +117,7 @@ class Models:
         except KeyError:
             raise APIError(404, f'Modello «{name}» non trovato.', code='model_not_found', param='model') from None
         if job['config'].get('architecture') != 'tabular-next' or job['config'].get('routing_profile') != 'concept-pairs-v1':
-            raise APIError(400, 'Questo progetto usa un modello generativo precedente che non fa più parte di ACAN 14.1: riaddestralo.', param='model')
+            raise APIError(400, 'Questo progetto usa un modello generativo precedente che non fa più parte di ACAN 15.0: riaddestralo.', param='model')
         checkpoint = checkpoint or job['checkpoint']
         if not checkpoint or not re.fullmatch('[a-z0-9-]{1,128}', checkpoint):
             raise APIError(404, 'Il modello non ha ancora un checkpoint salvato.', code='model_not_found', param='model')
