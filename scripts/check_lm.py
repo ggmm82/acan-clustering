@@ -1,4 +1,4 @@
-"""Mandatory offline gate of the unified ACAN 13 generative tabular ConceptModel: none skipped.
+"""Mandatory offline gate of the unified ACAN 15.0 generative tabular ConceptModel: none skipped.
 
 Certifies the unified text-to-table codec, ConceptModel hierarchy growth (layers and concepts),
 within-concept conditional operator, save/load parity, streaming cursor parity, checkpoint resume,

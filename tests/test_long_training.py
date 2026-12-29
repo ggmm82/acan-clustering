@@ -436,8 +436,15 @@ class StructureProgressTest(unittest.TestCase):
             budget_bytes=1400 * 1024 ** 2, memory_peak_bytes=980 * 1024 ** 2,
             reading=dict(profile='concept-pairs-v1', vocabulary=32000),
             concepts_per_level=[4, 10, 23, 56, 81, 117, 170, 246, 357],
-            network=dict(layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580,
-                         cond_concepts=357, disc_concepts=23, disc_level=2),
+            network=dict(
+                layers=9, groups=[[1, 4], [1, 357]], dim=128, table_columns=580,
+                cond_concepts=357, disc_concepts=23, disc_level=2,
+                use_swiglu=True, sal_horizons=[4, 16],
+                state_layers=2, state_heads=4, win_size=64,
+                bank_slots=16, bank_width=64, relation_width=32,
+                bank_examples=[dict(slot=1, members=4, dim=3, words=['rosso', 'blu', 'verde', 'nero'])],
+                checkpoint_format='acan-unified-tabular-concept-model/v11',
+            ),
             structure=dict(phase='learn', done=1_000_000, piece=2_000_000, learned=1_000_000,
                            speed=8500.0, live_nll=5.42, cond_concepts=357, disc_concepts=23, disc_level=2,
                            label='lettura e statistiche'),
@@ -451,9 +458,16 @@ class StructureProgressTest(unittest.TestCase):
                     checkpoints=None, token_bytes=1024, corpus_bytes=2048,
                     disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
         fp_html = str(footprint_view(item))
-        self.assertIn('ACAN 14.1', fp_html)
+        self.assertIn('ACAN 15.0', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
         self.assertIn('23 concetti (livello 3)', fp_html)
+        self.assertIn('SwiGLU', fp_html)
+        self.assertIn('2 strati · 4 teste (finestra locale W=64', fp_html)
+        self.assertIn('tracce salienti congelate (4, 16)', fp_html)
+        self.assertIn('16 slot coesivi (64 col.)', fp_html)
+        self.assertIn('32 col. ortogonali (lettura congelata)', fp_html)
+        self.assertIn('rosso, blu, verde, nero', fp_html)
+        self.assertIn('v11 (safetensors puro)', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
         self.assertNotIn('predecessori discreti', fp_html)
@@ -469,4 +483,52 @@ class StructureProgressTest(unittest.TestCase):
         xs = [pt[0] for pt in capped]
         self.assertEqual(xs, sorted(xs))
         self.assertEqual(len(set(xs)), len(xs))
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_multi_concept_bank_graph_view_and_inspector(self):
+        from acan.vis.long_training import network_graph_figure, network_graph_info, network_graph_view
+
+        graph = dict(
+            group_labels={1: 'Gerarchia primaria CP', 2: 'Concetti multipli ortogonali (2 slot CP)'},
+            nodes=[
+                dict(id='L1_C0', group=1, layer=1, concept=0, mass=0.6, role='concetto generale',
+                     enters=['capitale'], follows=['Parigi', 'Roma']),
+                dict(id='L2_C0', group=1, layer=2, concept=0, mass=0.6, role='concetto del livello 2',
+                     enters=['Francia'], follows=['Parigi']),
+                dict(id='BANK_ROOT', group=2, layer=1, concept=0, kind='bank_root', mass=1.0,
+                     role='Contesto in ingresso', enters=['2 dimensioni ortogonali'], follows=[]),
+                dict(id='SLOT_1', group=2, layer=2, concept=1, kind='bank_slot', mass=0.5,
+                     members=4, dim=3, role='Slot concettuale ortogonale 1',
+                     enters=['rosso', 'blu', 'verde', 'nero'], follows=[]),
+                dict(id='SLOT_2', group=2, layer=2, concept=2, kind='bank_slot', mass=0.5,
+                     members=4, dim=3, role='Slot concettuale ortogonale 2',
+                     enters=['Roma', 'Parigi', 'Berlino', 'Madrid'], follows=[]),
+                dict(id='BANK_COMPOSE', group=2, layer=3, concept=0, kind='bank_compose', mass=1.0,
+                     role='Composizione Multi-Concetto', enters=['Fonde gli slot'], follows=[]),
+            ],
+            edges=[
+                dict(source='L1_C0', target='L2_C0', weight=0.6, parent_share=1.0, lift=1.5, kind='porta a'),
+                dict(source='BANK_ROOT', target='SLOT_1', weight=0.5, parent_share=1.0, kind='slot'),
+                dict(source='BANK_ROOT', target='SLOT_2', weight=0.5, parent_share=1.0, kind='slot'),
+                dict(source='SLOT_1', target='BANK_COMPOSE', weight=0.5, parent_share=0.5, kind='slot'),
+                dict(source='SLOT_2', target='BANK_COMPOSE', weight=0.5, parent_share=0.5, kind='slot'),
+            ],
+            total=4,
+        )
+        view_html = str(network_graph_view(graph))
+        self.assertIn('Gerarchia primaria CP', view_html)
+        self.assertIn('Concetti multipli ortogonali (2 slot CP)', view_html)
+        self.assertIn('Slot Concettuale Ortogonale', view_html)
+        fig = network_graph_figure(graph, head=2)
+        self.assertIn('Slot Concettuali Ortogonali (CP)', fig.layout.yaxis.ticktext)
+        # "Tutte le viste" (head=0) must keep bank_slot nodes AND draw their slot edges.
+        fig_all = network_graph_figure(graph, head=0)
+        node_trace = fig_all.data[-1]
+        self.assertIn('SLOT_1', list(node_trace.customdata))
+        self.assertIn('SLOT_2', list(node_trace.customdata))
+        self.assertTrue(any('slot ortogonale' in str(tr.hovertext) for tr in fig_all.data[:-1]))
+        card = str(network_graph_info(graph, 'SLOT_1'))
+        self.assertIn('rosso, blu, verde, nero', card)
+        self.assertIn('Slot Concettuale Ortogonale 1', card)
+
 

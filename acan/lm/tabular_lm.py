@@ -1,26 +1,31 @@
-"""ACAN 14.1 unified tabular next-token model: text is only a causal table for ``ConceptModel``.
+"""ACAN 15.0 unified tabular next-token model: text is only a causal table for ``ConceptModel``.
 
 There is one algorithm only. A document becomes a pure numeric causal table via
 :class:`CausalTabularTextEncoder` (dual-role deviance embeddings, local lags,
-concept coordinates, salience-gated temporal traces, and unbounded whole-prefix mean); the tabular :class:`ConceptModel`
+concept coordinates, selected pair layers, relational moments and traces). The tabular :class:`ConceptModel`
 learns its multi-layer concept hierarchy, online morphogenetic splits, hierarchical categorical head,
-closed-form within-concept conditional operator, orthogonal perspectives, and discriminative Concept-FiLM operator
+closed-form within-concept conditional operator, orthogonal perspectives, and discriminative Hybrid Concept-State + Concept-FiLM operator
 with the exact same engine used on relational tabular datasets. No n-gram table, no discrete identity hashes, no episodic copy cache, no second model.
 """
 import gc
 import json
 import math
+from itertools import islice
 
 import numpy as np
 import pandas as pd
 
 from acan.core import discriminative, innovation, perspectives
+from acan.core.composition import (
+    ConceptBank, PairLayer, cohesive_concept_partition, fit_concept_bank, fit_pairs, informative_scales,
+)
 from acan.core.concepts import ConceptModel, Encoder
 from .tabular_text import (
     CausalTabularTextEncoder,
     build_pmi_semantic_space,
     token_salience_gates,
     profile_events,
+    SequenceSample,
 )
 
 STAT_KEYS = ('C', 'Cm', 'U', 'Q', 'PV', 'PP', 'PG')
@@ -30,9 +35,11 @@ CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
 CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
 PERSPECTIVE_FORMAT = 'acan-unified-tabular-concept-model/v8'
 DISCRIMINATIVE_FORMAT = 'acan-unified-tabular-concept-model/v9'
+CONCEPT_MEMORY_FORMAT = 'acan-unified-tabular-concept-model/v10'
+STATE_CONCEPT_FORMAT = 'acan-unified-tabular-concept-model/v11'
 
 
-def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
+def _draw_token(probabilities, temperature=0.0, seed=0, rng=None, top_p=1.0):
     probs = np.asarray(probabilities, dtype=np.float64).reshape(-1)
     probs = np.maximum(probs, 0.0)
     total = float(probs.sum())
@@ -48,52 +55,102 @@ def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
         log_p -= log_p.max()
         probs = np.exp(log_p)
         probs /= probs.sum()
+    p_cut = float(top_p if top_p is not None else 1.0)
+    if 0.0 < p_cut < 1.0 and len(probs) > 1:
+        order = np.argsort(probs)[::-1]
+        sorted_p = probs[order]
+        cum = np.cumsum(sorted_p)
+        k = int(np.searchsorted(cum, p_cut, side='left')) + 1
+        keep = order[:min(max(k, 1), len(probs))]
+        kept_p = probs[keep]
+        kept_p = kept_p / max(float(kept_p.sum()), 1e-300)
+        gen = np.random.default_rng(int(seed)) if rng is None else rng
+        return int(keep[int(gen.choice(len(keep), p=kept_p))])
     gen = np.random.default_rng(int(seed)) if rng is None else rng
     return int(gen.choice(len(probs), p=probs))
 
 
 class _CausalTableCursor:
-    """Causal cursor: the codec advances one table row in O(D), the tabular model reads p(w_{t+1} | X_t)."""
+    """Causal cursor: the codec advances one row with bounded state, the tabular model reads p(w_{t+1} | X_t)."""
 
     def __init__(self, model, ids=()):
         self.model = model
         self.encoder = model.causal_encoder
         self.state = self.encoder.initial_state() if self.encoder is not None else None
         self.snap = None
+        self.representatives = None
         disc_head = model._active_disc_head()
-        if disc_head is not None and int(disc_head.get('k_lags', 0)) > 0:
+        self.disc_head = disc_head
+        has_state = disc_head is not None and int(disc_head.get('state_layers', 0)) > 0
+        need_traces = (
+            disc_head is not None and int(disc_head.get('k_lags', 0)) > 0
+            and (not has_state
+                 or int(disc_head.get('skip_lags', 0)) > 0
+                 or int(disc_head.get('skip_traces', 0)) > 0
+                 or disc_head.get('role_weights') is not None)
+        )
+        if disc_head is not None and (int(disc_head.get('k_lags', 0)) > 0 or has_state):
             self.disc_E = disc_head['E']
-            self.disc_state = discriminative.initial_trace_state(
-                int(disc_head['d']),
-                horizons=tuple(disc_head.get('horizons') or ()),
-                k_lags=int(disc_head['k_lags']),
+            self.disc_state = (
+                discriminative.initial_trace_state(
+                    int(disc_head['d']),
+                    horizons=tuple(disc_head.get('horizons') or ()),
+                    k_lags=int(disc_head['k_lags']),
+                    sal_horizons=tuple(disc_head.get('sal_horizons') or ()),
+                    sal_tau=float(disc_head.get('sal_tau', 0.50)),
+                )
+                if need_traces else None
             )
+            self.hybrid_state = discriminative.initial_hybrid_state(disc_head, batch=1) if has_state else None
         else:
             self.disc_E = None
             self.disc_state = None
+            self.hybrid_state = None
         self.disc_sym = None
-        for token in ids:
-            self.observe(int(token), remember=True)
+        # Prefill with the same bounded blocks used for scoring. Keep the final
+        # row via observe so that the first draw and later draws share one path.
+        source = iter(ids)
+        while chunk := list(islice(source, 8192)):
+            prefix = np.asarray(chunk[:-1], np.int64)
+            for start, views in self.encoder.blocks(prefix, state=self.state):
+                if self.disc_E is not None:
+                    stop = start + len(views['local_x'])
+                    _, (self.disc_state, self.hybrid_state, self.representatives) = model._disc_block(
+                        prefix[start:stop], disc_head, (self.disc_state, self.hybrid_state, self.representatives))
+            self.observe(int(chunk[-1]), remember=True)
 
     def observe(self, token, remember=True):
         tok = int(token)
         self.snap, self.state = self.encoder.step_views(self.state, tok, record=remember)
-        if self.disc_state is not None:
-            lags, traces, self.disc_state = discriminative.step_symbolic_state(
-                self.disc_state, tok, self.disc_E, self.encoder.salience, eos=self.encoder.eos,
-            )
-            self.disc_sym = dict(
-                lags=lags.reshape(1, -1),
-                traces=[tr.reshape(1, -1) for tr in traces],
-                salience=self.encoder.salience,
-            )
+        if self.disc_state is not None or self.hybrid_state is not None:
+            sym = dict(salience=self.encoder.salience)
+            if self.disc_state is not None:
+                lags, traces, self.disc_state = discriminative.step_symbolic_state(
+                    self.disc_state, tok, self.disc_E, self.encoder.salience, eos=self.encoder.eos,
+                )
+                lags = lags.reshape(1, -1)
+                if self.encoder.has_prefix:
+                    lags, self.representatives = self.encoder.prefix_columns(lags, self.representatives)
+                sym['lags'] = lags
+                sym['traces'] = [tr.reshape(1, -1) for tr in traces]
+            else:
+                k_lags = int(self.disc_head.get('k_lags', 1))
+                lags = np.full((1, max(k_lags, 1)), -1, dtype=np.int32)
+                lags[0, 0] = tok
+                sym['lags'] = lags
+            if self.hybrid_state is not None:
+                h_row, self.hybrid_state = discriminative.step_state_stack(
+                    self.hybrid_state, tok, self.disc_head,
+                )
+                sym['state_h'] = h_row.reshape(1, -1)
+            self.disc_sym = sym
 
     def distribution(self):
         return self.model.distribution_row(self.encoder.compact_row_from_snap(self.snap), sym_ctx=self.disc_sym)
 
 
 class TabularNextTokenModel:
-    """Unified ACAN 14.1 model: the tabular ``ConceptModel`` applied directly to the causal table of text."""
+    """Unified ACAN 15.0 model: the tabular ``ConceptModel`` applied directly to the causal table of text."""
 
     EMA_HORIZONS = (8, 64, 512)
     REVIEW_ROWS = 200_000                 # rows between online morphogenetic split / merge reviews
@@ -196,9 +253,11 @@ class TabularNextTokenModel:
         events = None
         if codec == 'profiles':
             lengths = []
+            ordered = SequenceSample(self.seed)
 
             def documents():
                 for doc in source():
+                    ordered.add(doc)
                     if len(lengths) < 65536:
                         lengths.append(len(doc))
                     yield doc
@@ -232,27 +291,86 @@ class TabularNextTokenModel:
             e_far = space['far_embeddings']
             sal = space['salience']
         coordinates = None
+        concept_bank = None
         if compose and len(sample):
             if e_x is None:
                 # An externally supplied basis also uses the same profile map.
                 e_x = e_far = CausalTabularTextEncoder(self.vocabulary, e_y).context_embeddings
-            profiles = np.hstack((e_x, e_y[:, :e_x.shape[1]]))
-            size = min(1024, len(sample))
-            ids = np.random.default_rng(self.seed).choice(self.vocabulary, size, p=mass / mass.sum())
+            ex_n = np.linalg.norm(e_x, axis=1, keepdims=True)
+            ex_u = np.where(ex_n > 1e-8, e_x / np.maximum(ex_n, 1e-8), 0.0)
+            ey_sub = e_y[:, :e_x.shape[1]]
+            ey_n = np.linalg.norm(ey_sub, axis=1, keepdims=True)
+            ey_u = np.where(ey_n > 1e-8, ey_sub / np.maximum(ey_n, 1e-8), 0.0)
+            profiles = np.hstack((ex_u, 0.5 * ey_u)).astype(np.float64)
+            observed_types = np.flatnonzero(mass > 0)
+            valid_bank = None
+            if self.decode is not None:
+                valid_bank = np.zeros(self.vocabulary, dtype=bool)
+                word_start = np.zeros(self.vocabulary, dtype=bool)
+                for vid in observed_types:
+                    iv = int(vid)
+                    if iv == self.eos:
+                        continue
+                    try:
+                        txt = str(self.decode([iv]))
+                    except Exception:
+                        txt = ''
+                    stripped = txt.strip()
+                    if not stripped or '\ufffd' in txt or not stripped.isprintable():
+                        continue
+                    if any(ord(ch) < 32 for ch in txt if ch not in '\t\n\r'):
+                        continue
+                    valid_bank[iv] = True
+                    # On BPE vocabularies, word-initial tokens carry a leading space; exclude
+                    # mid-word suffixes (e.g. "-icidio", "-mità") from polluting CP concept slots.
+                    if (txt[0].isspace() or txt[0] in ('\u0120', '\u2581')) and len(stripped) >= 3:
+                        if sum(1 for ch in stripped if ch.isalpha()) >= 2:
+                            word_start[iv] = True
+                if self.vocabulary > 512 and int(word_start.sum()) >= 256:
+                    valid_bank = word_start
+                clean_types = np.flatnonzero((mass > 0) & valid_bank)
+                if len(clean_types) >= 32:
+                    observed_types = clean_types
+            if len(observed_types) <= 1024:
+                ids = observed_types
+            else:
+                w_sub = np.sqrt(mass[observed_types].astype(np.float64))
+                w_sub /= max(float(w_sub.sum()), 1e-12)
+                ids = np.random.default_rng(self.seed).choice(observed_types, 1024, replace=False, p=w_sub)
             training = profiles[ids]
-            layer = ConceptModel(max_concepts=32, covariance=False, seed=self.seed, restarts=1)
-            layer.fit(training, encoder=Encoder().fit_chunks([training]))
+            prof_enc = Encoder().fit_chunks([training])
+            rms_std = float(np.sqrt(np.mean(prof_enc.std ** 2)))
+            if rms_std > 1e-12:
+                prof_enc.std[:] = rms_std
+            layer = ConceptModel(max_concepts=64, covariance=False, seed=self.seed, restarts=1)
+            layer.fit(training, encoder=prof_enc)
             coordinates = np.hstack(layer.concept_coordinates(profiles, e_far, mass))
+            part = cohesive_concept_partition(layer, profiles, mass)
+            if int(part.max()) >= 0:
+                concept_bank = fit_concept_bank(
+                    part, e_far, e_y, mass, sal, eos=self.eos, valid_mask=valid_bank,
+                )
+        layers, selected = (), ()
+        seq = starts_seq = None
+        if events is not None and coordinates is not None:
+            seq, starts_seq = ordered.finish(self.eos)
+            if self.vocabulary <= 512:
+                layers = fit_pairs(coordinates[seq], starts_seq, self.seed)
+                selected = informative_scales(coordinates[seq], layers, seq, starts_seq,
+                                              self.SYMBOLIC_LAGS, self.vocabulary)
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
             target_embeddings=e_y,
             context_embeddings=e_x,
             far_embeddings=e_far,
-            salience=sal, coordinates=coordinates,
+            salience=sal, coordinates=coordinates, layers=layers, selected=selected,
+            concept_bank=concept_bank,
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=3,
             eos=self.eos,
         )
+        if seq is not None and coordinates is not None:
+            self.causal_encoder.fit_relevance(seq, starts_seq, self.SYMBOLIC_LAGS, self.seed)
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.feature_names)
         return self.causal_encoder
@@ -281,52 +399,119 @@ class TabularNextTokenModel:
         dh = head.get('discriminative')
         return dh if (dh is not None and float(dh.get('s_disc', 0.)) > 0.) else None
 
+    @property
+    def _symbolic_width(self):
+        return self.SYMBOLIC_LAGS + int(getattr(self.causal_encoder, 'has_prefix', False))
+
+    def _symbolic_columns(self, ids, first, stop, previous, width):
+        """Construct only this tile. The delayed column reads no future position."""
+        pos = np.arange(first, stop)
+        starts = (pos == 0) | (ids[np.maximum(pos - 1, 0)] == self.eos)
+        indices = pos[:, None] - np.arange(width)
+        lags = ids[np.maximum(indices, 0)].astype(np.int32)
+        lags[indices < 0] = -1
+        tail = lags[:, 1:]
+        tail[np.logical_or.accumulate(tail == self.eos, axis=1)] = -1
+        if width > self.SYMBOLIC_LAGS and width == self._symbolic_width:
+            lags, previous = self.causal_encoder.prefix_columns(lags, previous)
+        return lags, starts, previous
+
+    @staticmethod
+    def _prefix_tiles(length, positions):
+        """Scan through the last requested row, keeping duplicates and caller order."""
+        if positions is None:
+            for a in range(0, length, 8192):
+                b = min(a + 8192, length)
+                yield a, b, slice(a, b), slice(None)
+            return
+        pos = np.asarray(positions, np.int64)
+        if not len(pos):
+            return
+        if pos.ndim != 1 or pos.min() < 0 or pos.max() >= length:
+            raise IndexError('Posizioni non valide per il documento.')
+        order = np.argsort(pos, kind='stable')
+        ordered = pos[order]
+        end = int(ordered[-1]) + 1
+        for a in range(0, end, 8192):
+            b = min(a + 8192, end)
+            lo, hi = np.searchsorted(ordered, [a, b])
+            yield a, b, order[lo:hi], ordered[lo:hi] - a
+
     def _doc_symbolic_lags(self, ids, positions=None, k_lags=None):
-        """Strictly causal lag matrix S in {-1, 0..V-1}^{P x k_lags} resetting strictly after eos."""
-        k_l = int(self.SYMBOLIC_LAGS if k_lags is None else k_lags)
-        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
-        t_len = len(ids)
-        if not t_len:
-            return np.zeros((0, k_l), dtype=np.int32), np.zeros(0, dtype=bool)
-        lags = np.full((t_len, k_l), -1, dtype=np.int32)
-        starts = np.zeros(t_len, dtype=bool)
-        starts[0] = True
-        cuts = np.flatnonzero(ids == self.eos) + 1
-        cuts = cuts[cuts < t_len]
-        if len(cuts):
-            starts[cuts] = True
-        bounds = np.r_[0, cuts, t_len]
-        for a, b in zip(bounds[:-1], bounds[1:]):
-            a, b = int(a), int(b)
-            seg = ids[a:b]
-            n_seg = b - a
-            for lag in range(k_l):
-                if n_seg > lag:
-                    lags[a + lag:b, lag] = seg[:n_seg - lag].astype(np.int32)
-        if positions is not None:
-            pos = np.asarray(positions, dtype=np.int64)
-            return lags[pos], starts[pos]
-        return lags, starts
+        ids = np.asarray(ids, np.int64).reshape(-1)
+        width = self._symbolic_width if k_lags is None else int(k_lags)
+        size = len(ids) if positions is None else len(positions)
+        out = np.empty((size, width), np.int32)
+        starts = np.empty(size, bool)
+        previous = None
+        for a, b, dst, src in self._prefix_tiles(len(ids), positions):
+            lags, ds, previous = self._symbolic_columns(ids, a, b, previous, width)
+            out[dst], starts[dst] = lags[src], ds[src]
+        return out, starts
+
+    def _disc_block(self, ids, head, state):
+        if len(state) == 2:
+            traces_state, previous = state
+            hybrid_state = None
+        else:
+            traces_state, hybrid_state, previous = state
+        k = int(head['k_lags'])
+        has_state = int(head.get('state_layers', 0)) > 0
+        need_traces = (
+            (not has_state)
+            or int(head.get('skip_lags', 0)) > 0
+            or int(head.get('skip_traces', 0)) > 0
+            or (head.get('role_weights') is not None)
+        )
+        out = {}
+        if need_traces:
+            lags, traces, traces_state = discriminative.extract_symbolic_block(
+                ids, head['E'], self.causal_encoder.salience, horizons=tuple(head.get('horizons') or ()),
+                k_lags=k, eos=self.eos, state=traces_state,
+                sal_horizons=tuple(head.get('sal_horizons') or ()),
+                sal_tau=float(head.get('sal_tau', 0.50)),
+            )
+            if self.causal_encoder.has_prefix:
+                lags, previous = self.causal_encoder.prefix_columns(lags, previous)
+            out['lags'] = lags
+            out['traces'] = traces
+        else:
+            lags = np.full((len(ids), max(k, 1)), -1, dtype=np.int32)
+            lags[:, 0] = np.asarray(ids, dtype=np.int32)
+            out['lags'] = lags
+        if has_state:
+            state_h, hybrid_state = discriminative.extract_state_block(ids, head, state=hybrid_state)
+            out['state_h'] = state_h
+        return out, (traces_state, hybrid_state, previous)
 
     def _doc_sym_ctx(self, ids, positions=None):
-        """Build exact inference sym_ctx (lags + traces over current learned E) for a document."""
-        disc_head = self._active_disc_head()
-        if disc_head is None or int(disc_head.get('k_lags', 0)) <= 0 or self.causal_encoder is None:
+        head = self._active_disc_head()
+        if head is None or (not head['k_lags'] and not int(head.get('state_layers', 0))) or not len(ids):
             return None
-        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
-        if not len(ids):
-            return None
-        k_l = int(disc_head['k_lags'])
-        horizons = tuple(disc_head.get('horizons') or ())
-        lags, traces, _ = discriminative.extract_symbolic_block(
-            ids, disc_head['E'], self.causal_encoder.salience,
-            horizons=horizons, k_lags=k_l, eos=self.eos,
+        size = len(ids) if positions is None else len(positions)
+        state = (None, None, None)
+        has_state = int(head.get('state_layers', 0)) > 0
+        need_traces = (
+            (not has_state)
+            or int(head.get('skip_lags', 0)) > 0
+            or int(head.get('skip_traces', 0)) > 0
+            or (head.get('role_weights') is not None)
         )
-        if positions is not None:
-            pos = np.asarray(positions, dtype=np.int64)
-            lags = lags[pos]
-            traces = [arr[pos] for arr in traces]
-        return dict(lags=lags, traces=traces, salience=self.causal_encoder.salience)
+        n_traces = (len(head.get('horizons') or ()) + len(head.get('sal_horizons') or ())) if need_traces else 0
+        out = dict(lags=np.empty((size, max(int(head['k_lags']), 1)), np.int32))
+        if need_traces:
+            out['traces'] = [np.empty((size, head['d']), np.float32) for _ in range(n_traces)]
+        if has_state:
+            out['state_h'] = np.empty((size, head['d']), np.float32)
+        for a, b, dst, src in self._prefix_tiles(len(ids), positions):
+            block, state = self._disc_block(ids[a:b], head, state)
+            out['lags'][dst] = block['lags'][src]
+            if need_traces:
+                for tr, val in zip(out['traces'], block['traces']):
+                    tr[dst] = val[src]
+            if has_state:
+                out['state_h'][dst] = block['state_h'][src]
+        return out
 
     def _numeric_batches(self, documents, with_targets=False, skip=0, with_symbolic=False):
         """Zero-overhead numeric array streaming for pure-numeric causal tables."""
@@ -339,11 +524,12 @@ class TabularNextTokenModel:
             offset = max(int(skip) - seen, 0)
             seen += rows
             ids = np.asarray(ids, np.int64)
-            doc_lags = doc_starts = None
-            if with_symbolic:
-                doc_lags, doc_starts = self._doc_symbolic_lags(ids[:-1])
+            previous = None
             for start, views in self.causal_encoder.blocks(ids[:-1], min(8192, self.chunk_rows)):
                 stop = start + len(views['local_x'])
+                if with_symbolic:
+                    doc_lags, doc_starts, previous = self._symbolic_columns(
+                        ids, start, stop, previous, self._symbolic_width)
                 if stop <= offset:
                     continue
                 first = max(offset, start)
@@ -352,14 +538,14 @@ class TabularNextTokenModel:
                 mats.append(mat)
                 targets.append(ids[first + 1:stop + 1])
                 if with_symbolic:
-                    lags_parts.append(doc_lags[first:stop])
-                    starts_parts.append(doc_starts[first:stop])
+                    lags_parts.append(doc_lags[first - start:])
+                    starts_parts.append(doc_starts[first - start:])
                 pending += len(mat)
                 if pending >= self.chunk_rows:
                     block = np.vstack(mats)
                     if with_targets and with_symbolic:
                         sym = dict(lags=np.vstack(lags_parts), doc_starts=np.concatenate(starts_parts),
-                                   salience=self.causal_encoder.salience)
+                                   salience=self.causal_encoder.salience, eos=self.eos)
                         yield (block, np.concatenate(targets), sym)
                     elif with_targets:
                         yield (block, np.concatenate(targets))
@@ -370,7 +556,7 @@ class TabularNextTokenModel:
             block = np.vstack(mats)
             if with_targets and with_symbolic:
                 sym = dict(lags=np.vstack(lags_parts), doc_starts=np.concatenate(starts_parts),
-                           salience=self.causal_encoder.salience)
+                           salience=self.causal_encoder.salience, eos=self.eos)
                 yield (block, np.concatenate(targets), sym)
             elif with_targets:
                 yield (block, np.concatenate(targets))
@@ -492,8 +678,16 @@ class TabularNextTokenModel:
         enc = self._ensure_causal_encoder(space_sequences if space_sequences is not None else source,
                                           codec=codec, progress=profile_progress)
         if progress is not None:
-            progress(dict(phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
-                          horizons=[f'lag_0..{enc.max_local_order - 1}'] + [f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']))
+            enc_horizons = self._horizon_names(enc)
+            b_slots = int(enc.concept_bank.n_slots) if enc.concept_bank is not None else 0
+            progress(dict(
+                phase='scale', rows=0, total=0, columns=len(self._names), dim=int(enc.target_dim),
+                horizons=enc_horizons,
+                bank_slots=b_slots,
+                bank_width=int(enc.bank_width),
+                relation_width=int(enc.relation_width),
+                bank_examples=self._bank_examples(self.decode) if b_slots else [],
+            ))
         model = learned if learned is not None else ConceptModel(
             max_concepts=self.max_concepts, seed=self.seed, covariance=self.covariance,
             memory_budget=self.memory_budget, **self.concept_options,
@@ -533,6 +727,9 @@ class TabularNextTokenModel:
                      + int(enc.far_embeddings.nbytes) + int(enc.salience.nbytes) + enc.coordinates.nbytes)
             enc_p = (int(enc.target_embeddings.size) + int(enc.context_embeddings.size)
                      + int(enc.far_embeddings.size) + enc.coordinates.size)
+            for arr in enc.composition_arrays().values():
+                enc_b += arr.nbytes
+                enc_p += arr.size
             lv_b, lv_p = 0, 0
             for lv in (getattr(model, 'levels', None) or ()):
                 st = lv.get('statistics') or {}
@@ -573,11 +770,17 @@ class TabularNextTokenModel:
                 lv_b += c_p * 4
             disc_m = out_m.get('disc')
             if disc_m is not None:
-                for attr in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma', 'G', 'B_concept'):
+                for attr in ('E', 'b', 'ln_f', 'W_lin', 'W1', 'b1', 'Wv', 'bv', 'W2', 'gamma', 'G', 'B_concept'):
                     arr = getattr(disc_m, attr, None)
                     if arr is not None:
                         lv_b += int(arr.nbytes)
                         lv_p += int(arr.size)
+                for blk in (getattr(disc_m, 'state_blocks', None) or ()):
+                    for pname in blk.params:
+                        arr = getattr(blk, pname, None)
+                        if arr is not None:
+                            lv_b += int(arr.nbytes)
+                            lv_p += int(arr.size)
             return enc_b + lv_b, enc_p + lv_p
 
         def learn_progress(event):
@@ -592,6 +795,14 @@ class TabularNextTokenModel:
                     event['parameters'] = m_params
                 except Exception:
                     pass
+                out_m = getattr(model, 'outcome', None) or {}
+                disc_m = out_m.get('disc')
+                if disc_m is not None:
+                    event['use_swiglu'] = bool(getattr(disc_m, 'Wv', None) is not None)
+                    event['sal_horizons'] = [int(h) for h in (getattr(disc_m, 'sal_horizons', ()) or ())]
+                    event['state_layers'] = int(getattr(disc_m, 'state_layers', 0) or 0)
+                    event['state_heads'] = int(getattr(disc_m, 'state_heads', 0) or 0)
+                    event['win_size'] = int(getattr(disc_m, 'win_size', 0) or 0)
             if (lv_key and self.decode is not None
                     and (lv_key != graph_shown['levels'] or ev_rows - graph_shown['rows'] >= 500_000)):
                 graph_shown['levels'] = lv_key
@@ -630,7 +841,7 @@ class TabularNextTokenModel:
                 calibration_outcome=held[1], embeddings=enc.target_embeddings,
                 scale_rows=self.scale_rows,
                 live_head_rows=(self.ANSWERS_ROWS if self.answers is not None else 0),
-                calibration_symbolic=held_sym, salience=enc.salience,
+                calibration_symbolic=held_sym, salience=enc.salience, numeric_tail=enc.memory_tail_width,
             )
             if len(model.encoder.numeric) == len(self._names):
                 model.encoder.numeric = list(self._names)
@@ -753,11 +964,22 @@ class TabularNextTokenModel:
             k_c = int(dh.get('k_concepts', 0)) if (0 <= disc_lv < len(levels) and len(levels[disc_lv]['mass']) == int(dh.get('k_concepts', 0))) else 0
             if k_c == 0:
                 disc_lv = -1
+            has_swiglu = (dh.get('Wv') is not None and dh.get('bv') is not None)
+            n_state = int(dh.get('state_layers', 0) or 0)
             disc_obj = discriminative.ConceptExponentialFamily(
                 int(dh['vocab']),
                 int(dh['d']),
                 k_lags=int(dh['k_lags']),
                 horizons=tuple(int(h) for h in (dh.get('horizons') or ())),
+                sal_horizons=tuple(int(h) for h in (dh.get('sal_horizons') or ())),
+                sal_tau=float(dh.get('sal_tau', 0.50)),
+                use_swiglu=has_swiglu,
+                state_layers=n_state,
+                win_size=int(dh.get('win_size', discriminative.DEFAULT_STATE_WIN_SIZE)),
+                state_heads=int(dh.get('state_heads', 4) or 4),
+                conv_k=int(dh.get('conv_k', discriminative.DEFAULT_STATE_CONV_K)),
+                skip_lags=int(dh.get('skip_lags', 0)) if n_state > 0 else None,
+                skip_traces=int(dh.get('skip_traces', 0)) if n_state > 0 else None,
                 d_num=int(dh.get('d_num', 0)),
                 k_concepts=k_c,
                 concept_level=disc_lv,
@@ -767,12 +989,30 @@ class TabularNextTokenModel:
                 prior=prior_prob,
                 salience=enc.salience,
                 lr=4e-3,
-                k_neg=384,
+                k_neg=512 if (n_state > 0 and self.vocabulary > 512) else 384,
                 seed=self.seed,
+                eos=int(dh.get('eos', self.eos)),
             )
+            disc_obj.E[...] = np.asarray(dh['E'], dtype=np.float32)
+            disc_obj.b[...] = np.asarray(dh['b'], dtype=np.float32)
+            if 'num_scale' in dh:
+                disc_obj.num_scale = np.float32(dh['num_scale'])
+            if 'emb_scale' in dh:
+                disc_obj.emb_scale = np.float32(dh['emb_scale'])
+            if n_state > 0:
+                if dh.get('ln_f') is not None:
+                    disc_obj.ln_f[...] = np.asarray(dh['ln_f'], dtype=np.float32)
+                if dh.get('state_blocks'):
+                    disc_obj.state_blocks = [
+                        discriminative.HybridConceptStateBlock.from_weights(w, lr=4e-3, seed=self.seed + 101 * (li + 1))
+                        for li, w in enumerate(dh['state_blocks'])
+                    ]
             disc_obj.W_lin[...] = np.asarray(dh['W_lin'], dtype=np.float32)
             disc_obj.W1[...] = np.asarray(dh['W1'], dtype=np.float32)
             disc_obj.b1[...] = np.asarray(dh['b1'], dtype=np.float32)
+            if has_swiglu:
+                disc_obj.Wv[...] = np.asarray(dh['Wv'], dtype=np.float32)
+                disc_obj.bv[...] = np.asarray(dh['bv'], dtype=np.float32)
             disc_obj.W2[...] = np.asarray(dh['W2'], dtype=np.float32)
             disc_obj.gamma[...] = np.asarray(dh['gamma'], dtype=np.float32)
             if k_c > 0 and dh.get('G') is not None and dh.get('B_concept') is not None:
@@ -790,12 +1030,19 @@ class TabularNextTokenModel:
             if cands:
                 disc_lv, k_c = max(cands, key=lambda pair: (pair[1], pair[0]))
             init_b = np.log(np.maximum(prior_prob, 1e-12)).astype(np.float32)
+            sal_tau = discriminative.salience_threshold(enc.salience, prior=prior_prob)
+            d_emb_c = int(enc.target_embeddings.shape[1])
             disc_obj = discriminative.ConceptExponentialFamily(
                 int(self.vocabulary),
-                int(enc.target_embeddings.shape[1]),
-                k_lags=5,
+                d_emb_c,
+                k_lags=self._symbolic_width,
                 horizons=discriminative.DEFAULT_TRACE_HORIZONS,
-                d_num=0,
+                sal_horizons=discriminative.DEFAULT_SALIENT_HORIZONS,
+                sal_tau=sal_tau,
+                use_swiglu=True,
+                state_layers=discriminative.DEFAULT_STATE_LAYERS if d_emb_c >= 8 else 0,
+                win_size=discriminative.DEFAULT_STATE_WIN_SIZE,
+                d_num=enc.memory_tail_width,
                 k_concepts=k_c,
                 concept_level=disc_lv,
                 init_E=enc.target_embeddings,
@@ -803,8 +1050,9 @@ class TabularNextTokenModel:
                 prior=prior_prob,
                 salience=enc.salience,
                 lr=4e-3,
-                k_neg=384,
+                k_neg=512 if self.vocabulary > 512 else 384,
                 seed=self.seed,
+                eos=self.eos,
             )
             disc_obj.freq = prior_counts.copy()
             disc_obj.refresh_proposal()
@@ -875,23 +1123,64 @@ class TabularNextTokenModel:
         order = np.argsort(pos, kind='stable')
         ordered = pos[order]
         max_p = int(pos.max())
-        full_sym = self._doc_sym_ctx(ids[:max_p])
+        disc = self._active_disc_head()
+        state = (None, None, None)
+        sym = None
         for start, views in self.causal_encoder.blocks(ids[:max_p]):
+            if disc is not None and (disc['k_lags'] or int(disc.get('state_layers', 0))):
+                sym, state = self._disc_block(ids[start:start + len(views['local_x'])], disc, state)
             lo, hi = np.searchsorted(ordered, [start + 1, start + len(views['local_x']) + 1])
             for i in range(lo, hi, 2048):
                 idx = order[i:min(i + 2048, hi)]
                 block = pos[idx]
                 rows = self.causal_encoder.compact_features_from_views(views, block - start - 1)
-                sym_b = ConceptModel._slice_sym_ctx(full_sym, block - 1) if full_sym is not None else None
+                sym_b = ConceptModel._slice_sym_ctx(sym, block - start - 1)
                 out[idx] = self.model.observed_logp(rows, 'y', ids[block], sym_ctx=sym_b)
         return out
 
     def score_documents(self, sequences):
         """Share probability tiles between documents while keeping prefixes separate."""
         disc_head = self._active_disc_head()
-        use_sym = disc_head is not None and int(disc_head.get('k_lags', 0)) > 0
+        has_state = disc_head is not None and int(disc_head.get('state_layers', 0)) > 0
+        use_sym = disc_head is not None and (int(disc_head.get('k_lags', 0)) > 0 or has_state)
         if use_sym:
+            # A tile can start mid-document. Never treat a BLAS batch as EOS.
+            state = None
+            hybrid_state = None
+            horizons = tuple(disc_head.get('horizons') or ())
+            sal_horizons = tuple(disc_head.get('sal_horizons') or ())
+            sal_tau = float(disc_head.get('sal_tau', 0.50))
+            need_traces = (
+                (not has_state)
+                or int(disc_head.get('skip_traces', 0)) > 0
+                or (disc_head.get('role_weights') is not None)
+            )
+            n_tr = (len(horizons) + len(sal_horizons)) if need_traces else 0
             for rows, y, sym in self._numeric_batches(sequences, with_targets=True, with_symbolic=True):
+                ids = sym['lags'][:, 0]
+                cuts = np.flatnonzero(sym['doc_starts'])
+                parts = [[] for _ in range(n_tr)]
+                h_parts = []
+                for a, b in zip(np.r_[0, cuts], np.r_[cuts, len(ids)]):
+                    if a == b:
+                        continue
+                    reset_a = bool(sym['doc_starts'][a])
+                    if need_traces:
+                        _, traces, state = discriminative.extract_symbolic_block(
+                            ids[a:b], disc_head['E'], sym['salience'], horizons, 1, self.eos,
+                            None if reset_a else state,
+                            sal_horizons=sal_horizons, sal_tau=sal_tau)
+                        for bucket, trace in zip(parts, traces):
+                            bucket.append(trace)
+                    if has_state:
+                        h_seg, hybrid_state = discriminative.extract_state_block(
+                            ids[a:b], disc_head, state=(None if reset_a else hybrid_state),
+                        )
+                        h_parts.append(h_seg)
+                if need_traces:
+                    sym['traces'] = [np.vstack(bucket) for bucket in parts]
+                if has_state:
+                    sym['state_h'] = np.vstack(h_parts)
                 yield self.model.observed_logp(rows, 'y', y, sym_ctx=sym), y
         else:
             for rows, y in self._numeric_batches(sequences, with_targets=True):
@@ -932,19 +1221,21 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None, evidence=None):
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, top_p=1.0,
+                 seed=0, cursor=None, evidence=None):
         """Decode tokens directly from the model's predictive distribution (no external guards)."""
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
         stop_set = {int(t) for t in (stop or ()) if t is not None}
         temp = float(temperature) if temperature is not None else 0.0
+        p_cut = float(top_p) if top_p is not None else 1.0
         rng = np.random.default_rng(int(seed))
         prompt_list = [int(t) for t in prompt]
         cur = self.cursor(prompt_list) if cursor is None else cursor
         produced = []
         for _ in range(max(0, n_new)):
             dist = cur.distribution()
-            token = _draw_token(dist, temperature=temp, rng=rng)
+            token = _draw_token(dist, temperature=temp, rng=rng, top_p=p_cut)
             if stop_set and token in stop_set:
                 break
             if evidence is not None:
@@ -974,6 +1265,37 @@ class TabularNextTokenModel:
         h = float(-(m * np.log(m)).sum())
         return float(min(1.0, math.exp(h) / len(mass)))
 
+    @staticmethod
+    def _horizon_names(enc):
+        if enc is None:
+            return []
+        horizons = [f'lag_0..{enc.max_local_order - 1}'] + [f'ema_{h}' for h in enc.ema_horizons] + ['prefisso_intero']
+        if getattr(enc, 'relation_width', 0) > 0:
+            horizons.append(f'relazioni_{enc.relation_width}')
+        if getattr(enc, 'concept_bank', None) is not None:
+            horizons.append(f'banca_concetti_{enc.concept_bank.n_slots}x{enc.bank_width}')
+        return horizons
+
+    def _bank_examples(self, decode=None, max_slots=16, max_words=6):
+        """Summarize discovered orthogonal ConceptBank slots with representative decoded tokens."""
+        enc = self.causal_encoder
+        bank = getattr(enc, 'concept_bank', None) if enc is not None else None
+        if bank is None or bank.n_slots <= 0:
+            return []
+        sal = np.asarray(enc.salience, dtype=np.float64)
+        out = []
+        for s_i in range(min(int(bank.n_slots), int(max_slots))):
+            members = np.flatnonzero(bank.slot_of == s_i)
+            members = members[members != int(self.eos)]
+            if not len(members):
+                continue
+            order = np.argsort(-sal[members], kind='stable')
+            top_ids = members[order[:int(max_words)]]
+            words = [self._decode_token_label(int(tok), decode) for tok in top_ids]
+            dim_s = int(bank.offsets[s_i + 1] - bank.offsets[s_i])
+            out.append(dict(slot=int(s_i + 1), members=int(len(members)), dim=dim_s, words=words))
+        return out
+
     def describe(self, decode=None):
         """Telemetry of the tabular ``ConceptModel`` on the causal table, for the UI and checkpoints."""
         levels = list(getattr(self.model, 'levels', None) or ()) if self.model is not None else []
@@ -983,11 +1305,16 @@ class TabularNextTokenModel:
         used = [float(lv.get('in_use', lv.get('concepts', 0))) for lv in levels]
         gates = [round(self._entropic_gate(lv.get('mass', ())), 4) for lv in levels]
         enc = self.causal_encoder
-        horizons = ([f'lag_0..{enc.max_local_order - 1}'] if enc else []) \
-            + ([f'ema_{h}' for h in enc.ema_horizons] if enc else []) + ['prefisso_intero']
+        horizons = self._horizon_names(enc)
         pred_cols = int(enc.width) if enc else 0
         target_dim = int(enc.target_dim) if enc else 0
+        bank_slots = int(enc.concept_bank.n_slots) if (enc and enc.concept_bank is not None) else 0
+        bank_width = int(enc.bank_width) if enc else 0
+        relation_width = int(enc.relation_width) if enc else 0
+        bank_examples = self._bank_examples(decode) if bank_slots else []
         space = int(self.vocabulary * ((target_dim + 2 * enc.context_dim + enc.coordinates.shape[1]) if enc else 0))
+        if enc:
+            space += sum(a.size for a in enc.composition_arrays().values())
         head = ((self.model.observed_targets.get('y') or getattr(self.model, '_live_head', None))
                 if self.model is not None else None) or {}
         head_params = (head['probability'].size if isinstance(head.get('probability'), np.ndarray)
@@ -1006,17 +1333,41 @@ class TabularNextTokenModel:
         disc = head.get('discriminative') if head else None
         disc_concepts = 0
         disc_level = -1
+        use_swiglu = False
+        sal_horizons = []
+        state_layers = 0
+        state_heads = 0
+        win_size = 0
         if disc is not None and float(disc.get('s_disc', 0.)) > 0.:
             disc_concepts = int(disc.get('k_concepts', 0) or 0)
             disc_level = int(disc.get('concept_level', -1))
-            for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma', 'G', 'B_concept'):
+            use_swiglu = bool(disc.get('Wv') is not None and disc.get('bv') is not None)
+            sal_horizons = [int(h) for h in (disc.get('sal_horizons') or ())]
+            state_layers = int(disc.get('state_layers', 0) or 0)
+            state_heads = int(disc.get('state_heads', 0) or 0)
+            win_size = int(disc.get('win_size', 0) or 0)
+            for key in ('E', 'b', 'ln_f', 'W_lin', 'W1', 'b1', 'Wv', 'bv', 'W2', 'gamma', 'G', 'B_concept'):
                 if disc.get(key) is not None:
                     head_params += int(np.asarray(disc[key]).size)
+            for blk_w in (disc.get('state_blocks') or ()):
+                for pname in ('ln1', 'conv_w', 'conv_b', 'Wqkvg', 'Wo', 'Wab', 'bab', 'ln2', 'W1', 'Wv', 'W2'):
+                    arr = blk_w.get(pname) if isinstance(blk_w, dict) else getattr(blk_w, pname, None)
+                    if arr is not None:
+                        head_params += int(np.asarray(arr).size)
         elif self.model is not None and isinstance(getattr(self.model, 'outcome', None), dict):
             live_disc = self.model.outcome.get('disc')
             if live_disc is not None:
                 disc_concepts = int(getattr(live_disc, 'k_concepts', 0) or 0)
                 disc_level = int(self.model.outcome.get('disc_level', getattr(live_disc, 'concept_level', -1)))
+                use_swiglu = bool(getattr(live_disc, 'Wv', None) is not None)
+                sal_horizons = [int(h) for h in (getattr(live_disc, 'sal_horizons', ()) or ())]
+                state_layers = int(getattr(live_disc, 'state_layers', 0) or 0)
+                state_heads = int(getattr(live_disc, 'state_heads', 0) or 0)
+                win_size = int(getattr(live_disc, 'win_size', 0) or 0)
+        ckpt_fmt = (STATE_CONCEPT_FORMAT if state_layers > 0 else (
+            CONCEPT_MEMORY_FORMAT if (use_swiglu or sal_horizons or bank_slots > 0)
+            else DISCRIMINATIVE_FORMAT
+        ))
         concept_params = int(sum(c_list) * 2 * pred_cols)
         return dict(
             concepts_per_level=c_list,
@@ -1043,6 +1394,16 @@ class TabularNextTokenModel:
                 cond_concepts=cond_concepts,
                 disc_concepts=disc_concepts,
                 disc_level=disc_level,
+                use_swiglu=use_swiglu,
+                sal_horizons=sal_horizons,
+                state_layers=state_layers,
+                state_heads=state_heads,
+                win_size=win_size,
+                bank_slots=bank_slots,
+                bank_width=bank_width,
+                relation_width=relation_width,
+                bank_examples=bank_examples,
+                checkpoint_format=ckpt_fmt,
                 doc_p90=round(float(self._doc_p90), 1),
             ),
         )
@@ -1068,20 +1429,49 @@ class TabularNextTokenModel:
         else:
             statistics = self.model.statistics
         c_val = max(float(statistics['C'][concept_idx]), 1e-12)
+
+        def _pick_clean(scores, limit, positive_only=False):
+            picked = []
+            order = np.argsort(-scores)
+            for idx in order[:max(limit * 8, 24)]:
+                ii = int(idx)
+                val = float(scores[ii])
+                if not np.isfinite(val) or (positive_only and val <= 0.0):
+                    break
+                if ii == self.eos:
+                    continue
+                lbl = self._decode_token_label(ii, decode)
+                if not lbl or '\ufffd' in lbl or lbl.startswith('#'):
+                    continue
+                if lbl not in picked:
+                    picked.append(lbl)
+                    if len(picked) >= limit:
+                        break
+            if not picked and len(order):
+                for idx in order[:limit]:
+                    ii = int(idx)
+                    if ii != self.eos and np.isfinite(scores[ii]) and (not positive_only or scores[ii] > 0.0):
+                        picked.append(self._decode_token_label(ii, decode))
+            return picked
+
         if statistics['U'].shape[1] >= d_ctx:
             mean, std = self.model.encoder.mean, self.model.encoder.std
-            mu_x0 = (statistics['U'][concept_idx, :d_ctx] / c_val) * std[:d_ctx] + mean[:d_ctx]
-            ctx_scores = enc.context_embeddings @ mu_x0.astype(np.float32)
+            # Use the concept's deviation from the corpus mean so distinctive context tokens surface instead of stopwords.
+            mu_dev = (statistics['U'][concept_idx, :d_ctx] / c_val) * std[:d_ctx]
+            if float(np.linalg.norm(mu_dev)) < 1e-6:
+                mu_dev = mu_dev + mean[:d_ctx]
+            ctx_scores = enc.context_embeddings @ mu_dev.astype(np.float32)
             if 0 <= self.eos < len(ctx_scores):
                 ctx_scores = ctx_scores.copy()
                 ctx_scores[self.eos] = -np.inf
-            enters = [self._decode_token_label(int(i), decode) for i in np.argsort(-ctx_scores)[:k_words]]
+            enters = _pick_clean(ctx_scores, k_words, positive_only=False)
         else:
             enters = []
         head = self.model.observed_targets.get('y')
-        fol_ids = np.zeros(0, np.int64)
         row = None
+        prior = None
         if head is not None:
+            prior = head.get('prior')
             shallow = head.get('shallow') or []
             if 0 <= level_idx < len(shallow) and concept_idx < shallow[level_idx]['counts'].shape[0]:
                 c_sh = shallow[level_idx]['counts']
@@ -1106,12 +1496,20 @@ class TabularNextTokenModel:
                     row = np.asarray(c_lv[concept_idx].toarray(), np.float64).ravel()
                 else:
                     row = np.asarray(c_lv[concept_idx], np.float64).copy()
+        follows = []
         if row is not None and float(row.max()) > 0.0:
             if 0 <= self.eos < len(row):
-                row[self.eos] = -1.0
-            fol_ids = np.argsort(-row)[:k_words]
-            fol_ids = fol_ids[row[fol_ids] > 0.0]
-        follows = [self._decode_token_label(int(i), decode) for i in fol_ids]
+                row[self.eos] = 0.0
+            r_sum = float(row.sum())
+            if r_sum > 0.0 and prior is not None and len(prior) == len(row):
+                p_c = row / r_sum
+                pr = np.asarray(prior, dtype=np.float64).reshape(-1)
+                # Distinctive information contribution: high conditional probability AND positive lift over corpus prior.
+                lift_score = p_c * np.maximum(0.0, np.log((p_c + 1e-4) / (pr + 1e-4)))
+                if float(lift_score.max()) > 1e-6:
+                    follows = _pick_clean(lift_score, k_words, positive_only=True)
+            if not follows:
+                follows = _pick_clean(row, k_words, positive_only=True)
         return enters, follows
 
     @staticmethod
@@ -1148,7 +1546,7 @@ class TabularNextTokenModel:
         return selected, carried
 
     def graph(self, top=64, decode=None):
-        """A connected sample of the actual concept graph, including inherited paths."""
+        """Self-explanatory multi-concept graph: primary CP hierarchy + orthogonal ConceptBank slots."""
         lvs = list(getattr(self.model, 'levels', None) or ())
         if not lvs or self.causal_encoder is None:
             return {}
@@ -1156,6 +1554,7 @@ class TabularNextTokenModel:
         per_layer = max(6, min(8, int(top) // len(lvs)))
         chosen, carried = self._graph_sample(lvs, per_layer)
         nodes, edges = [], []
+        group_labels = {1: 'Gerarchia primaria CP'}
         for li, lv in enumerate(lvs):
             layer = li + 1
             masses = np.asarray(lv['mass'], dtype=np.float64)
@@ -1192,7 +1591,131 @@ class TabularNextTokenModel:
                         edges.append(dict(source=f'L{layer}_C{a}', target=f'L{layer}_C{b}',
                                           weight=float(w), kind='legge'))
         total = sum(len(lv['mass']) for lv in lvs)
-        return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total)
+
+        # Export CP-discovered orthogonal multi-concept slots directly as View 2 so they are visible in the graph!
+        bank_examples = self._bank_examples(decode)
+        if bank_examples:
+            b_grp = 2
+            group_labels[b_grp] = f'Concetti multipli ortogonali ({len(bank_examples)} slot CP)'
+            total_members = max(sum(int(s['members']) for s in bank_examples), 1)
+            root_id, comp_id = 'BANK_ROOT', 'BANK_COMPOSE'
+            nodes.append(dict(
+                id=root_id, group=b_grp, layer=1, concept=0, kind='bank_root',
+                mass=1.0, role='Contesto in ingresso (tutti i simboli)',
+                enters=[f'{len(bank_examples)} dimensioni ortogonali scoperte dalla CP'],
+                follows=[], parent_count=0, displayed_share=0.0, examples=[], heads=1,
+            ))
+            for slot in bank_examples:
+                s_idx = int(slot['slot'])
+                sid = f'SLOT_{s_idx}'
+                s_share = float(slot['members']) / float(total_members)
+                words = list(slot.get('words') or ())
+                nodes.append(dict(
+                    id=sid, group=b_grp, layer=2, concept=s_idx, kind='bank_slot',
+                    mass=max(0.06, s_share), members=int(slot['members']), dim=int(slot['dim']),
+                    role=f'Slot concettuale ortogonale {s_idx}',
+                    enters=words, follows=[], parent_count=1, displayed_share=1.0,
+                    examples=words[:4], heads=1,
+                ))
+                edges.append(dict(source=root_id, target=sid, weight=max(0.15, s_share),
+                                  parent_share=1.0, kind='slot'))
+                edges.append(dict(source=sid, target=comp_id, weight=max(0.15, s_share),
+                                  parent_share=max(0.15, s_share), kind='slot'))
+            nodes.append(dict(
+                id=comp_id, group=b_grp, layer=3, concept=0, kind='bank_compose',
+                mass=1.0, role='Composizione Multi-Concetto (SwiGLU Concept-FiLM + Stato Ibrido)',
+                enters=[f'Fonde i {len(bank_examples)} slot ortogonali con la gerarchia CP per predire il prossimo simbolo'],
+                follows=[], parent_count=len(bank_examples), displayed_share=1.0, examples=[], heads=1,
+            ))
+            total += len(bank_examples)
+
+        # Also export any active complementary orthogonal perspectives discovered by R^2 peeling!
+        head = (getattr(self.model, 'observed_targets', None) or {}).get('y') or {}
+        p_head = head.get('perspectives') if isinstance(head, dict) else None
+        p_specs = getattr(self.model, 'perspectives', None) or ()
+        prior = head.get('prior') if isinstance(head, dict) else None
+        if isinstance(p_head, dict) and p_head.get('items') and p_specs:
+            next_grp = max(group_labels) + 1
+            pr_arr = None if prior is None else np.asarray(prior, dtype=np.float64).reshape(-1)
+            for p_pos, item in enumerate(p_head['items']):
+                p_idx = int(item.get('index', p_pos))
+                if not (0 <= p_idx < len(p_specs)):
+                    continue
+                counts_l = item.get('counts') or ()
+                if not counts_l:
+                    continue
+                alpha_v = float(item.get('alpha', 0.0))
+                if alpha_v < 0.01:
+                    continue
+                g_id = next_grp
+                next_grp += 1
+                group_labels[g_id] = f'Prospettiva ortogonale {p_pos + 1} (α={alpha_v:.2f})'
+                c_coarse = counts_l[0]
+                c_leaf = counts_l[-1]
+                mass_c = np.asarray(c_coarse.sum(axis=1), dtype=np.float64).ravel() if ConceptModel._is_sparse_counts(c_coarse) else np.asarray(c_coarse, dtype=np.float64).sum(axis=1)
+                tot_c = max(float(mass_c.sum()), 1.0)
+                top_c = [int(i) for i in np.argsort(-mass_c)[:6] if mass_c[i] > 0.0]
+
+                def _lift_labels(mat, r_i):
+                    r = np.asarray(mat[r_i].toarray(), dtype=np.float64).ravel() if ConceptModel._is_sparse_counts(mat) else np.asarray(mat[r_i], dtype=np.float64).copy()
+                    if 0 <= self.eos < len(r):
+                        r[self.eos] = 0.0
+                    rs = float(r.sum())
+                    if rs <= 0.0:
+                        return []
+                    sc = r
+                    if pr_arr is not None and len(pr_arr) == len(r):
+                        pc = r / rs
+                        ls = pc * np.maximum(0.0, np.log((pc + 1e-4) / (pr_arr + 1e-4)))
+                        if float(ls.max()) > 1e-6:
+                            sc = ls
+                    out_w = []
+                    for tok_i in np.argsort(-sc)[:24]:
+                        ii = int(tok_i)
+                        if ii == self.eos or sc[ii] <= 0.0:
+                            break
+                        lbl = self._decode_token_label(ii, decode)
+                        if lbl and '\ufffd' not in lbl and not lbl.startswith('#') and lbl not in out_w:
+                            out_w.append(lbl)
+                            if len(out_w) >= 3:
+                                break
+                    return out_w
+
+                for ci in top_c:
+                    fol = _lift_labels(c_coarse, ci)
+                    nodes.append(dict(
+                        id=f'P{p_pos + 1}_L1_C{ci}', group=g_id, layer=1, concept=ci,
+                        mass=float(mass_c[ci] / tot_c), role=f'prospettiva {p_pos + 1} · generale',
+                        enters=[f'vista ortogonale {p_pos + 1}'], follows=fol,
+                        parent_count=0, displayed_share=0.0, examples=fol[:3], heads=1,
+                    ))
+                if len(counts_l) > 1:
+                    mass_l = np.asarray(c_leaf.sum(axis=1), dtype=np.float64).ravel() if ConceptModel._is_sparse_counts(c_leaf) else np.asarray(c_leaf, dtype=np.float64).sum(axis=1)
+                    tot_l = max(float(mass_l.sum()), 1.0)
+                    pars = p_specs[p_idx].get('parents') or ()
+                    # Map each leaf up to its coarse ancestor
+                    leaf_to_coarse = np.arange(len(mass_l), dtype=np.int64)
+                    for par_arr in reversed(pars):
+                        leaf_to_coarse = np.asarray(par_arr, dtype=np.int64)[leaf_to_coarse]
+                    top_c_set = set(top_c)
+                    top_l = [int(i) for i in np.argsort(-mass_l) if mass_l[i] > 0.0 and int(leaf_to_coarse[i]) in top_c_set][:8]
+                    for li_k in top_l:
+                        anc = int(leaf_to_coarse[li_k])
+                        fol = _lift_labels(c_leaf, li_k)
+                        nodes.append(dict(
+                            id=f'P{p_pos + 1}_L2_C{li_k}', group=g_id, layer=2, concept=li_k,
+                            mass=float(mass_l[li_k] / tot_l), role=f'prospettiva {p_pos + 1} · foglia',
+                            enters=[f'vista ortogonale {p_pos + 1}'], follows=fol,
+                            parent_count=1, displayed_share=1.0, examples=fol[:3], heads=1,
+                        ))
+                        edges.append(dict(
+                            source=f'P{p_pos + 1}_L1_C{anc}', target=f'P{p_pos + 1}_L2_C{li_k}',
+                            weight=float(mass_l[li_k] / tot_l), parent_share=1.0, lift=1.0,
+                            kind='porta a', continuation=False,
+                        ))
+                total += int(len(mass_c))
+
+        return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total, group_labels=group_labels)
 
     @staticmethod
     def _token_evidence(prob, token):
@@ -1218,7 +1741,10 @@ class TabularNextTokenModel:
         prior = np.asarray(head.get('prior', np.ones(self.vocabulary))).reshape(-1)
         levels = list(getattr(self.model, 'levels', None) or ())
         layer = int(levels[-1].get('depth', len(levels) or 1)) if levels else 1
+        full_sym = self._doc_sym_ctx(full[:-1]) if evidence is None else None
         steps = []
+        bank = getattr(enc, 'concept_bank', None)
+        slot_of = bank.slot_of if bank is not None else None
         for step_idx in range(len(produced)):
             pos = len(prompt_list) + step_idx
             src = pos - 1
@@ -1226,7 +1752,8 @@ class TabularNextTokenModel:
             row = enc.compact_features_from_views(views, np.array([src], np.int64))
             t = self.model.assignments(row)[0]
             if evidence is None:
-                prob = np.asarray(self.model.predict_proba(row, 'y')[0][0], np.float64)
+                step_sym = ConceptModel._slice_sym_ctx(full_sym, np.array([src], np.int64)) if full_sym is not None else None
+                prob = np.asarray(self.model.predict_proba(row, 'y', sym_ctx=step_sym)[0][0], np.float64)
                 p_tok, leaders = self._token_evidence(prob, token)
             else:
                 p_tok, leaders = evidence[step_idx]
@@ -1244,10 +1771,32 @@ class TabularNextTokenModel:
                     looked.append((int(src - lag_off), weight))
                     total += weight
             looked = [[j, round(float(w / max(total, 1e-6)), 4)] for j, w in looked[:6]]
+            lit_views = [dict(id=cid, membership=float(t[best_k]), looked=looked, held=looked[:2])]
+            if slot_of is not None:
+                seen_slots = {}
+                for j in range(src, -1, -1):
+                    tj = int(full[j])
+                    if tj == self.eos:
+                        break
+                    if 0 <= tj < len(slot_of):
+                        s_id = int(slot_of[tj])
+                        if s_id >= 0 and s_id not in seen_slots:
+                            seen_slots[s_id] = j
+                            if len(seen_slots) >= 4:
+                                break
+                for s_id, j_hit in seen_slots.items():
+                    slot_key = f'SLOT_{s_id + 1}'
+                    if slot_key not in names:
+                        names[slot_key] = f'Slot concettuale ortogonale {s_id + 1}'
+                    lit_views.append(dict(
+                        id=slot_key,
+                        membership=1.0,
+                        looked=[[int(j_hit), 1.0]],
+                        held=[[int(j_hit), 1.0]],
+                    ))
             steps.append(dict(
                 position=pos, token=token, logp=float(math.log(max(p_tok, 1e-300))),
-                levels=[dict(level=layer, says=says, effect=effect,
-                             lit=[dict(id=cid, membership=float(t[best_k]), looked=looked, held=looked[:2])])],
+                levels=[dict(level=layer, says=says, effect=effect, lit=lit_views)],
                 memory=dict(weight=0.0, sources=[]),
             ))
         return dict(words=words, prompt_length=len(prompt_list), steps=steps, names=names)
@@ -1303,6 +1852,8 @@ class TabularNextTokenModel:
                           for i, lv in enumerate(levels)]
         shallow = list(head.get('shallow') or ())
         meta['shallow'] = len(shallow)
+        if head.get('evidence') is not None:
+            meta['evidence'] = head['evidence']
         meta['graph_head'] = bool(head.get('graph', True))
         tensors = {
             'enc.target_embeddings': np.ascontiguousarray(enc.target_embeddings, np.float32),
@@ -1317,6 +1868,9 @@ class TabularNextTokenModel:
         }
         if enc.concept_dim:
             tensors['enc.coordinates'] = np.ascontiguousarray(enc.coordinates, np.float32)
+        meta['pair_depth'] = len(enc.layers)
+        meta['selected_scales'] = list(enc.selected)
+        tensors.update(enc.composition_arrays())
         proj = getattr(cm, 'projection', None)
         if proj is not None:
             meta['projection'] = True
@@ -1394,13 +1948,52 @@ class TabularNextTokenModel:
             )
         disc_head = head.get('discriminative')
         if disc_head is not None and float(disc_head.get('s_disc', 0.)) > 0.:
-            meta['format'] = DISCRIMINATIVE_FORMAT
+            has_swiglu = (disc_head.get('Wv') is not None and disc_head.get('bv') is not None)
+            sal_horizons = [int(h) for h in (disc_head.get('sal_horizons') or ())]
+            n_state = int(disc_head.get('state_layers', 0) or 0)
+            if n_state > 0:
+                meta['format'] = STATE_CONCEPT_FORMAT
+            else:
+                meta['format'] = CONCEPT_MEMORY_FORMAT if (has_swiglu or sal_horizons) else DISCRIMINATIVE_FORMAT
             has_concept = (disc_head.get('G') is not None and disc_head.get('B_concept') is not None)
+            sb_meta = []
+            if n_state > 0:
+                tensors['disc.ln_f'] = np.ascontiguousarray(disc_head['ln_f'], np.float32)
+                for li, blk_w in enumerate(disc_head.get('state_blocks') or ()):
+                    h_win_i = int(blk_w['h_win'])
+                    h_rec_i = int(blk_w['n_heads']) - h_win_i
+                    sb_meta.append(dict(
+                        d=int(blk_w['d']),
+                        n_heads=int(blk_w['n_heads']),
+                        h_win=h_win_i,
+                        win_size=int(blk_w['win_size']),
+                        conv_k=int(blk_w['conv_k']),
+                        H_ffn=int(blk_w['H_ffn']),
+                    ))
+                    if h_win_i > 0 and blk_w.get('alibi_slopes') is not None:
+                        tensors[f'disc.sb.{li}.alibi_slopes'] = np.ascontiguousarray(blk_w['alibi_slopes'], np.float32)
+                    p_keys = ['ln1', 'conv_w', 'conv_b', 'Wqkvg', 'Wo', 'ln2', 'W1', 'Wv', 'W2']
+                    if h_rec_i > 0:
+                        p_keys += ['Wab', 'bab']
+                    for pk in p_keys:
+                        tensors[f'disc.sb.{li}.{pk}'] = np.ascontiguousarray(blk_w[pk], np.float32)
             meta['discriminative'] = dict(
                 vocab=int(disc_head['vocab']),
                 d=int(disc_head['d']),
+                eos=int(disc_head.get('eos', self.eos)),
                 k_lags=int(disc_head['k_lags']),
                 horizons=[int(h) for h in (disc_head.get('horizons') or ())],
+                sal_horizons=sal_horizons,
+                sal_tau=float(disc_head.get('sal_tau', 0.50)),
+                use_swiglu=bool(has_swiglu),
+                state_layers=n_state,
+                state_heads=int(disc_head.get('state_heads', 0) or 0),
+                win_size=int(disc_head.get('win_size', 0) or 0),
+                conv_k=int(disc_head.get('conv_k', 0) or 0),
+                emb_scale=float(disc_head.get('emb_scale', 1.0)),
+                skip_lags=int(disc_head.get('skip_lags', 0) or 0),
+                skip_traces=int(disc_head.get('skip_traces', 0) or 0),
+                state_block_meta=sb_meta,
                 d_num=int(disc_head.get('d_num', 0)),
                 k_concepts=int(disc_head.get('k_concepts', 0)),
                 concept_level=int(disc_head.get('concept_level', -1)),
@@ -1409,10 +2002,14 @@ class TabularNextTokenModel:
                 s_prior=float(disc_head['s_prior']),
                 s_graph=float(disc_head['s_graph']),
                 s_disc=float(disc_head['s_disc']),
+                role_weights=disc_head.get('role_weights'),
                 has_concept=bool(has_concept),
             )
             for key in ('E', 'b', 'W_lin', 'W1', 'b1', 'W2', 'gamma'):
                 tensors[f'disc.{key}'] = np.ascontiguousarray(disc_head[key], np.float32)
+            if has_swiglu:
+                tensors['disc.Wv'] = np.ascontiguousarray(disc_head['Wv'], np.float32)
+                tensors['disc.bv'] = np.ascontiguousarray(disc_head['bv'], np.float32)
             if has_concept:
                 tensors['disc.G'] = np.ascontiguousarray(disc_head['G'], np.float32)
                 tensors['disc.B_concept'] = np.ascontiguousarray(disc_head['B_concept'], np.float32)
@@ -1468,11 +2065,12 @@ class TabularNextTokenModel:
             raise ValueError('Checkpoint senza metadati del modello tabellare.')
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         fmt = meta.get('format')
+        disc_formats = (DISCRIMINATIVE_FORMAT, CONCEPT_MEMORY_FORMAT, STATE_CONCEPT_FORMAT)
         if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT,
-                       CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v9.')
+                       CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT, *disc_formats):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v11.')
         powers = (meta.get('conditional') or {}).get('powers')
-        if fmt not in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT):
+        if fmt not in (PERSPECTIVE_FORMAT, *disc_formats):
             if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
                 raise ValueError('Componente residua incoerente con la versione del checkpoint.')
             if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
@@ -1492,7 +2090,7 @@ class TabularNextTokenModel:
                         or not math.isfinite(float(p_meta.get('s_base', 0.))) or float(p_meta.get('s_base', 0.)) <= 0.
                         or not math.isfinite(float(p_meta.get('s_prior', 0.))) or float(p_meta.get('s_prior', 0.)) <= 0.):
                     raise ValueError('Prospettive concettuali del checkpoint non valide.')
-            if fmt == DISCRIMINATIVE_FORMAT:
+            if fmt in disc_formats:
                 d_meta = meta.get('discriminative')
                 if (not isinstance(d_meta, dict)
                         or not math.isfinite(float(d_meta.get('s_prior', 0.))) or float(d_meta.get('s_prior', 0.)) <= 0.
@@ -1507,8 +2105,18 @@ class TabularNextTokenModel:
             auto_dim=meta.get('auto_dim', True),
             **(meta.get('concept_options') or {}),
         )
+        depth = meta.get('pair_depth', 0)
+        if type(depth) is not int or not 0 <= depth <= 63:
+            raise ValueError('Profondità della composizione non valida.')
+        try:
+            layers = [PairLayer(**{k: tensors[f'enc.pair.{i}.{k}'] for k in PairLayer.__annotations__})
+                      for i in range(depth)]
+        except KeyError as exc:
+            raise ValueError('Parametri della composizione mancanti.') from exc
+        concept_bank = ConceptBank.from_arrays(tensors)
         enc = CausalTabularTextEncoder(
-            obj.vocabulary,
+            obj.vocabulary, layers=layers, selected=meta.get('selected_scales'),
+            contrasts=tensors.get('enc.contrasts'), concept_bank=concept_bank,
             target_embeddings=tensors['enc.target_embeddings'],
             context_embeddings=tensors['enc.context_embeddings'],
             far_embeddings=tensors.get('enc.far_embeddings', tensors['enc.context_embeddings']),
@@ -1517,6 +2125,12 @@ class TabularNextTokenModel:
             max_local_order=int(meta.get('max_local_order', 3)),
             eos=obj.eos,
         )
+        if 'enc.relevance' in tensors:
+            rel = tensors['enc.relevance']
+            if (rel.shape != (obj.vocabulary,) or not np.isfinite(rel).all()
+                    or np.any(rel < 0) or rel[obj.eos] != 0):
+                raise ValueError('Rilevanza categoriale non valida.')
+            enc.relevance = rel
         if enc.feature_names != list(meta['feature_names']):
             raise ValueError('Schema delle colonne incompatibile con il checkpoint.')
         obj.causal_encoder = enc
@@ -1593,6 +2207,12 @@ class TabularNextTokenModel:
                 head['shallow'] = parts
                 head['graph'] = bool(meta.get('graph_head', True))
                 shallow = True
+        if 'evidence' in meta:
+            alpha = np.asarray(meta['evidence'], np.float64)
+            if ('counts' not in head or alpha.shape != (1 + len(head.get('shallow', ())),)
+                    or not np.isfinite(alpha).all() or np.any(np.abs(alpha) > 1.)):
+                raise ValueError('Contributi dei livelli non validi.')
+            head['evidence'] = alpha.tolist()
         cond_meta = meta.get('conditional')
         if cond_meta and 'head.cond.W' in tensors:
             w_arr = tensors['head.cond.W'].astype(np.float32)
@@ -1613,7 +2233,7 @@ class TabularNextTokenModel:
                 transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
             if (fmt == CHECKPOINT_FORMAT
-                    or (fmt in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT) and 'innovation_strength' in meta)):
+                    or (fmt in (PERSPECTIVE_FORMAT, *disc_formats) and 'innovation_strength' in meta)):
                 strength = meta['innovation_strength']
                 if (b_proj is None or not isinstance(strength, (int, float))
                         or not math.isfinite(strength) or strength <= 0):
@@ -1626,7 +2246,7 @@ class TabularNextTokenModel:
                         raise ValueError('Coordinate residue del checkpoint non valide.')
                     residual[key] = arr.astype(np.float32, copy=False)
                 head['conditional']['innovation'] = residual
-        if fmt == PERSPECTIVE_FORMAT or (fmt == DISCRIMINATIVE_FORMAT and meta.get('perspectives')):
+        if fmt == PERSPECTIVE_FORMAT or (fmt in disc_formats and meta.get('perspectives')):
             p_meta = meta['perspectives']
             loaded_specs = []
             loaded_items = []
@@ -1667,16 +2287,30 @@ class TabularNextTokenModel:
                 s_prior=float(p_meta['s_prior']),
                 items=loaded_items,
             )
-        if fmt == DISCRIMINATIVE_FORMAT:
+        if fmt in disc_formats:
             d_meta = meta['discriminative']
             d_v = int(d_meta['vocab'])
             d_dim = int(d_meta['d'])
             d_k = int(d_meta['k_lags'])
             d_horiz = tuple(int(h) for h in (d_meta.get('horizons') or ()))
+            d_sal_horiz = tuple(int(h) for h in (d_meta.get('sal_horizons') or ()))
+            d_sal_tau = float(d_meta.get('sal_tau', 0.50))
+            d_swiglu = bool(d_meta.get('use_swiglu', False))
+            d_state_layers = int(d_meta.get('state_layers', 0) or 0)
             d_num = int(d_meta.get('d_num', 0))
             d_H = int(d_meta['H'])
             d_kc = int(d_meta.get('k_concepts', 0))
-            D_u = (d_k + len(d_horiz)) * d_dim + d_num
+            if d_k != obj._symbolic_width or d_num not in (enc.memory_tail_width, enc.pair_width):
+                raise ValueError('Colonne del lettore incompatibili con la codifica.')
+            n_tr = len(d_horiz) + len(d_sal_horiz)
+            d_skip_lags = int(d_meta.get('skip_lags', 0) or 0)
+            d_skip_traces = int(d_meta.get('skip_traces', 0) or 0)
+            if d_state_layers > 0:
+                if d_skip_lags < 0 or d_skip_lags > d_k or d_skip_traces < 0 or d_skip_traces > n_tr:
+                    raise ValueError('Parametri skip della testa discriminativa non validi.')
+                D_u = (1 + d_skip_lags + d_skip_traces) * d_dim + d_num
+            else:
+                D_u = (d_k + n_tr) * d_dim + d_num
             if d_v != obj.vocabulary or D_u <= 0:
                 raise ValueError('Dimensioni della testa discriminativa incompatibili con il checkpoint.')
             expected = {
@@ -1688,21 +2322,81 @@ class TabularNextTokenModel:
                 'W2': (d_H, d_dim),
                 'gamma': (d_dim,),
             }
+            if d_state_layers > 0:
+                expected['ln_f'] = (d_dim,)
+            if d_swiglu:
+                expected['Wv'] = (D_u, d_H)
+                expected['bv'] = (d_H,)
             if d_meta.get('has_concept'):
                 expected['G'] = (d_kc, d_H)
                 expected['B_concept'] = (d_kc, d_dim)
             loaded_disc = dict(
-                vocab=d_v, d=d_dim, k_lags=d_k, horizons=d_horiz, d_num=d_num,
+                vocab=d_v, d=d_dim, eos=int(d_meta.get('eos', obj.eos)),
+                k_lags=d_k, horizons=d_horiz, sal_horizons=d_sal_horiz,
+                sal_tau=d_sal_tau, use_swiglu=d_swiglu,
+                state_layers=d_state_layers,
+                state_heads=int(d_meta.get('state_heads', 0) or 0),
+                win_size=int(d_meta.get('win_size', 0) or 0),
+                conv_k=int(d_meta.get('conv_k', 0) or 0),
+                emb_scale=float(d_meta.get('emb_scale', 1.0)),
+                skip_lags=d_skip_lags,
+                skip_traces=d_skip_traces,
+                d_num=d_num,
                 k_concepts=d_kc, concept_level=int(d_meta.get('concept_level', -1)),
                 H=d_H, num_scale=float(d_meta.get('num_scale', 1.0)),
                 s_prior=float(d_meta['s_prior']), s_graph=float(d_meta['s_graph']),
-                s_disc=float(d_meta['s_disc']), G=None, B_concept=None,
+                s_disc=float(d_meta['s_disc']), Wv=None, bv=None, G=None, B_concept=None,
             )
             for key, shp in expected.items():
                 arr = tensors.get(f'disc.{key}')
                 if arr is None or tuple(arr.shape) != shp or not np.isfinite(arr).all():
                     raise ValueError(f'Tensore discriminativo disc.{key} mancante o non valido.')
                 loaded_disc[key] = arr.astype(np.float32, copy=False)
+            if d_state_layers > 0:
+                sb_meta = d_meta.get('state_block_meta')
+                if not isinstance(sb_meta, list) or len(sb_meta) != d_state_layers:
+                    raise ValueError('Metadati dei blocchi di stato ibridi mancanti o non validi.')
+                loaded_blocks = []
+                for li, bm in enumerate(sb_meta):
+                    bd = int(bm['d'])
+                    bnh = int(bm['n_heads'])
+                    bhw = int(bm['h_win'])
+                    bhr = bnh - bhw
+                    bws = int(bm['win_size'])
+                    bck = int(bm['conv_k'])
+                    bhf = int(bm['H_ffn'])
+                    if bd != d_dim or bnh <= 0 or bd % bnh != 0 or bhw < 0 or bhr < 0 or bws <= 0 or bck <= 0 or bhf <= 0:
+                        raise ValueError('Dimensioni del blocco di stato ibrido non valide.')
+                    blk_exp = {
+                        'ln1': (bd,),
+                        'conv_w': (bck, bd),
+                        'conv_b': (bd,),
+                        'Wqkvg': (bd, 4 * bd),
+                        'Wo': (bd, bd),
+                        'ln2': (bd,),
+                        'W1': (bd, bhf),
+                        'Wv': (bd, bhf),
+                        'W2': (bhf, bd),
+                    }
+                    if bhr > 0:
+                        blk_exp['Wab'] = (bd, 2 * bhr)
+                        blk_exp['bab'] = (2 * bhr,)
+                    if bhw > 0:
+                        blk_exp['alibi_slopes'] = (bhw,)
+                    blk_w = dict(d=bd, n_heads=bnh, h_win=bhw, win_size=bws, conv_k=bck, H_ffn=bhf)
+                    for pk, pshp in blk_exp.items():
+                        arr = tensors.get(f'disc.sb.{li}.{pk}')
+                        if arr is None or tuple(arr.shape) != pshp or not np.isfinite(arr).all():
+                            raise ValueError(f'Tensore blocco ibrido disc.sb.{li}.{pk} mancante o non valido.')
+                        blk_w[pk] = arr.astype(np.float32, copy=False)
+                    loaded_blocks.append(blk_w)
+                loaded_disc['state_blocks'] = loaded_blocks
+            if d_meta.get('role_weights') is not None:
+                alpha = np.asarray(d_meta['role_weights'], np.float64)
+                if (not d_k or not n_tr or alpha.shape != (n_tr,)
+                        or not np.isfinite(alpha).all() or np.any(np.abs(alpha) > 1.)):
+                    raise ValueError('Contributi delle coordinate non validi.')
+                loaded_disc['role_weights'] = alpha.tolist()
             head['discriminative'] = loaded_disc
         cm.observed_targets = {'y': head}
         cm.levels = []
@@ -1817,7 +2511,7 @@ def train_tabular_next_token(sequences, vocabulary, embed_dim=32, max_rows=None,
                              progress=None, calibration_sequences=None, space_sequences=None,
                              resume=None, checkpoint=None, checkpoint_rows=0, decode=None, answers=None,
                              **options):
-    """Train the unified ACAN 14.1 tabular next-token model on a corpus: text is only a causal table."""
+    """Train the unified ACAN 15.0 tabular next-token model on a corpus: text is only a causal table."""
     options = dict(options)
     model = TabularNextTokenModel(
         vocabulary, embed_dim=embed_dim, eos=int(options.pop('eos', 0)),
