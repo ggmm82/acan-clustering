@@ -521,6 +521,12 @@ class StructureProgressTest(unittest.TestCase):
         self.assertIn('Slot Concettuale Ortogonale', view_html)
         fig = network_graph_figure(graph, head=2)
         self.assertIn('Slot Concettuali Ortogonali (CP)', fig.layout.yaxis.ticktext)
+        # "Tutte le viste" (head=0) must keep bank_slot nodes AND draw their slot edges.
+        fig_all = network_graph_figure(graph, head=0)
+        node_trace = fig_all.data[-1]
+        self.assertIn('SLOT_1', list(node_trace.customdata))
+        self.assertIn('SLOT_2', list(node_trace.customdata))
+        self.assertTrue(any('slot ortogonale' in str(tr.hovertext) for tr in fig_all.data[:-1]))
         card = str(network_graph_info(graph, 'SLOT_1'))
         self.assertIn('rosso, blu, verde, nero', card)
         self.assertIn('Slot Concettuale Ortogonale 1', card)

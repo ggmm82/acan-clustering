@@ -1080,7 +1080,8 @@ def _network_graph_legend(has_bank=False):
         (swatch(dict(background='#1c7ed6', borderRadius='50%')), 'Concetto generale (Livello 1)'),
         (swatch(dict(background='#5c7cfa', borderRadius='50%')), 'Specializzazione intermedia'),
         (swatch(dict(background='#0ca678', borderRadius='50%')), 'Foglia predittiva'),
-        *([(swatch(dict(background='#e67700', borderRadius='3px')), 'Slot Concettuale Ortogonale (Banca CP, decadimento incrociato nullo)')] if has_bank else []),
+        *([(swatch(dict(background='#e67700', borderRadius='3px')),
+            'Slot Concettuale Ortogonale (Banca CP · vista «Concetti multipli ortogonali»)')] if has_bank else []),
         (swatch(dict(borderTop='3px solid #2c6fbb', height='0', marginTop='5px')), 'Eredità gerarchica / flusso multi-concetto (spessore = peso)'),
         (swatch(dict(borderTop='3px dashed #d9480f', height='0', marginTop='5px')), 'Confine / co-attivazione sullo stesso livello'),
     ]
@@ -1096,10 +1097,11 @@ def network_graph_view(graph):
         return None
     heads = sorted({int(n.get('group', 1)) for n in graph['nodes']})
     group_labels = {int(k): str(v) for k, v in (graph.get('group_labels') or {}).items()}
-    default_head = heads[0] if heads else 1
+    bank_head = next((int(n.get('group', 2)) for n in graph['nodes'] if n.get('kind') == 'bank_slot'), None)
+    has_bank = bank_head is not None
+    default_head = bank_head if has_bank else (heads[0] if heads else 1)
     head_options = ([dict(label=group_labels.get(h, f'Punto di vista {h}'), value=h) for h in heads]
                     + ([dict(label='Tutte le viste (mappa multi-concetto)', value=0)] if len(heads) > 1 else []))
-    has_bank = any(n.get('kind') == 'bank_slot' for n in graph['nodes'])
     selector = (dbc.Row([
         dbc.Col(html.Small('Dimensione / Vista:', className='text-muted fw-semibold'), width='auto'),
         dbc.Col(dbc.RadioItems(id='lm-network-head', options=head_options, value=default_head, inline=True,
@@ -1154,14 +1156,30 @@ def network_graph_figure(graph, selected=None, head=1):
 
     visible_nodes, omitted = [], 0
     place = {}
-    cap_per_layer = 16 if is_bank_view else MAX_GRAPH_CONCEPTS_PER_LEVEL
     for lyr in layers:
-        in_layer = sorted([n for n in pool if n['layer'] == lyr], key=lambda n: (-n['mass'], n['group'], n['concept']))
-        top = in_layer[:cap_per_layer]
-        top_ids = {n['id'] for n in top}
-        extra = [n for n in in_layer[cap_per_layer:] if n['id'] in pinned and n['id'] not in top_ids]
-        row_nodes = sorted(top + extra, key=lambda n: (n['group'], -n['mass'], n['concept']))
-        omitted += max(0, len(in_layer) - len(row_nodes))
+        in_layer = [n for n in pool if n['layer'] == lyr]
+        if chosen_head == 0 and len(heads) > 1:
+            # Cap per group so bank_slot nodes are never evicted by primary hierarchy nodes in "Tutte le viste".
+            row_nodes = []
+            by_grp = {}
+            for n in in_layer:
+                by_grp.setdefault(int(n.get('group', 1)), []).append(n)
+            for grp_id in sorted(by_grp):
+                grp_list = sorted(by_grp[grp_id], key=lambda n: (-n['mass'], n['concept']))
+                g_cap = 16 if any(n.get('kind') == 'bank_slot' for n in grp_list) else MAX_GRAPH_CONCEPTS_PER_LEVEL
+                top = grp_list[:g_cap]
+                top_ids = {n['id'] for n in top}
+                extra = [n for n in grp_list[g_cap:] if n['id'] in pinned and n['id'] not in top_ids]
+                row_nodes.extend(top + extra)
+            omitted += max(0, len(in_layer) - len(row_nodes))
+        else:
+            in_layer = sorted(in_layer, key=lambda n: (-n['mass'], n['group'], n['concept']))
+            cap_per_layer = 16 if is_bank_view else MAX_GRAPH_CONCEPTS_PER_LEVEL
+            top = in_layer[:cap_per_layer]
+            top_ids = {n['id'] for n in top}
+            extra = [n for n in in_layer[cap_per_layer:] if n['id'] in pinned and n['id'] not in top_ids]
+            row_nodes = sorted(top + extra, key=lambda n: (n['group'], -n['mass'], n['concept']))
+            omitted += max(0, len(in_layer) - len(row_nodes))
         count = len(row_nodes)
         spacing = 1.55 if is_bank_view else 1.45
         for idx, n in enumerate(row_nodes):
@@ -1178,9 +1196,11 @@ def network_graph_figure(graph, selected=None, head=1):
         shown = list(edges_pool)
         near = None
     else:
-        strongest, by_child = {}, {}
+        strongest, by_child, slot_edges = {}, {}, []
         for e in edges_pool:
-            if e['kind'] == 'porta a':
+            if e.get('kind') == 'slot':
+                slot_edges.append(e)
+            elif e['kind'] == 'porta a':
                 if e.get('lift', 0) > strongest.get(e['source'], {}).get('lift', 0):
                     strongest[e['source']] = e
                 by_child.setdefault(e['target'], []).append(e)
@@ -1189,7 +1209,7 @@ def network_graph_figure(graph, selected=None, head=1):
             ranked = sorted(child_edges, key=lambda e: -(e.get('parent_share', e['weight'])))
             multi_parents.extend(ranked[:2])
         seen_pairs, shown = set(), []
-        for e in list(strongest.values()) + multi_parents:
+        for e in list(strongest.values()) + multi_parents + slot_edges:
             pair = (e['source'], e['target'])
             if pair not in seen_pairs:
                 seen_pairs.add(pair)
