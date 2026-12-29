@@ -1,4 +1,4 @@
-"""Regression tests for ACAN 14.0 unified discriminative Concept-FiLM exponential-family operator."""
+"""Regression tests for ACAN 15.0 unified Hybrid Concept-State + Concept-FiLM discriminative operator."""
 import json
 import os
 import tempfile
@@ -9,7 +9,12 @@ import pandas as pd
 
 from acan import ConceptModel
 from acan.core import discriminative
-from acan.lm.tabular_lm import DISCRIMINATIVE_FORMAT, TabularNextTokenModel
+from acan.lm.tabular_lm import (
+    CONCEPT_MEMORY_FORMAT,
+    DISCRIMINATIVE_FORMAT,
+    STATE_CONCEPT_FORMAT,
+    TabularNextTokenModel,
+)
 
 
 class DiscriminativeOperatorTests(unittest.TestCase):
@@ -18,41 +23,66 @@ class DiscriminativeOperatorTests(unittest.TestCase):
         V, d = 64, 16
         E = rng.standard_normal((V, d)).astype(np.float32) * 0.3
         salience = rng.uniform(0.2, 1.5, size=V).astype(np.float32)
+        salience[0] = 0.0
         horizons = (12, 64)
+        sal_horizons = (4, 16)
+        sal_tau = 0.70
         docs = [rng.integers(1, V, size=25, dtype=np.int64), rng.integers(1, V, size=18, dtype=np.int64)]
 
-        lags_list, starts_list, bulk_traces = [], [], [[] for _ in horizons]
+        lags_list, starts_list, bulk_traces = [], [], [[] for _ in range(len(horizons) + len(sal_horizons))]
         offset = 0
         for doc in docs:
-            lags, traces, _ = discriminative.extract_symbolic_block(doc, E, salience, k_lags=5, horizons=horizons, eos=0)
+            lags, traces, _ = discriminative.extract_symbolic_block(
+                doc, E, salience, k_lags=5, horizons=horizons, eos=0,
+                sal_horizons=sal_horizons, sal_tau=sal_tau,
+            )
             lags_list.append(lags)
             starts_list.append(offset)
             offset += len(lags)
-            for hi in range(len(horizons)):
+            for hi in range(len(bulk_traces)):
                 bulk_traces[hi].append(traces[hi])
 
-        # Verify recompute_traces_from_lags matches extract_symbolic_block
+        # Verify recompute_traces_from_lags and recompute_salient_traces_from_lags match extract_symbolic_block
         all_lags = np.vstack(lags_list)
         doc_starts = np.zeros(len(all_lags), dtype=bool)
         doc_starts[starts_list] = True
-        recomp = discriminative.recompute_traces_from_lags(E, all_lags[:, 0], salience, doc_starts, horizons)
-        for hi in range(len(horizons)):
+        recomp = (
+            discriminative.recompute_traces_from_lags(E, all_lags[:, 0], salience, doc_starts, horizons)
+            + discriminative.recompute_salient_traces_from_lags(
+                E, all_lags[:, 0], salience, doc_starts, sal_horizons, sal_tau=sal_tau, eos=0,
+            )
+        )
+        for hi in range(len(bulk_traces)):
             expected = np.vstack(bulk_traces[hi])
             np.testing.assert_allclose(recomp[hi], expected, rtol=1e-5, atol=1e-6)
 
         # Verify O(d) streaming cursor state matches bulk traces at every single position (including eos=0 reset)
         doc_with_eos = np.concatenate([docs[0], np.array([0], dtype=np.int64), docs[1]])
         exp_lags, exp_tr, _ = discriminative.extract_symbolic_block(
-            doc_with_eos, E, salience, k_lags=5, horizons=horizons, eos=0
+            doc_with_eos, E, salience, k_lags=5, horizons=horizons, eos=0,
+            sal_horizons=sal_horizons, sal_tau=sal_tau,
         )
-        state = discriminative.initial_trace_state(d, horizons=horizons, k_lags=5)
+        state = discriminative.initial_trace_state(
+            d, horizons=horizons, k_lags=5, sal_horizons=sal_horizons, sal_tau=sal_tau,
+        )
         for pos in range(len(doc_with_eos)):
             cur_lags, cur_tr, state = discriminative.step_symbolic_state(
                 state, int(doc_with_eos[pos]), E, salience, eos=0
             )
             np.testing.assert_array_equal(cur_lags, exp_lags[pos])
-            for hi in range(len(horizons)):
+            for hi in range(len(bulk_traces)):
                 np.testing.assert_allclose(cur_tr[hi], exp_tr[hi][pos], rtol=1e-5, atol=1e-6)
+
+        # Verify salient-only frozen trace does NOT decay across low-salience filler tokens
+        sal_test = np.full(V, 0.1, dtype=np.float32)
+        sal_test[1] = 1.0
+        sal_test[0] = 0.0
+        seq_f = np.r_[1, np.full(500, 2, dtype=np.int64)]
+        _, tr_f, _ = discriminative.extract_symbolic_block(
+            seq_f, E, sal_test, k_lags=5, horizons=horizons, eos=0,
+            sal_horizons=sal_horizons, sal_tau=0.5,
+        )
+        np.testing.assert_allclose(tr_f[2][-1], tr_f[2][1], rtol=1e-5, atol=1e-6)
 
     def test_unbiased_sampled_softmax_and_concept_film_learning(self):
         rng = np.random.default_rng(13)
@@ -156,7 +186,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             lm.save(ckpt)
             raw = TabularNextTokenModel._load_safetensors_native(ckpt)
             meta = json.loads(raw['tabular_concept_model.meta'].tobytes().decode('utf-8'))
-            self.assertEqual(meta['format'], DISCRIMINATIVE_FORMAT)
+            self.assertEqual(meta['format'], STATE_CONCEPT_FORMAT)
 
             loaded = TabularNextTokenModel.load(ckpt)
             # Exact save/load parity
@@ -327,6 +357,55 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             self.assertEqual(s2['status'], 'completed', msg=s2.get('error'))
             self.assertTrue(s2['checkpoint'])
             self.assertGreater(int(s2['progress']['tokens_trained']), int(s1['progress']['tokens_trained']))
+
+    def test_hybrid_concept_state_block_parity_and_gradients(self):
+        rng = np.random.default_rng(17)
+        blk = discriminative.HybridConceptStateBlock(
+            d=16, n_heads=4, h_win=3, win_size=6, conv_k=4, h_mult=2, seed=7,
+        )
+        x = rng.normal(size=(2, 10, 16)).astype(np.float32)
+        ds = np.zeros((2, 10), dtype=bool)
+        ds[0, 4] = True
+        ds[1, 0] = True
+        ds[1, 7] = True
+        st0 = blk.init_state(2)
+        st0 = (
+            rng.normal(size=st0[0].shape).astype(np.float32) * 0.2,
+            rng.normal(size=st0[1].shape).astype(np.float32) * 0.2,
+            rng.normal(size=st0[2].shape).astype(np.float32) * 0.2,
+            np.ones(st0[3].shape, dtype=bool),
+            rng.normal(size=st0[4].shape).astype(np.float32) * 0.2,
+        )
+        w_out = rng.normal(size=(2, 10, 16)).astype(np.float32)
+        y_c, st_c, cache = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=True)
+        _, grads = blk.backward_chunk(w_out, cache)
+
+        # Exact EOS-aware chunkwise vs O(1) token-by-token cursor parity
+        for b in range(2):
+            st_b = tuple(arr[b].copy() for arr in st0)
+            for t in range(10):
+                yt, st_b = blk.step_token(x[b, t], st_b, reset_before=bool(ds[b, t]))
+                np.testing.assert_allclose(yt, y_c[b, t], rtol=1e-5, atol=1e-5)
+            for a_st, c_st in zip(st_b, st_c):
+                np.testing.assert_allclose(
+                    a_st.astype(np.float32), c_st[b].astype(np.float32), rtol=1e-5, atol=1e-5,
+                )
+
+        # Finite-difference gradient check across every parameter of HybridConceptStateBlock
+        eps = 5e-3
+        for name in blk.params:
+            p = getattr(blk, name)
+            idx = tuple(min(1, s - 1) for s in p.shape)
+            orig = float(p[idx])
+            p[idx] = orig + eps
+            yp, _, _ = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=False)
+            p[idx] = orig - eps
+            ym, _, _ = blk.forward_chunk(x, st0, doc_starts=ds, need_cache=False)
+            p[idx] = orig
+            fd = float(np.sum((yp - ym) * w_out) / (2.0 * eps))
+            an = float(grads[name][idx])
+            rel = abs(fd - an) / max(abs(fd), abs(an), 1e-2)
+            self.assertLess(rel, 2e-2, msg=f'Gradient mismatch on {name}: an={an}, fd={fd}')
 
 
 if __name__ == '__main__':

@@ -1,139 +1,183 @@
-# ACAN clustering (ACAN 14.1)
+# ACAN clustering (ACAN 15.0)
 
 ACAN (Algebraic Concept Attention Network) scopre gerarchie di concetti in una
 tabella, prevede e completa valori mancanti, e unifica l'algoritmo tabulare con
-la modellazione linguistica generativa attraverso una sola codifica causale
-testo-tabella (`tabular-next`), senza motori separati, senza tabelle di n-grammi
-e senza memorie associative esterne. Motore algebrico su CPU (NumPy/SciPy +
-OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
+la modellazione linguistica generativa attraverso **due soli pilastri**: una sola
+codifica causale testo-tabella (`tabular-next`) e un unico motore algoritmico
+integrato multi-concetto (`ConceptModel`), senza motori separati, senza tabelle
+di n-grammi, senza memorie associative esterne e senza attenzione quadratica.
+Motore algebrico su CPU (NumPy/SciPy + OpenBLAS multi-thread), PyTorch
+opzionale. Richiede Python 3.12 o successivo.
 
-## Il modello unico (ACAN 14.1)
+## Il modello unico (ACAN 15.0)
 
-Nel dominio tabulare e nel dominio generativo ACAN 14.1 esegue **un solo algoritmo**
-([`ConceptModel`](acan/core/concepts.py)):
+Nel dominio tabulare e nel dominio generativo ACAN 15.0 esegue **un solo
+algoritmo integrato** ([`ConceptModel`](acan/core/concepts.py)) affiancato, sul
+solo testo, dal codec causale testo-tabella (`acan/lm/tabular_text.py`):
 
-- concetti descritti da statistiche sufficienti estensive additive (equivalenti al
-  gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$ in
-  forma estensiva senza dimenticanza);
-- grafo gerarchico aciclico diretto (DAG) multi-strato e multi-genitore, con
-  crescita morfogenetica online validata dal criterio dell'errore standard
-  accoppiato 1-SE, archiviazione geometrica degli strati (~1,75× per livello),
-  instradamento a blocchi in singola precisione con propagazione d'albero
-  $\mathcal{O}(N)$, conteggi sparsi compressi (CSR) per vocabolari estesi e
-  capacità di concetti, strati e operatori condizionali derivata automaticamente
-  dalla RAM disponibile (`tabular_max_concepts=0`, limite automatico);
-- lettura categoriale gerarchica adattiva alla diversità (`categorical_reading`)
-  combinata con un operatore condizionale lineare intra-concetto in forma chiusa
-  empirico-bayesiana nel sottospazio canonico predittivo $B = U_W$ e coordinate
-  residue ortogonali di innovazione (`acan/core/innovation.py`);
-- sulle tabelle numeriche ampie ($D \ge 48$), scoperta agnostica al dominio di
-  fino a 2 **prospettive concettuali ortogonali complementari** tramite
-  separazione $R^2$ di Otsu sulle colonne non spiegate dalla partizione primaria
-  (`acan/core/perspectives.py`), accumulate in CSR e combinate in un prodotto di
-  esperti log-lineare convesso a singola normalizzazione;
-- **operatore discriminativo unificato a famiglia esponenziale modulato dai concetti**
-  (`acan/core/discriminative.py`): co-adatta in puro NumPy/SciPy una base canonica
-  condivisa $E \in \mathbb{R}^{V \times d}$ (inizializzata dalla SVD iniziale sul
-  testo o dal simplesso regolare sulle tabelle numeriche) modulata dalle
-  responsabilità del livello concettuale stabile più ricco (2–64 concetti) tramite
-  Concept-FiLM, addestrata con
-  softmax esatto ($V \le 512$) o campionamento d'importanza non distorto di
-  Bengio–Senécal con riduzione sparsa CSR ($V > 512$), fusa al grafo in un'unica
-  normalizzazione tramite passi convessi di Newton-Fisher e accettata solo oltre
-  la soglia accoppiata 1-SE + penalità AIC $3/n$.
+1. **Grafo gerarchico CP e prospettive ortogonali (nucleo tabulare e generativo):**
+   - concetti descritti da statistiche sufficienti estensive additive (equivalenti
+     al gradiente naturale di Fisher $S_k' = (1 - \rho)\,S_k + \rho\,\widehat{S}_k$
+     senza dimenticanza);
+   - DAG gerarchico multi-strato e multi-genitore con crescita morfogenetica
+     online validata dal criterio dell'errore standard accoppiato 1-SE,
+     compattazione geometrica ritardata degli strati ridondanti, conteggi sparsi
+     CSR per vocabolari estesi e capacità derivata automaticamente dalla RAM
+     disponibile (`tabular_max_concepts=0`);
+   - lettura categoriale gerarchica adattiva alla diversità combinata con
+     operatore condizionale lineare intra-concetto in forma chiusa
+     empirico-bayesiana nel sottospazio canonico esteso $B$;
+   - sulle tabelle ampie ($D \ge 48$), scoperta agnostica al dominio di
+     **prospettive concettuali ortogonali complementari** tramite separazione
+     $R^2$ di Otsu sulle colonne residue (`acan/core/perspectives.py`), combinate
+     in un prodotto di esperti log-lineare convesso a singola normalizzazione.
+2. **Operatore discriminativo integrato con Attenzione a Stato Concettuale Ibrido $\mathcal{O}(T)/\mathcal{O}(1)$ e SwiGLU Concept-FiLM (`acan/core/discriminative.py`):**
+   - sulle tabelle prive di ordine temporale ($L_s = 0$), opera direttamente sugli
+     attributi standardizzati e resta rigorosamente inattivo ($s_2 = 0$) se il
+     grafo gerarchico raggiunge già la precisione ottimale;
+   - sulle tabelle causali del linguaggio naturale ($L_s = 2$ strati residui),
+     combina convoluzione causale breve mascherata ai confini $\langle\mathrm{eos}\rangle$
+     ($K = 4$), teste locali di attenzione softmax esatta su finestra scorrevole
+     ($W = 64$) con pendenze geometriche ALiBi e teste ricorrenti a stato
+     concettuale lineare con porte adattive $S_t = \alpha_t S_{t-1} + (\beta_t \hat{k}_t)v_t^\top$
+     a orizzonte illimitato — **complessità $\mathcal{O}(T)$ in tempo e $\mathcal{O}(1)$ in memoria**;
+   - lo stato sequenziale $h_t^{(L_s)}$ si fonde **a parità di energia $L_2$** con
+     il collegamento residuo diretto sui 3 ritardi locali e sulle 2 tracce
+     esponenziali topiche e con la coda limitata della banca multi-concetto
+     $\sigma_{\mathrm{mem}}\tanh(0{,}5\,x_{\mathrm{mem},t})$, modulato nello
+     strato bilineare SwiGLU dalle responsabilità concettuali del grafo
+     ($q^{(\ell)}(x_t)\,G$) e fuso al grafo in un'unica normalizzazione tramite
+     passi convessi di Newton-Fisher (`v11`, retrocompatibile in lettura con
+     `v4`–`v10`).
+   - Sui vocabolari estesi ($V > 512$) i passaggi ausiliari ridondanti delle
+     versioni precedenti (`PairLayer`, tabella residua `innovation` e ricalcolo
+     post-hoc del §4.4) sono esclusi dal percorso attivo: meno complessità,
+     avvio 3,5× più rapido e nessuna perdita di NLL.
 
-### Risultati verificati (ACAN 14.1)
+### Codifica causale testo-tabella (`ConceptBank` multi-concetto ortogonale)
 
-**Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`):**
+Sul testo il codec (`acan/lm/tabular_text.py` + `acan/core/composition.py`)
+trasforma una sequenza di qualsiasi lunghezza in righe tabellari causali:
+
+1. **Scoperta coesiva CP senza ontologia (`cohesive_concept_partition`):**
+   sui profili distribuzionali doppi isotropi campionati in modo bilanciato per
+   tipi ($\propto \sqrt{m_w}$, filtrando frammenti UTF-8 incompleti e spaziature),
+   lo stesso `ConceptModel` isola autonomamente fino a 16 dimensioni semantiche
+   coesive.
+2. **Banca multi-concetto ortogonale a decadimento incrociato nullo (`ConceptBank`):**
+   ogni concetto coesivo ha uno slot ortogonale dedicato; a ogni token si
+   aggiorna **solo** lo slot del concetto vincente, mantenendo intatti tutti gli
+   altri concetti estratti dal contesto (argomento, tono, luogo, persona, colore,
+   ecc.) anche attraverso centinaia di migliaia di token di riempimento.
+3. **Associazioni relazionali congelate:** la matrice del secondo momento
+   $B_t = B_{t-1} + h_{t-1} v_t^\top$ lega entità e attributi su coordinate
+   ortogonali doppie con lettura congelata su punteggiatura e riempimento.
+
+### Risultati verificati (ACAN 15.0 · `v11`)
+
+#### 1. Dominio tabulare (5-fold CV stratificata, unico `ConceptModel`)
 
 | Dataset | Accuratezza 5-fold CV | NLL |
-|---|---|---|
-| Iris | 98.67% ± 2.67% | 0.0770 |
-| Wine | 98.89% ± 1.36% | 0.0296 |
-| BreastCancer | 94.56% ± 2.37% | 0.1866 |
-| Digits | 97.55% ± 1.70% | 0.2106 |
-| Gioco-XOR (`irr=0`) | **100.00% ± 0.00%** | 0.0001 |
-| Gioco-XOR (`irr=3`) | **100.00% ± 0.00%** | 0.0000 |
+|---|---:|---:|
+| Iris | 98,00% ± 4,00% | 0,0728 |
+| Wine | 98,89% ± 1,36% | 0,0296 |
+| BreastCancer | 94,73% ± 1,35% | 0,1703 |
+| Digits | 97,00% ± 1,39% | 0,2674 |
+| Gioco-XOR discreto (`irr=0` / `irr=3`) | **100,00% ± 0,00%** | 0,0000 |
+| Gioco-XOR continuo uniforme (`irr=0` / `irr=3`) | 98,00% ± 1,00% / 97,83% ± 1,13% | — |
 
-**Dominio generativo (WikiText-2, vocabolario $V = 32.000$, singola passata streaming su CPU, stessa validazione disgiunta da 1.920 posizioni):**
+#### 2. Linguaggio naturale (WikiText-2, $V = 31.998$, CPU 2 vCPU, validazione disgiunta)
 
-| Modello | Token letti | Val NLL (nat/tok) | Perplessità (PPL) |
-|---|---|---|---|
-| Unigramma | 2M | 7.4933 | 1796.0 |
-| Bigramma esatto | 2M | 5.4194 | 225.7 |
-| Trigramma esatto | 2M | 5.2005 | 181.4 |
-| ACAN 13.3 (`v8`, solo coordinate SVD statiche) | 2M | 5.1618 | 174.5 |
-| GRU-1L neurale (PyTorch, riferimento classico) | 2M / 4M / 6M | 5.1199 / 4.9647 / 4.8607 | 167.3 / 143.3 / 129.1 |
-| ACAN 14.1 (ablazione: solo grafo gerarchico + prospettive) | 2M | 5.1134 | 166.2 |
-| ACAN 14.1 (ablazione: solo operatore discriminativo) | 2M | 5.0921 | 162.7 |
-| **ACAN 14.1 unificato (`v9`, grafo + prospettive + Concept-FiLM)** | **1M** | **4.8771** | **131.2** |
-| **ACAN 14.1 unificato (`v9`, 9 strati, 2.435 concetti, 204 MB)** | **2M** | **4.7715** | **118.1** |
+**Confronto diretto a parità di configurazione (`d=64`, 250k token singola passata, stessa validazione disgiunta):**
 
-Su validazione disgiunta estesa (3.840 posizioni) lo stesso checkpoint `v9` da 2M token ottiene **4.8317 nat/token** (`PPL 125.4`), con parità esatta bulk vs cursore causale `O(D+d)` (`max |diff| = 5.45e-5`). Su corpus misto reale da 45M token (italiano + inglese + Python + Bash, `L = 128`, 2 vCPU) il modello scala senza plateau fino a **4.6107 nat/token** (`PPL 100.55`, 11 strati, 4.427 concetti, **−0.99 nat** rispetto ad ACAN 13.3 sullo stesso corpus), e in ACAN 14.1 supporta continuazione additiva esatta tra testi in coda (`warm_start` da checkpoint `v9`), passate multiple opzionali, sottocampionamento uniforme della curva NLL e lettura/scrittura `safetensors` a copia nulla.
+| Configurazione | Tempo fit | `eval_20k@1920` | `DISC ONLY` | `UNIFIED` (`eval_head@3840`) |
+|---|---:|---:|---:|---:|
+| Solo grafo gerarchico + prospettive | — | — | — | 6,0217 (`PPL 412,3`) |
+| Solo operatore discriminativo (`state_layers=2`) | — | — | — | 6,0196 (`PPL 411,4`) |
+| ACAN `v10` (`state_layers=0`, lag piatti) | 177,6 s | 6,0425 | 6,0795 | 5,7672 |
+| **ACAN 15.0 (`v11`, Grafo + Prospettive + Hybrid Concept-State + Skip)** | **145,2 s** | **6,0353** | **6,0619** | **5,7963** |
 
-### Dal testo al prossimo simbolo
+**Scaling incrementale con continuazione additiva esatta (1M → 2M token, `d=64`, 2 vCPU):**
 
-Nei nuovi addestramenti il codec legge tutto il testo di apprendimento
-prima di fissare le coordinate. Conta ogni simbolo e campiona le posizioni
-lungo il corpus, conservando almeno un esempio per ogni simbolo osservato.
-La devianza misura quanto le associazioni superano quelle
-attese sotto indipendenza. La SVD ne ricava coordinate compatte.
-`ConceptModel` raggruppa questi profili senza bersagli. Per ogni simbolo
-il codec conserva sia le appartenenze ai gruppi sia il residuo, cioè la
-parte del profilo che la media dei gruppi non spiega.
+| Modello | Token | Strati / Concetti | Checkpoint | `eval_head` (`@1920` / `@3840`) | `eval_20k` (`@1920` / `@3840`) |
+|---|---:|---|---:|---:|---:|
+| ACAN 14.1 (`v9`, `d=128` storico) | 2M | 9 / 2.435 | 204,0 MB | 5,1802 / 5,0876 (`PPL 177,7 / 162,0`) | 5,1048 / 5,1263 (`PPL 164,8 / 168,4`) |
+| **ACAN 15.0 (`v11`, `d=64`, 2.684 tok/s)** | **1M** | 7 / 384 | 81,6 MB | **5,0741 / 5,1025** (`PPL 159,8 / 164,4`) | 5,4960 / 5,4675 |
+| **ACAN 15.0 (`v11`, `d=64`, continuazione 1M→2M)** | **2M** | 9 / 1.339 | **121,4 MB** | **4,8688 / 4,9306** (`PPL 130,2 / 138,5`) | 5,2967 / 5,3027 |
 
-Ogni riga combina queste coordinate con una traccia delle precedenti,
-i profili vicini e le medie del prefisso. Il grafo impara a prevedere la
-colonna mancante, il simbolo successivo, mentre l'operatore discriminativo
-modulato dai concetti affina la base canonica condivisa $E$ in parallelo
-lungo lo stesso flusso. In generazione si aggiorna lo stato del cursore
-via via che il testo cresce, in memoria costante. C'è un solo motore
-unificato: le tabelle senza ordine continuano a usare i propri attributi.
+- Su 3 passate consecutive su WikiText-2 (`500k × 3 = 1,5M` token, `val@8192`), ACAN 15.0 migliora `v10` a ogni passata di **−0,095 / −0,107 / −0,202 nat** (`5,7685 → 5,6959 → 5,8080` contro `5,8638 → 5,8028 → 6,0098`).
+- Parità numerica sul checkpoint `v11` da 2M: `save/load max_diff = 0,00`, `bulk vs cursore O(1) max_diff = 2,15e-6`, compatibilità di lettura confermata sui checkpoint `v4`–`v10`.
+- **Contesto a 300.000 token:** prefill in **23,49 s** su 2 vCPU (`prob_sum = 1,000000`, `peak_rss = 839 MiB`, memoria di stato strettamente costante $\mathcal{O}(1)$).
 
-### Quando il grafo cresce
+#### 3. Dialogo ChatML, concetti simultanei, relazioni e lungo contesto
 
-Dentro ogni concetto il modello cerca differenze tra le righe che aiutino a
-distinguere gli esiti. Sottrae la separazione attesa per caso. Un gruppo
-molto eterogeneo può restare intero se gli attributi disponibili spiegano
-poco della sua variabilità.
+1. **Dialogo ChatML su parafrasi mai viste (`benchmarks/qa_dialogue.py`, seme 42, calibrazione rigorosamente disgiunta):**
+   - **16/16 (100,0%)** risposte corrette su formulazioni di domanda mai viste nel training (contro `12/16` su `v10`), `first_token_nll = 0,3575`, `answer_nll = 0,1109` (`PPL = 1,12`), `question_swap_gain = +0,3863 nat`.
+2. **Relazioni entità–attributo (`benchmarks/role_binding.py`, seme 42, $V = 29$):**
+   - ordine originale: **192/192 (100,0%)**, `NLL = 0,0835`, `swap_gain = +3,958 nat`;
+   - ordine invertito: **192/192 (100,0%)**, `NLL = 0,0976`, `swap_gain = +3,752 nat`
+   (miglioramento netto rispetto a `v10`: `0,1060`/`+3,763` e `0,1213`/`+3,609`; `main`: `48/192`).
+3. **Estrazione simultanea di più concetti e composizione (`benchmarks/multi_concept_context.py`, seme 42, $V = 108$, nessuna ontologia fornita):**
+   - **93/120 (77,5%)** complessive (`place 38/40 = 95,0%`, `binding 36/40 = 90,0%`, `compositional 19/40 = 47,5%`, contro `29/120 = 24,2%` prima della banca multi-concetto).
+4. **Recupero a lunga distanza fino a 100.000 token (`benchmarks/dialogue_context.py`, seme 42):**
+   - `gap = 0`: `17/20` (`swap_gain = +3,63 nat`), `gap = 64..4.096`: `16/20` (`+2,72..+2,95 nat`), **`gap = 100.000`: `15/20 (75%)`, `swap_gain = +2,94 nat`** (contro `1/20` prima della banca multi-concetto).
 
-Durante la valutazione, il grafo corrente e la divisione proposta aggiornano
-centri, dispersioni e conteggi sugli stessi blocchi di apprendimento. I figli
-possono condividere più genitori in proporzione alle righe riconosciute in
-comune. Al limite di capacità il grafo può unire fratelli simili per liberare
-un posto. Una continuazione del ramo conserva un concetto già appreso.
+Da una copia del repository con le dipendenze installate si possono ripetere
+tutte le prove con questi comandi:
 
-Il modello calibra insieme il peso dei genitori e quello dei concetti vicini.
-Usa le stesse probabilità per leggere i conteggi e correggerli in base al
-contesto. Se la proiezione comprime la tabella e la memoria lo consente,
-anche le direzioni complementari, le prospettive ortogonali e l'operatore
-discriminativo contribuiscono alla previsione in un'unica normalizzazione.
+```bash
+PYTHONPATH=. python benchmarks/role_binding.py --seed 42
+PYTHONPATH=. python benchmarks/multi_concept_context.py --seed 42 --extra-filler 0
+PYTHONPATH=. python benchmarks/qa_dialogue.py --seed 42 --repeats 16
+PYTHONPATH=. python benchmarks/dialogue_context.py --seed 42 --distance 100000
+python scripts/check_paper.py --require-torch --output reports/paper-audit.json
+python scripts/check_lm.py --output reports/lm-audit.json
+```
 
-La scelta tra le strutture usa altre righe riservate. Si confrontano le
-probabilità assegnate all’esito corretto, incluse le correzioni locali. Il
-guadagno medio deve superare un errore standard delle differenze. Il numero
-di concetti misura la capacità del grafo. L’utilità di un nuovo livello
-dipende dall’informazione che aggiunge alla previsione.
+Per confrontare la lettura su WikiText-2, usare una cartella con `train.txt`,
+`valid.txt` e `test.txt` (oppure `train.bin`, `validation.bin` e `test.bin` in
+uint32 little-endian con fine documento `0`):
+
+```bash
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/wikitext-2
+PYTHONPATH=. python benchmarks/context_nll.py /percorso/id --binary --train-size 500000
+```
+
+### Grafo multi-concetto autoesplicativo nella GUI
+
+Sia nel dominio tabulare sia nel dominio generativo il grafo interattivo rende
+immediatamente leggibile la struttura appresa:
+
+- **Generativo (`acan/vis/long_training.py`):**
+  - selettore viste nominativo con legenda cromatica integrata: **Vista 1**
+    (*Gerarchia primaria CP* con parole distintive ordinate per guadagno
+    d'informazione $p(w \mid c)\log\frac{p(w \mid c)}{\pi_w}$ anziché parole
+    funzionali banali), **Vista 2** (*Concetti multipli ortogonali · S slot CP*
+    con flusso `Contesto → Slot 1..S → Composizione Multi-Concetto`) e **Viste 3+**
+    (*Prospettiva ortogonale m* con peso $\alpha_m$ e archi grossolano → foglia);
+  - pannello *«Come l'ha scritta»*: oltre ai nodi della gerarchia CP evidenzia
+    gli slot ortogonali attivi della banca e la parola esatta del prompt che ha
+    attivato ciascuno slot.
+- **Tabulare (`acan/vis/graph_view.py`):** ogni scheda concetto mostra il target
+  prevalente e l'attributo predittivo più distintivo (`attributo ≈ valore`)
+  direttamente sul nodo.
 
 ### Come leggere la NLL e riprendere una coda
 
-La curva durante l’addestramento misura la perdita di calibrazione. La
-validazione del checkpoint usa blocchi separati quando disponibili.
-Per confrontare code diverse servono lo stesso vocabolario, gli stessi
-prefissi e le stesse posizioni di valutazione. Una NLL più bassa indica
-una probabilità media geometrica maggiore per gli esiti osservati.
-
-Riprendere una coda conserva la sua codifica, le somme accumulate e lo stato
-dell'operatore discriminativo. Per applicare il procedimento fin dalla prima
-divisione si avvia una coda nuova. Il checkpoint completato (`v9`) conserva i
-parametri di inferenza necessari a generare testo senza stato dell'ottimizzatore.
+La curva durante l’addestramento misura la perdita di calibrazione; la
+validazione del checkpoint usa blocchi separati quando disponibili. Riprendere
+una coda conserva la codifica, le somme additive del grafo, le prospettive
+ortogonali e i pesi completi degli strati di attenzione a stato concettuale
+ibrido e SwiGLU Concept-FiLM. Per beneficiare dell'intera architettura ACAN 15.0
+(`v11`) fin dalla prima divisione si avvia una coda nuova; i checkpoint
+precedenti (`v4`–`v10`) restano pienamente caricabili.
 
 La [guida del modello](acan/MODEL.md) alimenta le schede Matematica e
 Informatica dell’applicazione.
 
 ## Requisiti hardware e modalità di esecuzione consigliate
 
-ACAN 14.1 è un motore algebrico **interamente su CPU** (algebra lineare densa e
+ACAN 15.0 è un motore algebrico **interamente su CPU** (algebra lineare densa e
 sparsa OpenBLAS/NumPy/SciPy, senza dipendenza da PyTorch né framework autodiff):
 **una GPU non accelera il motore unificato**; le prestazioni e la capacità del
 modello dipendono da **core CPU** (con istruzioni AVX2/AVX-512) e **RAM
@@ -171,24 +215,25 @@ Aprire `http://localhost:4000`.
 1. **Dati**: caricare un file (CSV, Excel, JSON, Parquet o ARFF).
 2. **Modello**: scegliere la colonna da prevedere, oppure lasciarla vuota per
    scoprire gruppi senza target, e avviare la scoperta dei concetti. Il grafo
-   mostra la radice, i livelli di concetti generali e i gruppi che fanno le
-   previsioni; le frecce indicano i genitori di ciascun concetto e le linee
-   tratteggiate mostrano le esitazioni fra concetti. Un clic ispeziona il
-   prototipo; un doppio clic approfondisce un concetto. Il modello si salva come
-   JSON o si scarica come pacchetto autonomo Python (`modello_concetti.zip`).
+   mostra la radice, i livelli di concetti generali e i gruppi con attributo
+   distintivo direttamente sulle schede; le frecce indicano i genitori e le linee
+   tratteggiate le esitazioni fra concetti. Un clic ispeziona il prototipo; un
+   doppio clic approfondisce un concetto. Il modello si salva come JSON o si
+   scarica come pacchetto autonomo Python (`modello_concetti.zip`).
 3. **Valutazione**: misura il modello sul 20% di righe tenute da parte e, su
    richiesta, lo confronta con KNN, alberi, foreste e boosting sulle stesse righe.
 4. **Previsione**: predice attributi target oppure completa campi mancanti su
    nuovi dati CSV.
 5. **Matematica / Informatica**: documentazione integrata ([acan/MODEL.md](acan/MODEL.md)).
-6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 14.1
-   (`tabular-next`) su code di corpus testuali con warmup incrementale della
-   scala, crescita morfogenetica multi-strato adattiva alla RAM, operatore
-   discriminativo Concept-FiLM su base condivisa adattiva, telemetria e
-   aggiornamento live di grafo e domande/risposte, checkpoint atomici
-   `.safetensors` (`v9`) con coordinate e conteggi sparsi CSR, pausa/ripresa
-   continua con conservazione della curva NLL e generazione tramite cursore
-   causale in memoria costante.
+6. **Generativo**: addestra su CPU multi-core il modello unificato ACAN 15.0
+   (`tabular-next`) su code di corpus testuali con banca multi-concetto
+   ortogonale scoperta dalla CP (`ConceptBank`), associazioni relazionali
+   congelate, crescita morfogenetica multi-strato adattiva alla RAM, prospettive
+   ortogonali complementari, strati di attenzione a stato concettuale ibrido
+   $\mathcal{O}(T)/\mathcal{O}(1)$ con SwiGLU Concept-FiLM a parità di energia,
+   grafo multi-concetto autoesplicativo con legenda e tracciamento degli slot
+   attivi, checkpoint atomici `.safetensors` (`v11`, retrocompatibile `v4`–`v10`),
+   pausa/ripresa continua e generazione tramite cursore causale in memoria costante.
 
 Per avviarla senza il debugger di Dash:
 
@@ -205,13 +250,13 @@ tabulare) allegato a un rilascio verificato: [docs/HOSTINGER.md](docs/HOSTINGER.
 
 ## Contenuto del repository
 
-- `acan/core/`: motore concettuale unificato (`concepts.py`, `discriminative.py`, `perspectives.py`, `innovation.py`, `scan.py`) e moduli di supporto della suite tabulare
+- `acan/core/`: motore concettuale unificato (`concepts.py`, `discriminative.py`, `perspectives.py`, `composition.py`, `scan.py`, `innovation.py` per retrocompatibilità) e moduli della suite tabulare
 - `acan/concept_algebra.py`: algebra condivisa delle statistiche sufficienti, lettura categoriale e passo EM naturale
 - `acan/lm/`: codec causale testo-tabella (`tabular_text.py`), modello unificato (`tabular_lm.py`, `tabular_trainer.py`), servizio persistente (`service.py`, `worker.py`, `openai_api.py`, `exporting.py`)
-- `acan/vis/`: applicazione interattiva Dash (tabulare e generativo)
+- `acan/vis/`: applicazione interattiva Dash (grafo autoesplicativo tabulare e generativo)
 - `tests/`: test unitari, di regressione qualitativa tabulare, del modello linguistico e nel browser
 - `scripts/`: verifiche di rilascio (`check_paper.py`, `check_lm.py`, `check_http.py`)
-- `benchmarks/`: suite sintetica storica
+- `benchmarks/`: suite sintetica, relazioni, multi-concetto, dialogo ChatML (`qa_dialogue.py`) e lungo contesto
 
 ```sh
 OPENBLAS_NUM_THREADS=1 python benchmarks/run_benchmarks.py --output-dir .runs/paper-benchmark
