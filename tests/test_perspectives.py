@@ -204,6 +204,28 @@ class ComplementaryPerspectivesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TabularNextTokenModel.load(bad_path)
 
+    def test_route_topk_bulk_vs_single_row_parity_on_duplicate_centroids(self):
+        rng = np.random.default_rng(17)
+        n, d_full, d_c, r, k_all = 64, 96, 48, 16, 256
+        cols = np.arange(d_c, dtype=np.int32)
+        W = rng.normal(size=(d_c, r)).astype(np.float32)
+        mean = rng.normal(size=r).astype(np.float32)
+        std = rng.uniform(0.5, 2.0, size=r).astype(np.float32)
+        centroids = rng.normal(size=(k_all, r)).astype(np.float32)
+        # Inject exact and 1e-7 near-duplicate centroids to stress GEMM vs GEMV tie-breaking.
+        centroids[10] = centroids[5]
+        centroids[11] = centroids[5] + np.float32(5e-7)
+        c_norm = (0.5 * np.einsum('ij,ij->i', centroids, centroids)).astype(np.float32)
+        spec = dict(cols=cols, W=W, mean=mean, std=std, centroids=centroids, c_norm=c_norm)
+        x_std = rng.normal(size=(n, d_full)).astype(np.float32)
+        ri_all, rw_all = perspectives.route_topk(spec, x_std, temp=0.35, top_k=8)
+        for i in range(n):
+            ri_one, rw_one = perspectives.route_topk(spec, x_std[i:i + 1], temp=0.35, top_k=8)
+            np.testing.assert_array_equal(np.sort(ri_all[i]), np.sort(ri_one[0]))
+            order_a = np.argsort(ri_all[i])
+            order_1 = np.argsort(ri_one[0])
+            np.testing.assert_allclose(rw_all[i][order_a], rw_one[0][order_1], rtol=1e-6, atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()

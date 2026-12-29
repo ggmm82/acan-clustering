@@ -78,6 +78,20 @@ def elements(graph, focus=None, page=1, include_empty=False):
                     detail = f'{target}: {column[len(str(target))+1:]}'
                     break
         group['data']['label'] = f'G{index} · {count} righe' + (f'\n{detail}' if detail else '')
+        # Show the single most distinctive non-target attribute directly on the card so the graph is self-explanatory.
+        label_cols = set(labels)
+        pred_indices = [j for j, col in enumerate(node.cols) if col not in label_cols]
+        if pred_indices and getattr(node, 'Relevance', None) is not None and index < node.Relevance.shape[0]:
+            best_j = max(pred_indices, key=lambda j: float(node.Relevance[index, j]))
+            rel_v = float(node.Relevance[index, best_j])
+            if rel_v > 0.0:
+                attr_name = str(node.cols[best_j])
+                raw_val = float(node.Groups[index, best_j])
+                if attr_name in (graph.minMax or {}):
+                    lo_v, hi_v = graph.minMax[attr_name]
+                    raw_val = lo_v + raw_val * (hi_v - lo_v)
+                short_attr = attr_name[:14] + ('…' if len(attr_name) > 14 else '')
+                group['data']['label'] += f'\n{short_attr} ≈ {raw_val:.3g}'
         group['classes'] = 'local-group'
         if index in node.children:
             child = node.children[index]
