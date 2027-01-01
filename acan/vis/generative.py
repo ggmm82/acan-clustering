@@ -91,6 +91,8 @@ def inside_figure(trace, uirevision=None, job=None):
     """The last step learned, opened up: its real-time validation NLL as the network reads the piece across
     sequential sub-blocks from 0% to 100%."""
     trace = _normalize_trace(trace, job=job)
+    if ((job or {}).get('progress') or {}).get('trace_kind') == 'calibration':
+        trace = [p for p in trace if p[0] > 0]
     if not trace:
         return None
     base_points = [point for point in trace if len(point) == 2]
@@ -99,6 +101,8 @@ def inside_figure(trace, uirevision=None, job=None):
     points = [point for point in source if step <= point[0] <= step + 1]
     if len(points) < 2:
         return None
+    measure = ('calibrazione' if ((job or {}).get('progress') or {}).get('trace_kind') == 'calibration'
+               else 'validazione')
     figure = go.Figure()
     figure.add_scatter(
         x=[100 * (point[0] - step) for point in points],
@@ -106,10 +110,10 @@ def inside_figure(trace, uirevision=None, job=None):
         mode='lines+markers',
         marker=dict(size=6),
         line=dict(width=2.2),
-        name='Validazione lungo il pezzo',
+        name=measure.capitalize() + ' lungo il pezzo',
     )
     figure.update_layout(
-        title=f'Dentro il passo {step + 1}: la validazione mentre la rete legge il pezzo (0% → 100%)',
+        title=f'Dentro il passo {step + 1}: la {measure} durante la lettura (0% → 100%)',
         xaxis=dict(title='Pezzo letto (%)', range=[0, 100]),
         yaxis_title='NLL',
         uirevision=uirevision or f'inside:{step}',
@@ -148,7 +152,7 @@ layout = dbc.Container([
             dbc.Button('← 500 passi prima',id='lm-history-prev',size='sm',outline=True,color='primary',className='me-1 mt-1'),
             dbc.Button('500 passi dopo →',id='lm-history-next',size='sm',outline=True,color='primary',className='mt-1')],md=6),
     ]),
-    html.P("Una NLL più bassa indica previsioni migliori. La validazione usa lo stesso testo a ogni misura. Per la rete a concetti, la linea «prossimo pezzo» misura ogni volta un testo diverso, prima di addestrarlo.",className='small text-muted'),
+    html.P("La NLL scende quando il modello assegna più probabilità ai token corretti. La calibrazione serve a regolare il grafo durante la lettura. La validazione misura il modello salvato. Per le domande, controlla anche le risposte di prova.",className='small text-muted'),
     dcc.Graph(id='lm-loss'),
     html.Div(dcc.Graph(id='lm-inside'), id='lm-inside-box', style={'display': 'none'}),
     html.H5('Fai scrivere il modello', className='mt-3'),
@@ -248,9 +252,9 @@ La chiave si vede solo quando la crei: conservala; se la perdi, revocala e crean
                 html.Div(id='lm-public-status', role='status', className='my-2'),
                 html.P('Il primo avvio impara anche il tokenizer dal testo: qualche decina di secondi in più.', className='small text-muted'),
                 html.Ol([
-                    html.Li('Aspetta che lo stato diventi «running»: il modello legge il testo e si corregge passo dopo passo.'),
-                    html.Li("Guarda il grafico: la linea dell'errore su testo mai visto deve scendere. Più basso è meglio."),
-                    html.Li('Premi «Pausa e salva», aspetta «paused», scegli la copia salvata migliore e fagli continuare una frase.'),
+                    html.Li('Durante la lettura il modello aggiorna i concetti e le loro previsioni.'),
+                    html.Li("Segui la NLL di calibrazione durante la lettura e controlla la validazione alla fine."),
+                    html.Li('Quando il modello è pronto, scegli la copia salvata e fagli continuare una frase.'),
                     html.Li('Apri il grafo ispezionabile e il percorso delle risposte («Come l\'ha scritta») per verificare come i concetti guidano la generazione.'),
                 ]),
             ]), className='my-3'),
@@ -346,7 +350,11 @@ def unique_name(name, jobs):
 def project_label(job, jobs):
     """Name, state and step; projects with the same name are told apart by a short code."""
     name = job['config'].get('name', 'Progetto')
-    label = f"{name} · {job['status']} · passo {job['progress'].get('step', 0)}"
+    if job['progress'].get('trace_kind') == 'calibration':
+        status = long_training.STATUS.get(job['status'], job['status'])
+        label = f"{name} · {status} · {job['progress'].get('tokens_trained', 0):,} token letti"
+    else:
+        label = f"{name} · {job['status']} · passo {job['progress'].get('step', 0)}"
     if sum(other['config'].get('name') == name for other in jobs) > 1:
         label += f" · #{job['id'][:4]}"
     return label
@@ -777,6 +785,8 @@ def register(app):
             try:job=backend(workspace,f'/jobs/{selected}/view')
             except ValueError as exc:return dbc.Alert(str(exc),color='warning'),go.Figure(),[],None
         metrics = job['progress']
+        calibration_trace = metrics.get('trace_kind') == 'calibration'
+        score_label = long_training.score_label(metrics, job['status'])
         figure = go.Figure()
         history=job['history']
         history_error=None
@@ -786,14 +796,20 @@ def register(app):
             try:history=backend(workspace,f'/jobs/{selected}/history?start={max(0,int(history_start or 0))}&end={max(0,int(history_start or 0))+499}&limit=500&plot=1')['rows']
             except ValueError as exc:history=[];history_error=str(exc)
         for key, label in [('training_nll', 'prossimo pezzo'), ('validation_nll', 'validazione')]:
-            rows = [row for row in history if row.get(key) is not None]
+            rows = [row for row in history if row.get(key) is not None
+                    and (not calibration_trace or row.get('step', 0) > 0)]
             # the next piece is a different text each time: its points are not a path, so no line joins them
             mode = 'markers' if key == 'training_nll' else 'lines+markers'
             figure.add_scatter(x=[row['step'] for row in rows], y=[row[key] for row in rows], mode=mode,
                                name=f'Concetti · {label}', **({'marker': dict(size=5, opacity=.6)} if mode == 'markers' else {}))
         trace = _normalize_trace(metrics.get('network_trace') or [], job=job)
         points = [point for point in trace if len(point) <= 2 or point[2] is None]
-        if points:                                              # the network inside the steps; the races are in «Dentro il passo»
+        if calibration_trace:
+            points = [point for point in points if point[0] > 0]
+        if history_mode == 'window':
+            start = max(0, int(history_start or 0))
+            points = [point for point in points if start <= point[0] < start + 500]
+        if points:
             xs, ys = _trace_segments(points)
             label = ('Calibrazione durante la crescita' if metrics.get('trace_kind') == 'calibration'
                      else 'Validazione mentre impara')
@@ -812,11 +828,14 @@ def register(app):
             figure.add_hline(y=protected['validation_nll'],line_dash='dot',line_color='purple',annotation_text='Migliore conservato',annotation_position='bottom right')
         if baseline is not None:
             figure.add_hline(y=baseline, line_dash='dash', line_color='green', annotation_text='Prima di leggere il testo', annotation_position='top left')
-        text = f"{job['status']} · passo {metrics.get('step',0)}/{job['config']['total_steps']} · token elaborati {metrics.get('tokens_trained',0):,} · ultimo checkpoint {job['checkpoint'] or 'ancora nessuno'}"
+        position = (f"{metrics.get('tokens_trained', 0):,} token letti" if calibration_trace else
+                    f"passo {metrics.get('step', 0):,} di {job['config'].get('total_steps') or 0:,}")
+        text = position + ('' if calibration_trace else f" · token elaborati {metrics.get('tokens_trained', 0):,}")
+        text += f" · ultimo checkpoint {job['checkpoint'] or 'ancora nessuno'}"
         detail = [dbc.Alert(history_error,color='warning') if history_error else None,html.P(text), html.P(job['error'], className='text-danger') if job['error'] else None]
-        for key,label in [('training_nll','Errore sul prossimo pezzo prima di leggerlo (NLL)'),('validation_nll','Errore su testo mai visto (NLL di validazione)'),
-                          ('validation_perplexity','Perplessità: fra quante parole in media il modello è incerto'),
-                          ('baseline_nll',"Prima di leggere questo testo (il modello non sa ancora nulla)"),('tokens_per_second','Velocità (token al secondo)'),
+        for key,label in [('training_nll','Errore sul prossimo pezzo prima di leggerlo (NLL)'),('validation_nll','NLL · ' + score_label.lower()),
+                          ('validation_perplexity','Perplessità sul prossimo token'),
+                          ('baseline_nll',"NLL all’inizio di questo testo"),('tokens_per_second','Velocità (token al secondo)'),
                           ('process_peak_rss_kib','Memoria massima usata (KiB)')]:
             if key == 'process_peak_rss_kib' and metrics.get(key) is not None:
                 detail.append(html.P(f"Memoria massima usata: {metrics[key]/1024:,.0f} MB"))
@@ -826,7 +845,10 @@ def register(app):
         from acan.lm.queue_options import piece_tokens
         piece = piece_tokens(job['config'], metrics.get('budget_bytes'))
         validation = metrics.get('validation_nll')
-        if validation is not None and baseline is not None:
+        if calibration_trace:
+            detail.append(html.P('La curva segue il campione usato per scegliere i concetti e i pesi delle viste. '
+                                 'La validazione del checkpoint è un punto separato.'))
+        elif validation is not None and baseline is not None:
             best = protected.get('validation_nll') if protected else None
             parts = [f'Validazione ultimo passo {validation:.3f}']
             if best is not None:
@@ -850,7 +872,9 @@ def register(app):
         if metrics.get('gradient_norm') is not None:
             detail.append(html.P(f"Ampiezza dell'ultima correzione (norma del gradiente): {metrics['gradient_norm']:.5g}"))
         last_step = max((s['step'] for s in job['snapshots']), default=0)
-        detail.append(html.P(f'Un passo legge fino a {piece:,} token: il testo intero si legge una volta sola, contarlo di nuovo non insegnerebbe nulla. La linea su testo mai visto si aggiorna a ogni salvataggio (ultimo: checkpoint passo {last_step}).', className='small text-muted'))
+        if not calibration_trace:
+            detail.append(html.P(f'Un passo legge fino a {piece:,} token. Ultimo checkpoint passo {last_step}.',
+                                 className='small text-muted'))
         available = [dict(label=("Migliore conservato · " if s.get('best') else "")+f"Passo {s['step']}"+(f" · validazione {s['validation_nll']:.3f}" if s.get('validation_nll') is not None else ""), value=s['name']) for s in job['snapshots']]
         selected_snapshot = checkpoint if checkpoint in {s['value'] for s in available} else available[0]['value'] if available else None
         # The concept model: the main numbers as tiles, its concept graph directly visible, everything else folded.
@@ -858,15 +882,11 @@ def register(app):
                   'queued': 'in partenza', 'failed': 'errore', 'created': 'in attesa'}.get(job['status'], job['status'])
         # one line: the tiles with these numbers are at step 3, for the queue that is learning
         shape = metrics.get('network') or {}
-        numbers = [f"passo {metrics.get('step', 0):,} di {job['config'].get('total_steps') or 0:,}"]
+        numbers = [position]
         if metrics.get('validation_nll') is not None:
-            numbers.append(f"errore su testo mai visto {metrics['validation_nll']:.3f}")
-        if shape:
-            lvls_txt = (' → '.join(f'{k:,}' for _, k in shape['groups'])
-                        if all(g == 1 for g, _ in shape['groups'])
-                        else ', '.join(f'{g}×{k}' for g, k in shape['groups']))
-            numbers.append(f"{shape['layers']} livelli, {shape['dim']} coordinate multi-scala, "
-                           f"{lvls_txt} concetti, {shape['parameters']:,} statistiche")
+            numbers.append(f"NLL · {score_label.lower()} {metrics['validation_nll']:.3f}")
+        if shape.get('layers'):
+            numbers.append(f"{shape['layers']} livelli")
         head = [html.P([html.B(job['config'].get('name', 'Progetto')), f' · {status} · ' + ' · '.join(numbers)], className='mb-1'),
                 html.P(job['error'], className='text-danger') if job['error'] else None]
         fold = long_training.folded('Tutti i dettagli del progetto', [item for item in detail if item is not None],

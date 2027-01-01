@@ -281,9 +281,11 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
                            dim=int(event.get('dim') or network.get('dim') or 0),
                            horizon_names=list(event.get('horizons') or network.get('horizon_names') or []))
-            for field in ('predictor_columns', 'bank_slots', 'perspectives', 'pure_concepts'):
+            for field in ('predictor_columns', 'bank_slots', 'pure_concepts'):
                 if field in event:
                     network[field] = event[field]
+            if 'perspectives' in event:
+                _update_view_report(network, event['perspectives'], rows)
             state['network'] = network
         levels = event.get('levels')
         if levels:
@@ -325,6 +327,7 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             state['validation_nll'] = live_val
             state['validation_perplexity'] = float(math.exp(min(live_val, 700.0)))
             state['live_calibration_nll'] = live_val
+            state['calibration_rows'] = rows
             trace = list(state.get('network_trace') or [])
             at = float(steps) * min(1.0, float(rows) / max(float(total_target), 1.0)) if total_target else float(steps)
             trace.append([round(at, 4), round(live_val, 4)])
@@ -414,6 +417,17 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     return model, state
 
 
+def _update_view_report(network, views, rows):
+    """Keep the last measured weights between live readings, separate from current leaf counts."""
+    network['perspectives'] = views
+    if views and all(v.get('alpha') is not None for v in views):
+        network['measured_views'] = views
+        network['measured_rows'] = rows
+    elif [v['name'] for v in views] != [v['name'] for v in network.get('measured_views', ())]:
+        network.pop('measured_views', None)
+        network.pop('measured_rows', None)
+
+
 def run_tabular_training(store, identifier, job, config, directory, tokenizer, blocks, train, tune, judge,
                          piece, budget, identity, previous=None, should_pause=None):
     """Learn the unified ``ConceptModel`` hierarchy piece by piece on causal tabular rows with exact additive statistics."""
@@ -501,7 +515,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
                 state['network_trace'] = saved_trace
             for key in ('baseline_nll', 'validation_nll', 'validation_perplexity', 'best_validation_nll',
                         'tokens_trained', 'concepts_per_level', 'network', 'network_graph', 'has_graph',
-                        'statistics_bytes'):
+                        'statistics_bytes', 'live_calibration_nll', 'calibration_rows'):
                 if prev_prog.get(key) not in (None, [], {}):
                     state[key] = prev_prog[key]
             state['memory_peak_bytes'] = max(int(state['memory_peak_bytes']), int(prev_prog.get('memory_peak_bytes') or 0))

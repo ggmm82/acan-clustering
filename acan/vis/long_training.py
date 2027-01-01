@@ -5,6 +5,7 @@ through the same ``backend`` helper as the rest of the generative tab, and reads
 ``lm-state``, which that tab refreshes every five seconds.
 """
 import math
+import re
 
 import dash
 import numpy as np
@@ -70,6 +71,23 @@ def current_item(items):
     return items[-1] if items else None
 
 
+def provisional(progress, status):
+    """The trace remains a calibration trace even when the checkpoint has a final score."""
+    return (progress.get('trace_kind') == 'calibration' and status != 'completed'
+            and not (progress.get('step') and progress.get('step') == progress.get('total_steps')))
+
+
+def score_label(progress, status):
+    if provisional(progress, status):
+        return ('Calibrazione' if progress.get('live_calibration_nll') is not None
+                or len(progress.get('network_trace') or []) > 1 else 'Prima della lettura')
+    return 'Validazione'
+
+
+def _phase_share(done, total):
+    return min(100., max(0., 100 * done / total)) if total else 0.
+
+
 def queue_table(items):
     rows = []
     for job in items:
@@ -84,6 +102,8 @@ def queue_table(items):
             share = 100*step/max(job['config']['total_steps'], 1)
         label = '—' if job['status'] == 'created' else f"passo {step:,} di {job['config']['total_steps']:,}" if total else f'passo {step:,}'
         structure = progress.get('structure') or {}
+        if provisional(progress, job['status']) and not structure:
+            label = f"{progress.get('tokens_trained', 0):,} token letti"
         if tabular_progress(progress) and structure and job['status'] in ('queued', 'preparing', 'running', 'pausing'):
             phase = structure.get('phase')
             done, piece = int(structure.get('done') or 0), int(structure.get('piece') or 0)
@@ -101,19 +121,14 @@ def queue_table(items):
                            if structure.get('sub_total') and int(structure['sub_total']) > 1 else '')
                 label = f"passo {step + 1:,} di {total:,}: {done:,} di {piece:,} token ({100 * sub_frac:.0f}%{sub_txt})" if total else f"{done:,} di {piece:,} token"
             elif phase == 'profiles':
+                share = _phase_share(done, piece)
                 label = f'profili dei simboli · {done:,} di {piece:,} token letti'
             elif phase in ('scale', 'levels', 'learn', 'head'):
                 names = {'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
                          'head': 'conteggio della testa'}
-                frac = min(1.0, max(0.0, done / max(piece, 1))) if piece else 0.0
-                if phase == 'scale':
-                    share = 2.0 * frac
-                elif phase == 'levels':
-                    share = 2.0
-                elif phase == 'learn':
-                    share = 2.0 + 96.0 * frac
-                else:
-                    share = 98.0 + 1.5 * frac
+                share = _phase_share(done, piece)
+                if structure.get('label') == 'risposte di prova':
+                    names['learn'] = 'sta generando le risposte di prova'
                 if piece:
                     label = f"{names[phase]}: {done:,} di {piece:,} righe"
                 elif done:
@@ -124,14 +139,21 @@ def queue_table(items):
                 label = f"{phase or 'addestramento'}: {done:,} di {piece:,} righe"
         best = progress.get('best_validation_nll')
         error = progress.get('validation_nll')
+        score = '—' if error is None else f"{error:.3f}"
+        if error is not None and progress.get('trace_kind') == 'calibration':
+            score += ' · ' + score_label(progress, job['status']).lower()
+        elif error is not None and best is not None:
+            score += f' (migliore {best:.3f})'
         rows.append(html.Tr([
             html.Td(job['config']['series']['order']+1), html.Td(job['config']['series'].get('label', '')),
             html.Td(STATUS.get(job['status'], job['status']), className='text-danger' if job['status'] == 'failed' else ''),
-            html.Td([dbc.Progress(value=share, label=f'{share:.0f}%', style={'height': '18px'}, className='mb-1'), html.Small(label)]),
-            html.Td('—' if error is None else f"{error:.3f}" + ('' if best is None else f" (migliore {best:.3f})")),
+            html.Td([dbc.Progress(value=share, label=f'{share:.1f}%' if 0 < share < 10 else f'{share:.0f}%',
+                                  style={'height': '18px'}, className='mb-1')
+                     if structure or not provisional(progress, job['status']) else None, html.Small(label)]),
+            html.Td(score),
         ]))
-    return dbc.Table([html.Thead(html.Tr([html.Th('#'), html.Th('Testo'), html.Th('Stato'), html.Th('Avanzamento'),
-                                          html.Th('Errore su testo mai visto ↓')])), html.Tbody(rows)],
+    return dbc.Table([html.Thead(html.Tr([html.Th('#'), html.Th('Testo'), html.Th('Stato'), html.Th('Avanzamento della fase'),
+                                          html.Th('Errore (NLL) ↓')])), html.Tbody(rows)],
                      bordered=True, size='sm', responsive=True)
 
 
@@ -147,8 +169,8 @@ def answers_view(entries, job=None):
     first, last = entries[0], entries[-1]
     def when(entry, lead=''):
         return f"righe {entry['rows']:,}" if entry.get('rows') else f"{lead}passo {entry.get('step', 0):,}"
-    header = (f"Ultimo salvataggio: {when(last)}"
-              + ('' if last.get('validation_nll') is None else f" · errore sul riferimento {last['validation_nll']:.3f}")
+    header = (f"Ultima prova a {when(last)}"
+              + ('' if last.get('validation_nll') is None else f" · NLL del modello {last['validation_nll']:.3f}")
               + (f" · confronto con {when(first, 'il ')}" if len(entries) > 1 else ''))
     rows = []
     for index, item in enumerate(last['answers']):
@@ -161,10 +183,13 @@ def answers_view(entries, job=None):
                              html.Td([media_view(item['answer'] or '(nessuna risposta)', small=True), how])]))
     history = [html.Li(when(entry) + ('' if entry.get('validation_nll') is None else f": {entry['validation_nll']:.3f}"))
                for entry in entries[-10:]]
-    return html.Div([html.P(header, className='small'),
+    return html.Div([html.P(header, className='small mb-1'),
+                     html.P("La NLL misura la previsione del prossimo token sul campione di controllo. "
+                            "Per verificare la risposta, leggila e apri «Come l’ha scritta» per esplorare i singoli token.",
+                            className='small text-muted'),
                      dbc.Table([html.Thead(html.Tr([html.Th('Domanda'), html.Th('Prima'), html.Th('Adesso')])), html.Tbody(rows)],
                                bordered=True, size='sm', responsive=True),
-                     folded('Errore sul riferimento agli ultimi salvataggi', html.Ul(history, className='small'),
+                     folded('NLL del modello alle ultime prove', html.Ul(history, className='small'),
                             'lm-long-answers-history')])
 
 
@@ -395,7 +420,7 @@ def _bytes(value):
 
 def _tile(title, value, note=None):
     return dbc.Col(dbc.Card(dbc.CardBody([html.Div(title, className='small text-muted'), html.Div(value, className='fs-5 fw-semibold'),
-                                          html.Div(note, className='small text-muted') if note else None], className='py-2')),
+                                          html.Div(note, className='small text-muted') if note else None], className='py-2'), className='h-100'),
                    xs=6, md=4, className='mb-2')
 
 
@@ -574,23 +599,15 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
         share = 100.0
         remaining = 0.0
     elif phase_live == 'profiles':
-        share = 0.
         remaining = None
     elif phase_live in ('scale', 'levels', 'learn', 'head'):
         done_r = int(network_live.get('done') or 0)
         piece_r = max(int(network_live.get('piece') or 0), 1)
-        frac = min(1.0, max(0.0, float(done_r) / float(piece_r)))
         if phase_live == 'scale':
-            share = 2.0 * frac
             rem_rows = max(0, piece_r - done_r) + int(config.get('total_steps') or 0) * piece
         elif phase_live == 'levels':
-            share = 2.0
             rem_rows = piece_r
-        elif phase_live == 'learn':
-            share = 2.0 + 96.0 * frac
-            rem_rows = max(0, piece_r - done_r)
         else:
-            share = 98.0 + 1.5 * frac
             rem_rows = max(0, piece_r - done_r)
         remaining = (rem_rows / live_speed) if (live_speed and piece_r > 1) else None
     else:
@@ -602,16 +619,11 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
     nll = progress.get('validation_nll')
     live_nll = network_live.get('live_nll') if network_live else None
     shown_nll = live_nll if live_nll is not None else nll
-    before = progress.get('baseline_nll')
     perplexity = math.exp(shown_nll) if shown_nll is not None and shown_nll < 700 else None
     shape = (network_live.get('network') if network_live and network_live.get('network') else None) or progress.get('network') or {}
-    size = shape.get('bytes') or progress.get('statistics_bytes')
-    layer_gates = progress.get('layer_gates') or []
     c_levels = progress.get('concepts_per_level') or [c for _, c in (shape.get('groups') or [])]
-    c_used = progress.get('concepts_used') or []
-    target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
-    table_cols = shape.get('table_columns')
-
+    if phase_live in ('profiles', 'scale', 'levels', 'learn', 'head'):
+        share = _phase_share(network_live.get('done') or 0, network_live.get('piece') or 0)
     if status == 'completed':
         adv_val = '100%'
         adv_note = f"finito · passo {step:,} di {total:,} · {progress.get('tokens_trained', 0):,} token letti"
@@ -649,44 +661,45 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
                 inside += f" · adattamento: {network_live['morph_note']}"
         adv_note = f"passo {step:,} di {total:,} · {live_toks:,} token letti{inside}" if total else f"passo {step:,} · {live_toks:,} token letti{inside}"
 
-    err_note = ('NLL di validazione in tempo reale' + (f' · fine passo {step:,}: {nll:.3f}' if nll is not None and step > 0 else '')
-                if live_nll is not None else 'NLL di validazione')
-    err_note += (f' · prima di leggere {before:.3f}' if before is not None else '') + _by_kind(progress.get('nll_by_kind'))
-
-    if progress.get('trace_kind') == 'calibration' and live_nll is not None:
-        err_note = 'NLL provvisoria sul campione di calibrazione'
-    n_layers = len(c_levels)
-    layers_val = f"{n_layers} {'strato' if n_layers == 1 else 'strati'}" if n_layers else 'in scoperta'
-    layers_note = (
-        'concetti per livello: ' + ' → '.join(f'{c:,}' for c in c_levels)
-        + (f" · copertura {' · '.join(f'{g:.2f}' for g in layer_gates)}" if layer_gates else '')
-    ) if c_levels else 'livelli gerarchici crescenti scoperti dai dati (paired 1-SE)'
-    used_val = (
-        ' · '.join(f'{u:.0f}/{c}' for u, c in zip(c_used, c_levels))
-        if c_used and len(c_used) == len(c_levels)
-        else (f'{sum(c_levels):,}' if c_levels else '—')
-    )
-    used_note = 'concetti attivi per livello nel grafo DAG multi-genitore'
-    live_concepts = (network_live.get('concepts') if network_live else None)
-    concepts_val = (f'{sum(c_levels):,}' if c_levels else
-                    (f"{int(live_concepts):,}" if live_concepts else '—'))
-    concepts_note = 'morfogenesi online di strati e concetti validata fuori campione (paired 1-SE)'
-    col_note = f"spazio del bersaglio (L={target_dim})" + (f" su {table_cols:,} colonne causali" if table_cols else '')
-
-    bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if ready else None
+    if phase_live == 'learn' and structure.get('piece'):
+        adv_val = f"{share:.1f}% delle righe"
+        if structure.get('label') == 'risposte di prova':
+            adv_note += ' · genera le risposte di prova, poi riprende la lettura'
+        else:
+            adv_note += ' · lettura e statistiche'
+    if status in ('paused', 'interrupted', 'failed') or (provisional(progress, status) and not structure):
+        adv_val = STATUS.get(status, 'in preparazione')
+        adv_note = f"{progress.get('tokens_trained', 0):,} token letti"
+        remaining = live_speed = None
+    provisional_nll = provisional(progress, status)
+    label = score_label(progress, status)
+    note = ('Misura provvisoria usata per regolare il grafo.' if provisional_nll else
+            'Misura del modello salvato.') + ' Più bassa è meglio.'
+    if label == 'Prima della lettura':
+        note = 'Valore di partenza. Attendo la prima misura.'
+    trace = progress.get('network_trace') or []
+    if provisional_nll and len(trace) >= 3 and shown_nll is not None:
+        previous = trace[-2][1]
+        if previous is not None:
+            change = shown_nll - previous
+            note = f"Prima {previous:.3f} · variazione {change:+.3f}. Più bassa è meglio."
+    if provisional_nll and progress.get('calibration_rows'):
+        note += f" Misura a {progress['calibration_rows']:,} righe."
+    levels_note = (f"{len(c_levels)} livelli. Il più specifico contiene {c_levels[-1]:,} concetti."
+                   if c_levels else 'Il grafo si sta formando')
+    bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if (
+        ready and status not in ('paused', 'interrupted', 'failed') and (structure or not provisional_nll)) else None
     return html.Div([bar, dbc.Row([
-        _tile('Avanzamento', adv_val, adv_note),
-        _tile('Tempo che manca', 'finito' if status == 'completed' else when(remaining), 'stima dalla velocità effettiva'),
-        _tile('Velocità', f'{live_speed:,.0f} token/s' if live_speed else '—', f'un passo elabora fino a {piece:,} token'),
-        _tile('Errore su testo mai visto', '—' if shown_nll is None else f'{shown_nll:.3f}', err_note),
+        _tile('Avanzamento della fase', adv_val, adv_note),
+        _tile('Tempo che manca', 'finito' if status == 'completed' else when(remaining),
+              'Stima alla velocità attuale. Le prove possono rallentare la lettura.'),
+        _tile('Velocità', f'{live_speed:,.0f} token/s' if live_speed else '—', 'Media della fase di lettura'),
+        _tile('NLL · ' + label.lower(), '—' if shown_nll is None else f'{shown_nll:.3f}', note),
         _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
-              'fra quanti token esita sul testo mai visto' + (f' · iniziale {math.exp(before):,.0f}' if before is not None and before < 700 else '')),
-        _tile('Strati del grafo', layers_val, layers_note),
-        _tile('Concetti attivi', used_val, used_note),
-        _tile('Concetti tabellari', concepts_val, concepts_note),
-        _tile('Dimensione e tabella', _bytes(size) if size else '—',
-              col_note + (f' · checkpoint {_bytes(checkpoint_bytes)}' if checkpoint_bytes else '')),
-    ])])
+              'Incertezza sul prossimo token. Scende insieme alla NLL.'),
+        _tile('Concetti del grafo principale', f'{sum(c_levels):,}' if c_levels else '—',
+              levels_note),
+    ], className='mx-0 gx-2')])
 
 
 FIT_PHASES = ('levels', 'learn', 'head')
@@ -814,6 +827,84 @@ def _adaptation_summary(event):
     return ' · '.join(parts)
 
 
+def _context_description(horizons):
+    parts, scales = [], []
+    labels = {'prefisso_intero': 'riassunto del testo già letto', 'tracce_salienti': 'token in evidenza',
+              'relazioni': 'ordine delle associazioni', 'interazioni': 'combinazioni di gruppi'}
+    for name in horizons:
+        lag = re.fullmatch(r'lag_0\.\.(\d+)', name)
+        if lag:
+            parts.append(f"{int(lag[1]) + 1} token più recenti")
+        elif name.startswith('ema_'):
+            scales.append(name[4:])
+        elif name.startswith('banca_concetti'):
+            parts.append('gruppi lessicali')
+        elif name.startswith('relazioni_'):
+            parts.append('relazioni')
+        else:
+            parts.append(labels.get(name, name.replace('_', ' ')))
+    if scales:
+        parts.append('medie che danno più peso al testo recente (scale di ' + ', '.join(scales) + ' token)')
+    return ' · '.join(parts) or 'in preparazione'
+
+
+def _prediction_guide(shape, levels, views, target_dim, table_cols, legacy):
+    inputs = shape.get('predictor_columns')
+    slots = shape.get('bank_slots')
+    row = (f"Ogni riga contiene {inputs:,} colonne per il contesto e {target_dim} per descrivere "
+           f"il token da imparare, {table_cols:,} in totale." if inputs and table_cols and shape.get('dim') else
+           "Il testo già letto forma una riga. Il token successivo è il valore da imparare.")
+    groups = (f"La codifica usa {slots} gruppi lessicali di token simili. "
+              "Il limite di 16 gruppi vale solo per la codifica."
+              if slots and not legacy else '')
+    hierarchy = (f"Il grafo ha {len(levels)} livelli. " if levels else '')
+    hierarchy += ("Il modello confronta la riga con i concetti appresi, dal generale al particolare. "
+                  "Nell’esempio possono contare sia l’animale sia l’azione di bere.")
+    prediction = ("Il grafo conta quali token ha incontrato dopo contesti simili. "
+                  "Combina le previsioni dei concetti riconosciuti e assegna una probabilità a ogni token del vocabolario.")
+
+    def column(number, title, explanation):
+        return dbc.Col(html.Div([
+            html.Div(f"{number} · {title}", className="fw-semibold text-primary mb-1"),
+            html.Div(explanation),
+        ], className="h-100 bg-white border rounded p-3"), xs=12, lg=4)
+
+    content = [
+        html.H6("Come prevede il prossimo token", className="mb-1"),
+        html.P(["Esempio illustrativo · ", html.B("Il gatto beve il"), " → ", html.B("latte"),
+                ". Durante l’apprendimento «latte» serve a controllare la previsione. Il modello vede solo le parole precedenti."],
+               className="mb-2"),
+        dbc.Row([column(1, 'Legge il contesto', row + (' ' + groups if groups else '')),
+                 column(2, 'Riconosce più concetti', hierarchy),
+                 column(3, 'Combina le previsioni', prediction)], className='g-2'),
+    ]
+    if views:
+        measured = [v for v in views if v.get('alpha') is not None]
+        positive = sorted((v for v in measured if v['alpha'] > 0), key=lambda v: -v['alpha'])
+        direct = [v for v in measured if v['alpha'] == 0]
+        conditional = [_view_name(v) for v in measured if v.get('conditional')]
+        at = shape.get('measured_rows')
+        caption = f"Ultima misura a {at:,} righe" if at else "Viste del contesto"
+        content.append(html.H6(caption, className="mt-3 mb-1"))
+        content.append(html.Div("Ogni vista legge una parte della riga. Durante la calibrazione il modello misura "
+                                "quanto usare ciascuna vista per prevedere il prossimo token."))
+        if len(measured) == len(views):
+            content.append(html.Div([html.Strong(f"Viste che contribuiscono direttamente · {len(positive)} su {len(views)}"),
+                                     *[html.Span(_view_name(v), className='border rounded px-2 py-1 bg-white')
+                                       for v in positive]],
+                                    className='d-flex flex-wrap gap-1 align-items-center my-2'))
+            if direct:
+                content.append(html.Div("Peso diretto zero · " + ", ".join(_view_name(v) for v in direct)))
+            if conditional:
+                content.append(html.Div("La vista «" + "», «".join(conditional)
+                                        + "» sceglie quale concetto usare per affinare la previsione."))
+        else:
+            content.append(html.Div("I pesi non sono ancora disponibili per questa lettura."))
+    content.append(html.Div("Per vedere un caso reale, apri «Come l’ha scritta» sotto una risposta di prova e scegli un token.",
+                            className='mt-2 text-muted'))
+    return html.Div(content, className='border rounded bg-light p-3 my-2 small')
+
+
 def _tabular_footprint_view(item):
     progress, config = item['progress'] or {}, item['config']
     step, total = int(progress.get('step') or 0), int(config.get('total_steps') or 0)
@@ -835,7 +926,7 @@ def _tabular_footprint_view(item):
     cond_concepts = live.get('cond_concepts') if live.get('cond_concepts') is not None else shape.get('cond_concepts')
     disc_concepts = live.get('disc_concepts') if live.get('disc_concepts') is not None else shape.get('disc_concepts')
     disc_level = live.get('disc_level') if live.get('disc_level') is not None else shape.get('disc_level')
-    target_dim = shape.get('dim') or config.get('tabular_start_dim', 32)
+    target_dim = shape.get('dim') or '—'
     table_cols = shape.get('table_columns')
     size = shape.get('bytes') or progress.get('statistics_bytes')
     budget_bytes = progress.get('budget_bytes')
@@ -844,8 +935,8 @@ def _tabular_footprint_view(item):
         'automatico dalla RAM' if req_cap <= 0 else f'limite manuale {req_cap:,}')
     number = lambda value, digits=3: '—' if value is None else f'{value:.{digits}f}'
 
-    horizons_txt = ', '.join(horizons) or 'in preparazione'
-    views = shape.get('perspectives') or []
+    horizons_txt = _context_description(horizons)
+    views = shape.get('measured_views') or shape.get('perspectives') or []
     legacy = shape.get('pure_concepts') is False or bool(disc_concepts)
     architecture = 'ConceptModel · lettura precedente' if legacy else 'ConceptModel · lettura multi-concetto'
     levels_txt = ' → '.join(f'{c:,}' for c in c_levels) if c_levels else 'in scoperta dal primo brano'
@@ -853,43 +944,44 @@ def _tabular_footprint_view(item):
     phase_txt = (f"{live.get('label') or phase_live} ({int(live.get('done') or 0):,} di {int(live.get('piece') or 0):,} righe)"
                  if phase_live in ('profiles', 'scale', 'levels', 'learn', 'head') and live.get('piece')
                  else (f'{step:,} di {total:,}' if total else f'{step:,}'))
+    if provisional(progress, item.get('status')) and not live:
+        phase_txt = STATUS.get(item.get('status'), 'in preparazione')
+        remaining = speed = None
     disc_txt = (f"{int(disc_concepts):,} concetti (livello {int(disc_level) + 1})"
                 if disc_concepts and int(disc_concepts) > 0 and disc_level is not None and int(disc_level) >= 0
                 else (f"{int(disc_concepts):,} concetti" if disc_concepts and int(disc_concepts) > 0 else '—'))
 
-    panel = html.Div([
-        html.H6('Come il testo diventa una tabella per il grafo a concetti', className='mt-3 mb-1'),
-        html.Ul([
-            html.Li([html.B('Una riga per posizione. '),
-                     f"Il grafo legge le informazioni già disponibili ({horizons_txt}). "
-                     f"Il simbolo successivo è il bersaglio (L = {target_dim}"
-                     + (f", {table_cols:,} colonne complessive per riga)." if table_cols else ').')]),
-            html.Li("I profili coprono tutti i documenti di addestramento. Ogni simbolo porta le appartenenze ai concetti "
-                    "e la parte del profilo che i centri dei concetti non spiegano."),
-            html.Li("Il grafo confronta divisioni e fusioni sui dati di calibrazione. "
-                    "Per prevedere combina le frequenze dei concetti generali e specifici "
-                    "con la posizione della riga nel concetto."),
-            html.Li("Ogni vista legge alcune colonne. Il coefficiente α misura il peso dato alla vista "
-                    "nella previsione. Una vista con α zero può ancora scegliere il concetto condizionante.")
-            if views else None,
-        ], className='small mb-0'),
-    ], className='border rounded p-3 my-2', style={'backgroundColor': '#f8f9fa'})
+    panel = _prediction_guide(shape, c_levels, views, target_dim, table_cols, legacy)
+    is_live = provisional(progress, item.get('status'))
+    score = score_label(progress, item.get('status'))
+    quality = [(score + ' · NLL', number(progress.get('validation_nll')))]
+    if is_live:
+        quality.append(('Validazione del modello salvato', 'Disponibile a fine apprendimento'))
+    elif progress.get('live_calibration_nll') is not None:
+        quality.append(('Ultima calibrazione · NLL', number(progress['live_calibration_nll'])))
+    if score != 'Prima della lettura':
+        quality.append(('Prima di leggere il testo', number(progress.get('baseline_nll'))))
+    if progress.get('training_nll') is not None:
+        quality.append(('Errore sul brano successivo prima della lettura', number(progress['training_nll'])))
 
     rows = [
         ('Modello e tabella', [
             ('Architettura', architecture),
             ('Vocabolario', f"{reading(progress).get('vocabulary', config.get('vocabulary', 32000)):,} token"),
             ('Colonne del bersaglio (L)', f"{target_dim}" + (f" (tabella causale: {table_cols:,} colonne per riga)" if table_cols else '')),
-            ('Blocchi causali della riga', horizons_txt),
+            ('Informazioni sul contesto', horizons_txt),
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
             *([('Modulazione del checkpoint precedente', disc_txt)] if legacy else []),
             ('Gruppi lessicali della codifica', str(shape.get('bank_slots', '—'))),
+            *([('Come leggere le viste', 'Le foglie sono i concetti più specifici di ciascuna vista. '
+                'Il peso α regola il contributo diretto alla previsione. Non è una percentuale. '
+                'Il condizionamento indica quale vista sceglie il concetto per la correzione locale.')] if views else []),
             *[(f'Vista {i+1}', _view_details(v)) for i, v in enumerate(views)],
             ('Capacità concetti e strati', cap_txt),
             ('Copertura entropica livelli', gates_txt),
-            ('Concetti totali nel grafo', f'{sum(c_levels):,}' if c_levels else '—'),
-            ('Dimensione checkpoint', _bytes(size) if size else '—'),
+            ('Nodi del grafo principale', f'{sum(c_levels):,}' if c_levels else '—'),
+            ('Dimensione stimata del modello', _bytes(size) if size else '—'),
         ]),
         ('Avanzamento e velocità', [
             ('Dispositivo', (progress.get('device') or 'cpu').upper()),
@@ -897,22 +989,15 @@ def _tabular_footprint_view(item):
             ('Token letti', f"{int(live.get('learned') if live.get('learned') is not None else progress.get('tokens_trained', 0)):,}"),
             ('Velocità', f'{speed:,.0f} token al secondo' if speed else '—'),
             ('Tempo stimato rimanente', '—' if remaining is None else f'{remaining / 3600:,.1f} ore' if remaining > 3600 else f'{remaining / 60:,.0f} minuti'),
-            ('Revisione morfogenetica', f'ogni {piece:,} token, con accumulo additivo esatto in singolo passaggio'),
         ]),
-        ('Qualità', [
-            ('Errore sul brano successivo prima della lettura', number(progress.get('training_nll'))),
-            ('Errore su testo mai visto (ultimo rilevamento)', number(progress.get('validation_nll'))),
-            *([('Errore su testo mai visto (live)', number(live.get('live_nll')))] if live.get('live_nll') is not None else []),
-            ('Migliore finora', number(progress.get('best_validation_nll'))),
-            ('Prima di leggere il testo', number(progress.get('baseline_nll'))),
-        ]),
+        ('Qualità', quality),
         *([('Morfogenesi incrementale del grafo (livelli e concetti)', [
             (f"A {ev['tokens']:,} token", _adaptation_summary(ev)) for ev in (progress.get('network_races') or [])
         ])] if progress.get('network_races') else []),
         ('Memoria e disco', [
-            ('Budget adattivo RAM', _bytes(budget_bytes) if budget_bytes else '—'),
+            ('Budget per le statistiche', _bytes(budget_bytes) if budget_bytes else '—'),
             ('Memoria del processo (picco)', _bytes(progress['memory_peak_bytes']) if progress.get('memory_peak_bytes') else '—'),
-            ('Un checkpoint', _bytes(item.get('checkpoint_bytes') or 0)),
+            ('Ultimo checkpoint su disco', _bytes(item['checkpoint_bytes']) if item.get('checkpoint_bytes') else 'Nessun salvataggio finale'),
             *([('Checkpoint tenuti', ', '.join(f"{value['count']} {name}" for name, value in
                                                zip(('recenti', 'permanenti', 'migliore'),
                                                    (item['checkpoints'][k] for k in ('step', 'milestone', 'best'))))
@@ -924,7 +1009,7 @@ def _tabular_footprint_view(item):
     tables = [html.Div([html.H6(title, className='mt-2'),
                         dbc.Table(html.Tbody([html.Tr([html.Td(k), html.Td(v)]) for k, v in vals]), size='sm', bordered=True)])
               for title, vals in rows]
-    details = folded('Tutti i dettagli: livelli del grafo, colonne causali, concetti, qualità, memoria e disco',
+    details = folded('Dettagli del modello, pesi delle viste, qualità e memoria',
                      [dbc.Row([dbc.Col(t, md=6) for t in tables])], 'lm-long-details')
     return html.Div([concept_summary(progress, config, item.get('checkpoint_bytes'), item.get('status')), panel, details])
 
