@@ -176,11 +176,12 @@ class LongTrainingPageTest(unittest.TestCase):
             self.assertIn(text, page)
         self.assertIn('Ancora nessuna risposta', str(answers_view([])))
         entries = [dict(step=100, validation_nll=3.4, answers=[dict(question='Ciao!', answer='ciao ciao ciao')]),
-                   dict(step=200, validation_nll=3.2, answers=[dict(question='Ciao!', answer='Ciao! Come posso aiutarti?')])]
+                   dict(step=200, seconds=17.5, validation_nll=3.2, answers=[dict(question='Ciao!', answer='Ciao! Come posso aiutarti?')])]
         page = str(answers_view(entries))
         self.assertIn('ciao ciao ciao', page)
         self.assertIn('Come posso aiutarti?', page)
         self.assertIn('confronto con il passo 100', page)
+        self.assertIn('17.5 secondi per generare le risposte', page)
 
 
 class ContractTest(unittest.TestCase):
@@ -469,7 +470,7 @@ class StructureProgressTest(unittest.TestCase):
     @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_tabular_live_weights_keep_their_measurement_time_and_score_label(self):
         from acan.lm.tabular_trainer import _update_view_report
-        from acan.vis.long_training import footprint_view, queue_table
+        from acan.vis.long_training import footprint_view, guide, queue_table
         shape = dict(dim=128, predictor_columns=887, table_columns=1015, bank_slots=16,
                      horizon_names=['lag_0..3', 'ema_64', 'banca_concetti(16)'], pure_concepts=True)
         measured = [dict(name='bank', leaves=64, alpha=.25, conditional=False),
@@ -477,7 +478,7 @@ class StructureProgressTest(unittest.TestCase):
         _update_view_report(shape, measured, 1000)
         _update_view_report(shape, [dict(v, leaves=70, alpha=None, conditional=False) for v in measured], 1200)
         self.assertEqual(shape['perspectives'][0]['leaves'], 70)
-        cfg = dict(total_steps=20, series=dict(order=0, label='Testo'))
+        cfg = dict(total_steps=20, series=dict(id='q1', variant='queue', order=0, label='Testo'))
         progress = dict(network=shape, step=0, reading=dict(vocabulary=32000), concepts_per_level=[4, 17],
                         tabular_next=True, validation_nll=6.1, live_calibration_nll=6.1, trace_kind='calibration',
                         network_trace=[[0., 10.37], [1., 6.4], [2., 6.1]], calibration_rows=1200,
@@ -491,6 +492,10 @@ class StructureProgressTest(unittest.TestCase):
         for wrong in ('banca_concetti', 'lag_0', 'Concetti attivi', 'testo mai visto', 'Dimensione checkpoint'):
             self.assertNotIn(wrong, page)
         self.assertIn('6.100 · calibrazione', str(queue_table([job])))
+        self.assertIn('200.000 righe', page)
+        message = str(guide(dict(jobs=[job]), []))
+        self.assertNotIn('passo 0', message)
+        self.assertIn('La lettura riprenderà', message)
         job.update(status='completed', checkpoint='step-20')
         progress.update(validation_nll=6.3, step=20)
         progress.pop('structure')

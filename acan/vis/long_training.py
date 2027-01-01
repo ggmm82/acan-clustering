@@ -169,7 +169,8 @@ def answers_view(entries, job=None):
     first, last = entries[0], entries[-1]
     def when(entry, lead=''):
         return f"righe {entry['rows']:,}" if entry.get('rows') else f"{lead}passo {entry.get('step', 0):,}"
-    header = (f"Ultima prova a {when(last)}"
+    header = (f"Ultima prova · {when(last)}"
+              + (f" · {last['seconds']:.1f} secondi per generare le risposte" if last.get('seconds') is not None else '')
               + ('' if last.get('validation_nll') is None else f" · NLL del modello {last['validation_nll']:.3f}")
               + (f" · confronto con {when(first, 'il ')}" if len(entries) > 1 else ''))
     rows = []
@@ -373,7 +374,8 @@ def answer_walk_view(data, walk):
     tokens = [dbc.Button(_word(words, step['position']), id={'type': 'lm-walk-go', 'index': f"token:{step['position']}"},
                          size='sm', className='me-1 mb-1', color='primary',
                          outline=current != f"token:{step['position']}") for step in path['steps']]
-    body = [html.Div([html.B(f"Domanda: {data['questions'][index]}"), html.Span(f" · salvataggio del passo {data['step']:,}", className='text-muted'),
+    source = f"passo {data['step']:,}" if data.get('step') else 'prova durante la lettura'
+    body = [html.Div([html.B(f"Domanda · {data['questions'][index]}"), html.Span(' · ' + source, className='text-muted'),
                       dbc.Button('Chiudi', id={'type': 'lm-walk-go', 'index': 'close'}, size='sm', color='link', className='ms-2')]),
             html.Div('Risposta, token per token: clicca un token per vedere da dove viene.', className='small text-muted mt-1'),
             html.Div(tokens, className='mb-2')]
@@ -689,17 +691,23 @@ def _tabular_summary(progress, config, checkpoint_bytes=None, status=None):
                    if c_levels else 'Il grafo si sta formando')
     bar = dbc.Progress(value=share, className='mb-2', style={'height': '8px'}) if (
         ready and status not in ('paused', 'interrupted', 'failed') and (structure or not provisional_nll)) else None
+    cadence = None
+    if provisional_nll and phase_live == 'learn':
+        cadence = html.P("La NLL si aggiorna a intervalli di circa 200.000 righe. Durante le verifiche e le risposte "
+                         "di prova il contatore può restare fermo. La validazione arriva alla fine.",
+                         className='small text-muted mb-1')
     return html.Div([bar, dbc.Row([
         _tile('Avanzamento della fase', adv_val, adv_note),
         _tile('Tempo che manca', 'finito' if status == 'completed' else when(remaining),
               'Stima alla velocità attuale. Le prove possono rallentare la lettura.'),
-        _tile('Velocità', f'{live_speed:,.0f} token/s' if live_speed else '—', 'Media della fase di lettura'),
+        _tile('Velocità media', f'{live_speed:,.0f} token/s' if live_speed else '—',
+              'Include il tempo per valutare il grafo e generare le risposte.'),
         _tile('NLL · ' + label.lower(), '—' if shown_nll is None else f'{shown_nll:.3f}', note),
         _tile('Perplessità', '—' if perplexity is None else f'{perplexity:,.0f}',
               'Incertezza sul prossimo token. Scende insieme alla NLL.'),
         _tile('Concetti del grafo principale', f'{sum(c_levels):,}' if c_levels else '—',
               levels_note),
-    ], className='mx-0 gx-2')])
+    ], className='mx-0 gx-2'), cadence])
 
 
 FIT_PHASES = ('levels', 'learn', 'head')
@@ -1527,6 +1535,11 @@ def guide(state, builds):
         progress = job['progress'] or {}
         if job['status'] in ('queued', 'preparing') or not reading(progress):
             now = f"La coda sta preparando i token del testo {order} di {len(items)} ({job['config']['series'].get('label', '')}): poi comincia a imparare da sola."
+        elif provisional(progress, job['status']):
+            phase = (progress.get('structure') or {}).get('label')
+            now = f"Testo {order} di {len(items)} · {progress.get('tokens_trained', 0):,} token letti."
+            if phase == 'risposte di prova':
+                now += " Il modello sta scrivendo le risposte di prova. La lettura riprenderà da sola."
         else:
             now = f"La coda sta imparando il testo {order} di {len(items)}: passo {progress.get('step', 0):,} di {job['config']['total_steps']:,}."
         learned = [item for item in items if item['status'] == 'completed']
@@ -1540,6 +1553,8 @@ def guide(state, builds):
         job = max(waiting, key=lambda job: job.get('updated') or 0)
         label = (job['config'].get('series') or {}).get('label') or job['config'].get('name', '')
         where = f"passo {(job['progress'] or {}).get('step', 0):,} di {job['config'].get('total_steps') or 0:,}"
+        if provisional(job['progress'] or {}, job['status']):
+            where = f"{job['progress'].get('tokens_trained', 0):,} token letti"
         return [html.B('Adesso: '), f"la coda «{label}» (#{job['id'][:4]}, {where}) è in pausa. Per continuare "
                 "sceglila e premi «Riprendi» al passo 3."]
     if paused:
