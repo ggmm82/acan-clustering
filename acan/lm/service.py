@@ -49,7 +49,7 @@ def resume_after_restart(store):
 
 
 def _ensure_concept_graph(store, job):
-    """ACAN 14.1 unified tabular jobs write their concept graph directly during training."""
+    """ACAN 15 unified tabular jobs write their concept graph directly during training."""
     return job
 
 

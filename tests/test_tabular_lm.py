@@ -72,11 +72,15 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(len(with_prompt), 15)
 
     def test_calibrated_weights_survive_export_and_invalid_weights_are_rejected(self):
-        model = self.fitted()
+        # Random outcomes can legitimately reject the conditional during calibration.
+        from test_multiconcept import context_documents
+        train, calibration, probe = context_documents()
+        model = TabularNextTokenModel(16, seed=7, max_concepts=16).fit(
+            train, calibration_sequences=calibration)
         conditional = model.model.observed_targets['y']['conditional']
         conditional['powers'] = (.85, 1.15)
         conditional.pop('innovation', None)
-        doc = self.corpus(np.random.default_rng(42), docs=1)[0]
+        doc = np.tile(probe, 3)
         expected = model.logp(doc)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'model.safetensors'

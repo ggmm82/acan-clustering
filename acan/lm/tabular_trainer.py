@@ -23,7 +23,7 @@ import numpy as np
 from . import checkpoints
 from .retention import protect, retain_with_milestones
 from .store import atomic_json, digest_file, sync_directory
-from .tabular_lm import TabularNextTokenModel, load_fit_state, save_fit_state, train_tabular_next_token
+from .tabular_lm import TabularNextTokenModel, TrainingPaused, load_fit_state, save_fit_state, train_tabular_next_token
 
 
 def _cap_trace(trace, limit=512):
@@ -148,10 +148,6 @@ def _clean_saved_trace(trace, step_tokens, max_step=None):
     return cleaned
 
 
-class _Paused(Exception):
-    """The corpus fit stops at a chunk boundary: the state of the last pass is kept."""
-
-
 def _training_pieces(train, total, eos, seed, max_context, steps, legacy=False):
     """Yield the original bundle ranges once, in shuffled order, on each pass."""
     from .concept_trainer import corpus_bundles, piece_from_bundles
@@ -168,6 +164,25 @@ def _training_pieces(train, total, eos, seed, max_context, steps, legacy=False):
     return pieces
 
 
+def _training_rows(total, passes, config):
+    rows = max(1, math.ceil(total * (passes or 1.)))
+    return min(rows, int(config.get('tabular_max_rows') or rows))
+
+
+def _bounded_documents(pieces, eos, max_context, limit):
+    """Count prediction rows, including a partial final document with its input token."""
+    for piece in pieces:
+        for doc in _split_documents(piece, eos, max_context):
+            if limit <= 0:
+                return
+            if len(doc) > 1:
+                part = doc[:limit + 1]
+                yield part
+                limit -= len(part) - 1
+                if limit == 0:
+                    return
+
+
 def _fit_whole_corpus(store, identifier, config, directory, identity, train, total, blocks,
                       eos, max_context, vocab_size, calibration, evaluation, state, steps, tokenizer, kinds,
                       pause_requested, budget=None, warm_model=None, passes=1.0):
@@ -176,14 +191,14 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
     The text table is learned as the tabular model learns a table: incremental scale & predictive
     subspace warmup, initial hierarchy on the prefix, then exact additive sums over every row as
     the corpus is read, with online morphogenetic splits and redundancy merges judged on held-out
-    rows. The state saved after each phase lets the next run go on from there, and a completed v9
+    rows. The state saved after each phase lets the next run go on from there, and a completed tabular
     checkpoint can warm-start the next corpus in a multi-corpus queue additively.
     """
     from .concept_trainer import calibration_pieces, record_answers
 
     passes = float(passes) if float(passes or 0.0) > 0.0 else 1.0
     n_passes = max(1, int(math.ceil(passes)))
-    total_target = max(1, int(round(float(total) * passes))) if passes > 1.0 else int(total)
+    total_target = _training_rows(total, passes, config)
 
     fit_path = Path(directory) / 'fit_state.pkl'
     resume = load_fit_state(fit_path) if fit_path.is_file() else None
@@ -200,8 +215,6 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             cleaned = _clean_saved_trace(state.get('network_trace'), max(int(total_target // max(steps, 1)), 1), max_step=max_at)
             if cleaned:
                 state['network_trace'] = cleaned
-    cfg_limit = int(config.get('tabular_max_rows') or 0) or None
-    limit = min(cfg_limit, total_target) if (cfg_limit and passes > 1.0) else (total_target if passes > 1.0 else cfg_limit)
     legacy = bool(resume and resume.get('codec') != 'profiles')
     base_seed = int(config.get('seed', 42))
     first_pieces = _training_pieces(train, total, eos, base_seed, max_context, steps, legacy)
@@ -209,36 +222,26 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
         calibration = calibration_pieces(blocks, config['validation_batches']) or calibration
     profile_rows = 0
 
+    def documents():
+        nonlocal profile_rows
+        remaining = total_target
+        for pass_idx in range(n_passes):
+            pieces = (first_pieces if pass_idx == 0 else
+                      _training_pieces(train, total, eos, base_seed + pass_idx * 1009, max_context, steps, legacy))
+            for doc in _bounded_documents(pieces(), eos, max_context, remaining):
+                remaining -= len(doc) - 1
+                profile_rows = total_target - remaining
+                yield doc
+            if remaining == 0:
+                return
+
     def single_pass_documents():
         nonlocal profile_rows
-        rows = 0
-        for piece in first_pieces():
-            for doc in _split_documents(np.asarray(piece, np.int32), eos, max_context):
-                if len(doc) < 2:
-                    continue
-                if cfg_limit and rows + len(doc) - 1 > cfg_limit:
-                    return
-                rows += len(doc) - 1
-                profile_rows = rows
-                yield doc
+        profile_rows = 0
+        for doc in _bounded_documents(first_pieces(), eos, max_context, min(total_target, total)):
+            profile_rows += len(doc) - 1
+            yield doc
 
-    def documents():
-        # Bootstrap reads a prefix while the training iterator is suspended.
-        # Its position must never change the outer iterator's row budget.
-        nonlocal profile_rows
-        rows = 0
-        for pass_idx in range(n_passes):
-            pass_pieces = (first_pieces if pass_idx == 0
-                           else _training_pieces(train, total, eos, base_seed + pass_idx * 1009, max_context, steps, legacy))
-            for piece in pass_pieces():
-                for doc in _split_documents(np.asarray(piece, np.int32), eos, max_context):
-                    if len(doc) < 2:
-                        continue
-                    if limit and rows + len(doc) - 1 > limit:
-                        return
-                    rows += len(doc) - 1
-                    profile_rows = rows
-                    yield doc
     started = time.perf_counter()
     phase_clock = {'phase': None, 'started': started, 'rows': 0}
     names = {'profiles': 'profili dei simboli', 'scale': 'scala', 'levels': 'strati del grafo', 'learn': 'lettura e statistiche',
@@ -258,11 +261,11 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
         if phase == 'profiles':
             # The codec sees a leading EOS too. Report original token rows.
             rows = profile_rows
-            if time.perf_counter() - phase_clock.get('profile_report', 0.) < 1. and rows < total:
+            if time.perf_counter() - phase_clock.get('profile_report', 0.) < 1. and rows < min(total, total_target):
                 return
             phase_clock['profile_report'] = time.perf_counter()
         if not piece and phase in ('profiles', 'scale', 'learn'):
-            piece = int(total if phase == 'profiles' else (total_target or 0))
+            piece = min(total, total_target) if phase == 'profiles' else total_target
         now = time.perf_counter()
         if phase != phase_clock['phase']:
             phase_clock['phase'] = phase
@@ -273,11 +276,14 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
         phase_rows = max(rows - phase_clock['rows'], 0)
         speed = (phase_rows / phase_elapsed) if phase_rows > 0 else (
             (rows / elapsed) if rows > 0 else state.get('tokens_per_second'))
-        if any(key in event for key in ('columns', 'dim', 'horizons')):
+        if any(key in event for key in ('columns', 'dim', 'horizons', 'perspectives')):
             network = dict(state.get('network') or {})
             network.update(table_columns=int(event.get('columns') or network.get('table_columns') or 0),
                            dim=int(event.get('dim') or network.get('dim') or 0),
                            horizon_names=list(event.get('horizons') or network.get('horizon_names') or []))
+            for field in ('predictor_columns', 'bank_slots', 'perspectives', 'pure_concepts'):
+                if field in event:
+                    network[field] = event[field]
             state['network'] = network
         levels = event.get('levels')
         if levels:
@@ -341,16 +347,14 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             state['tokens_trained'] = max(int(state.get('tokens_trained') or 0), rows)
         store.update(identifier, progress=state)
         if pause_requested():
-            raise _Paused()
+            raise TrainingPaused()
 
     def checkpoint(phase, snapshot):
         if phase in ('scale', 'learn'):
             save_fit_state(fit_path, snapshot)
         state['fit_phases'] = phase
 
-    base_cp = max(int(config.get('tabular_step_rows') or 200_000) * 5, 500_000)
-    checkpoint_rows = (min(5_000_000, max(base_cp, total_target // 40)) if total_target > 40_000_000
-                       else min(2_000_000, base_cp))
+    checkpoint_rows = max(1, math.ceil(total_target / steps)) * max(1, int(config.get('save_steps') or 1))
     raw_mc = config.get('tabular_max_concepts', config.get('concept_max_concepts', 0))
     max_concepts = 0 if raw_mc in (None, '') else int(raw_mc)
     try:
@@ -365,12 +369,12 @@ def _fit_whole_corpus(store, identifier, config, directory, identity, train, tot
             covariance=bool(config.get('tabular_covariance', False)),
             refine_rows=int(config.get('tabular_refine_rows', 20_000) or 20_000),
             progress=report, calibration_sequences=calibration,
-            space_sequences=(single_pass_documents if n_passes > 1 else None),
+            space_sequences=single_pass_documents,
             resume=resume, checkpoint=checkpoint,
             checkpoint_rows=checkpoint_rows,
             decode=tokenizer.decode, answers=answers if config.get('chat_probes') else None,
         )
-    except _Paused:
+    except TrainingPaused:
         state.pop('structure', None)
         store.update(identifier, status='paused', progress=state, error=None)
         return None, state
@@ -427,7 +431,7 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
     total = min(total, budget_tokens)
     raw_passes = float(config.get('passes') or 0.0)
     passes = raw_passes if raw_passes > 0.0 else 1.0
-    total_target = max(1, int(round(float(total) * passes))) if passes > 1.0 else int(total)
+    total_target = _training_rows(total, passes, config)
     step_tokens = min(int(piece), int(config.get('tabular_step_rows') or 200_000))
     step_tokens = max(1, step_tokens)
     steps = max(1, math.ceil(total_target / step_tokens))
@@ -452,10 +456,11 @@ def run_tabular_training(store, identifier, job, config, directory, tokenizer, b
         model, start = None, 0
         if config.get('warm_start') and not fit_state_exists:
             src_cp = previous_checkpoint(store, job)
-            if src_cp is not None and (Path(src_cp) / 'model.pkl').is_file():
-                loaded_warm, _ = load_tabular_checkpoint(src_cp)
-                if getattr(loaded_warm, 'vocabulary', 0) == vocab_size and getattr(loaded_warm, 'eos', 0) == eos:
-                    warm_model = loaded_warm
+            if src_cp is None or not (Path(src_cp) / 'model.pkl').is_file():
+                raise ValueError('Checkpoint precedente mancante. Impossibile proseguire la coda.')
+            warm_model, _ = load_tabular_checkpoint(src_cp)
+            if warm_model.vocabulary != vocab_size or warm_model.eos != eos:
+                raise ValueError('Vocabolario incompatibile con il checkpoint precedente della coda.')
 
         init_nll = (_measure_nll(warm_model, evaluation, kinds=kinds) if warm_model is not None and evaluation
                     else float(math.log(max(vocab_size, 2))))
@@ -552,19 +557,20 @@ def generate_tabular(store, job, request, directory):
     seed = int(request.get('seed', 0) or 0)
 
     started = time.perf_counter()
+    evidence = []
     produced = model.generate(
         ids,
         int(request['max_new_tokens']),
         stop=tokenizer_stop,
         temperature=temperature,
-        seed=seed,
+        seed=seed, top_p=float(request.get('top_p') or 1.0), evidence=evidence,
     )
     elapsed = time.perf_counter() - started
     size = int(os.path.getsize(Path(directory) / 'model.pkl'))
     explanations = []
     if produced and hasattr(model, 'explain'):
         try:
-            walk = model.explain(ids, produced, tokenizer.decode)
+            walk = model.explain(ids, produced[:16], tokenizer.decode, evidence=evidence[:16])
             if walk and walk.get('steps'):
                 explanations = walk['steps'][:16]
         except Exception:
