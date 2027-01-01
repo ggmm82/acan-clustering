@@ -247,6 +247,24 @@ b,?,no
         self.assertIn('checkpoint passo 7', text)
         self.assertIn('token elaborati', text)
 
+    def test_active_calibration_does_not_claim_a_validation_or_a_checkpoint(self):
+        from acan.vis.generative import project_label
+        job = dict(id='job', progress=dict(step=0, tokens_trained=1200, baseline_nll=10.37,
+                   validation_nll=6.1, live_calibration_nll=6.1, trace_kind='calibration',
+                   network_trace=[[0., 10.37], [1., 6.4], [2., 6.1]]),
+                   history=[dict(step=0, validation_nll=10.37)], snapshots=[], status='running',
+                   config=dict(total_steps=225, architecture='tabular-next'), checkpoint=None, error=None)
+        result = self.invoke('..lm-progress.children', [('lm-state', 'data', {'jobs': [job]}),
+                             ('lm-job', 'value', 'job'), ('lm-history-mode', 'value', 'overview'),
+                             ('lm-history-start', 'value', 0)], [('lm-checkpoint', 'value', None),
+                             ('lm-workspace', 'data', 'a'*64), ('lm-chart-view', 'data', {})])
+        chart = {t['name']: t['y'] for t in result['lm-loss']['figure']['data']}
+        self.assertEqual(chart['Calibrazione durante la crescita'], [6.4, 6.1])
+        self.assertEqual(chart['Concetti · validazione'], [])
+        self.assertIn('NLL · calibrazione', str(result['lm-progress']))
+        self.assertNotIn('passo 0', project_label(job, [job]))
+        self.assertIn('1,200 token letti', project_label(job, [job]))
+
     def test_project_names_stay_distinct(self):
         from acan.vis.generative import project_label, unique_name
         base = dict(corpus_id='dante', total_steps=1000, protocol='controlled-v1', architecture='concepts')
