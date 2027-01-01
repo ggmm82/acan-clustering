@@ -330,7 +330,7 @@ La gerarchia principale va dal generale al particolare. Il grafo conserva le quo
 
 Il prompt usa il tokenizzatore e le coordinate del checkpoint. Il cursore lo legge a blocchi, conserva solo lo stato necessario a costruire la prossima riga e passa la riga al grafo. La distribuzione risultante assegna una probabilità a ogni voce del vocabolario. Dopo la scelta del token il cursore avanza di una posizione. La generazione termina al marcatore di arresto o al limite richiesto.
 
-Nella scheda **Generativo** il grafo mostra un campione dei collegamenti appresi. I gruppi lessicali appartengono alla codifica e si consultano separatamente. Aprendo una risposta si possono selezionare i token e confrontare le appartenenze principali, le viste attive e la probabilità del token. Le parole mostrate accanto ai concetti sono esempi statistici. Una forte appartenenza non quantifica da sola l’effetto di rimuovere una parola.
+Nella scheda Generativo il grafo mostra un campione dei collegamenti appresi. I gruppi lessicali appartengono alla codifica e si consultano separatamente. Aprendo una risposta si possono selezionare i token e confrontare le appartenenze principali, le viste attive e la probabilità del token. Le parole mostrate accanto ai concetti sono esempi statistici. Una forte appartenenza non quantifica da sola l’effetto di rimuovere una parola.
 
 ### 5 · Costo e limiti
 
