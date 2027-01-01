@@ -1,4 +1,4 @@
-"""The options of a queue for the unified ACAN 14.1 tabular next-token model."""
+"""The options of a queue for the unified ACAN 15 tabular next-token model."""
 
 PIECE_BYTES_PER_TOKEN = 4096
 
@@ -39,7 +39,7 @@ def validate_options(options, legacy=False):
     extra = {key: options.get(key, value) for key, value in EXTRA.items()}
     architecture = extra['architecture']
     if architecture != 'tabular-next' or extra['routing_profile'] != 'concept-pairs-v1':
-        raise ValueError('ACAN 14.1 usa esclusivamente il modello tabellare unificato («tabular-next», '
+        raise ValueError('ACAN 15 usa esclusivamente il modello tabellare unificato («tabular-next», '
                          'profilo concept-pairs-v1): i modelli precedenti non fanno più parte del prodotto.')
     if extra['protocol'] != 'controlled-v1':
         raise ValueError('Protocollo di training non supportato.')

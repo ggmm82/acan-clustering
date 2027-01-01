@@ -310,9 +310,19 @@ def _build_group_spec(x_std, y_emb, cols, *, name, r_view, k_leaf, seed, unsup_f
     wp_c, eig_c = _hybrid_subspace(x_m, y_emb, r_view, unsup_frac=unsup_frac)
     if wp_c is None or eig_c <= 1e-10:
         return None
-    zm_c = x_m @ wp_c
+    # Whitening near-null columns amplifies float32 roundoff differently
+    # in GEMV (cursor) and GEMM (batch). Discard unresolved variance before
+    # fitting the tree and use the same projection at inference.
+    wp_c = np.ascontiguousarray(wp_c)
+    zm_c = (x_m.astype(np.float64) @ wp_c).astype(np.float32)
+    sd = zm_c.std(axis=0, dtype=np.float64)
+    keep = sd > np.sqrt(np.finfo(np.float32).eps) * max(1., sd.max(initial=0.))
+    if not np.any(keep):
+        return None
+    wp_c = np.ascontiguousarray(wp_c[:, keep])
+    zm_c = zm_c[:, keep]
     z_mu = zm_c.mean(axis=0, dtype=np.float64).astype(np.float32)
-    z_sd = np.maximum(zm_c.std(axis=0, dtype=np.float64).astype(np.float32), np.float32(1e-6))
+    z_sd = sd[keep].astype(np.float32)
     zm_w = (zm_c - z_mu) / z_sd
     tree = _nested_tree(zm_w, k_leaf=k_leaf, seed=seed)
     return dict(
@@ -442,6 +452,9 @@ def _project_rows(spec, x_std):
     """Project standardized rows x_std (N, D) into whitened perspective coordinates (N, r)."""
     x32 = np.asarray(x_std, dtype=np.float32)
     cols = spec['cols']
+    if spec.get('name'):
+        z = (np.ascontiguousarray(x32[:, cols], dtype=np.float64) @ spec['W']).astype(np.float32)
+        return (z - spec['mean']) / spec['std']
     if len(x32) == 1:
         z = x32[0, cols] @ spec['W']
         return ((z - spec['mean']) / spec['std'])[None, :]
@@ -459,31 +472,33 @@ def _project_rows(spec, x_std):
     return z
 
 
+def _leaf_scores(spec, z):
+    """Same nearest-concept decision for one row or a batch, even near ties."""
+    centers = spec['centroids']
+    if spec.get('name'):
+        # Products of two float32 entries are exact in float64. Round once
+        # after subtracting the norm, irrespective of BLAS batch layout.
+        score = z.astype(np.float64) @ centers.T
+        score -= spec['c_norm']
+        return score.astype(np.float32)
+    return z @ centers.T - spec['c_norm']
+
+
 def route_argmax(spec, x_std):
-    """Exact tiled float32 argmax leaf assignment for streaming accumulation."""
-    z = _project_rows(spec, x_std)
-    centroids = spec['centroids']
-    c_norm = spec['c_norm']
-    n = len(z)
-    out = np.empty(n, dtype=np.int32)
-    tile = 4096
-    for s0 in range(0, n, tile):
-        s1 = min(s0 + tile, n)
-        out[s0:s1] = (z[s0:s1] @ centroids.T - c_norm[None, :]).argmax(axis=1)
-    return out
+    """Route without updating the streaming moments."""
+    return route_argmax_and_update(spec, x_std)
 
 
 def route_argmax_and_update(spec, x_std, state=None):
-    """Exact tiled argmax leaf assignment while updating lightweight additive leaf moments."""
+    """Tiled argmax leaf assignment with optional additive leaf moments."""
     z = _project_rows(spec, x_std)
     centroids = spec['centroids']
-    c_norm = spec['c_norm']
     n = len(z)
     out = np.empty(n, dtype=np.int32)
-    tile = 4096
-    for s0 in range(0, n, tile):
-        s1 = min(s0 + tile, n)
-        out[s0:s1] = (z[s0:s1] @ centroids.T - c_norm[None, :]).argmax(axis=1)
+    tile = 2048
+    for start in range(0, n, tile):
+        section = slice(start, start + tile)
+        out[section] = _leaf_scores(spec, z[section]).argmax(axis=1)
     if state is not None and n > 0:
         k_leaf, r = centroids.shape
         if 'leaf_mass' not in state or len(state['leaf_mass']) != k_leaf:
@@ -504,10 +519,9 @@ def route_topk(spec, x_std, temp=0.35, top_k=8):
     """Soft top-k leaf routing returning (indices (N, k), weights (N, k)) in float32."""
     z = _project_rows(spec, x_std)
     centroids = spec['centroids']
-    c_norm = spec['c_norm']
     n, k_all = len(z), len(centroids)
     k = min(int(top_k), k_all)
-    sc = (z @ centroids.T - c_norm[None, :]) * np.float32(temp)
+    sc = _leaf_scores(spec, z) * np.float32(temp)
     if k >= k_all:
         idx = np.broadcast_to(np.arange(k_all, dtype=np.int32), (n, k_all)).copy()
         top_sc = sc

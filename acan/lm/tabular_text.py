@@ -1,4 +1,4 @@
-"""ACAN 14.1 causal text-to-table codec: dual-role association space and multi-scale causal rows.
+"""ACAN 15 causal text-to-table codec: dual-role association space and multi-scale causal rows.
 
 Converts any token sequence ``(w_0, ..., w_{T-1})`` of arbitrary length into a pure numeric causal
 table with one row per position ``t``:
@@ -334,6 +334,13 @@ class MultiViewTabularEncoder:
     every row. ``features_document`` and ``step`` agree causally at every position.
     """
 
+    # Defaults for paused jobs serialized before the additional columns existed.
+    bank = relation_keys = None
+    salient_horizons = ()
+    salience_thr = 0.
+    include_slot_products = False
+    slot_prod_width = 0
+
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, far_embeddings=None,
                  salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None,
                  bank=None, relation_keys=None, salient_horizons=(), salience_thr=0.0,
@@ -596,10 +603,11 @@ class MultiViewTabularEncoder:
         return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views,
                     global_x=global_x, extra_x=extra_x)
 
-    def blocks(self, ids, size=8192):
+    def blocks(self, ids, size=8192, *, state=None):
         """Yield (start, views) with bounded workspace. Only EOS resets the prefix."""
         ids = np.asarray(ids, np.int64).reshape(-1)
-        state = self.initial_state()
+        if state is None:
+            state = self.initial_state()
         for start in range(0, len(ids), size):
             block = ids[start:start + size]
             if block.min() < 0 or block.max() >= self.vocabulary:
@@ -611,7 +619,7 @@ class MultiViewTabularEncoder:
             offset = 0
             for stop in cuts:
                 yield start + offset, self._segment_views(block[offset:stop], state)
-                state = self.initial_state()
+                state.update(self.initial_state())
                 offset = stop
             if offset < len(block):
                 yield start + offset, self._segment_views(block[offset:], state)

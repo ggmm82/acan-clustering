@@ -88,6 +88,10 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
             loaded, saved_state = load_tabular_checkpoint(saved)
             self.assertIsInstance(loaded, TabularNextTokenModel)
             self.assertEqual(saved_state['step'], progress['step'])
+            self.assertTrue(progress['network']['pure_concepts'])
+            self.assertEqual(progress['network']['perspectives'], loaded.describe()['perspectives'])
+            self.assertEqual(progress['network']['bank_slots'], loaded.describe()['bank_slots'])
+            self.assertIsNone(loaded._active_disc_head())
 
             answers = [json.loads(line) for line in (store.directory('jobs', job['id']) / 'answers.jsonl').read_text().splitlines()]
             self.assertTrue(answers and answers[-1]['answers'][0]['question'] == 'Ciao!')
@@ -109,6 +113,7 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
                     self.assertIn('generate.py', names)
                     self.assertIn('acan/core/concepts.py', names)
                     self.assertIn('acan/core/discriminative.py', names)
+                    self.assertIn('acan/core/composition.py', names)
                     card = archive.read('README.md').decode('utf-8')
                     self.assertIn('pipeline_tag: text-generation', card)
                     self.assertIn('library_name: acan-tabular', card)
@@ -116,7 +121,10 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
                     cfg_exp = json.loads(archive.read('config.json').decode('utf-8'))
                     self.assertEqual(cfg_exp['model_type'], 'acan-tabular')
                     self.assertEqual(cfg_exp['weights_file'], 'model.safetensors')
-                    self.assertEqual(cfg_exp['acan_version'], '14.1.0')
+                    self.assertEqual(cfg_exp['acan_version'], '15.0.0')
+                    self.assertTrue(cfg_exp['checkpoint_format'].endswith('/v10'))
+                    self.assertTrue(cfg_exp['pure_concepts'])
+                    self.assertNotIn('Concept-FiLM', card)
 
 
 if __name__ == '__main__':

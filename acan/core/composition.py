@@ -95,7 +95,7 @@ class ConceptBank:
             'enc.bank.slot_of': np.ascontiguousarray(self.slot_of, np.int32),
             'enc.bank.offsets': np.ascontiguousarray(self.offsets, np.int32),
             'enc.bank.codes': np.ascontiguousarray(self.codes, np.float32),
-            'enc.bank.alpha': np.asarray([self.alpha], np.float32),
+            'enc.bank.alpha': np.asarray([self.alpha], np.float64),
         }
 
     @classmethod

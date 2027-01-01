@@ -451,12 +451,36 @@ class StructureProgressTest(unittest.TestCase):
                     checkpoints=None, token_bytes=1024, corpus_bytes=2048,
                     disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
         fp_html = str(footprint_view(item))
-        self.assertIn('ACAN 14.1', fp_html)
+        self.assertIn('ConceptModel · lettura precedente', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
         self.assertIn('23 concetti (livello 3)', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
         self.assertNotIn('predecessori discreti', fp_html)
+        progress['network'].update(pure_concepts=True, disc_concepts=0, bank_slots=3,
+                                   perspectives=[dict(name='local', leaves=10, alpha=.25, conditional=True)])
+        progress['structure']['disc_concepts'] = 0
+        updated = str(footprint_view(item))
+        self.assertIn('lettura multi-concetto', updated)
+        self.assertIn('Gruppi lessicali', updated)
+        self.assertIn('contesto locale · 10 foglie · α = 0.25 · condizionamento', updated)
+        self.assertNotIn('Modulazione', updated)
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_multi_concept_answer_uses_actual_layer_ids_and_memberships(self):
+        from acan.vis.long_training import answer_walk_view
+        step = dict(position=1, logp=-.5, active_slots=[dict(slot=1, word='cane')],
+                    perspectives=[dict(name='local', concept=10, alpha=.3, membership=.82)],
+                    levels=[dict(level=4, effect=.4, says=[('abbaia', .61)],
+                                 lit=[dict(id='L4_C3', membership=.73), dict(id='L4_C8', membership=.27)])])
+        path = dict(words=['cane', 'abbaia'], steps=[step], concept_reading=True)
+        data = dict(paths=[path], questions=['cane'], step=5)
+        body, figure, detail = answer_walk_view(data, dict(trail=['token:1']))
+        self.assertIn('G1 «cane»', str(body))
+        self.assertIn('contesto locale', str(body))
+        self.assertEqual(list(figure.data[0].x), [.73, .27])
+        self.assertIn('L4_C8', str(detail))
+        self.assertNotIn('memoria del documento', str(body))
 
     def test_cap_trace_preserves_full_long_training_horizon(self):
         from acan.lm.tabular_trainer import _cap_trace
