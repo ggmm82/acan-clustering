@@ -1,11 +1,13 @@
-"""ACAN 14.1 unified tabular next-token model: text is only a causal table for ``ConceptModel``.
+"""ACAN 15.0 pure-concept unified tabular next-token model: text is only a causal table for ``ConceptModel``.
 
-There is one algorithm only. A document becomes a pure numeric causal table via
-:class:`CausalTabularTextEncoder` (dual-role deviance embeddings, local lags,
-concept coordinates, salience-gated temporal traces, and unbounded whole-prefix mean); the tabular :class:`ConceptModel`
-learns its multi-layer concept hierarchy, online morphogenetic splits, hierarchical categorical head,
-closed-form within-concept conditional operator, orthogonal perspectives, and discriminative Concept-FiLM operator
-with the exact same engine used on relational tabular datasets. No n-gram table, no discrete identity hashes, no episodic copy cache, no second model.
+There is one algorithm only and ZERO neural network in training or generation. A document becomes
+a pure numeric causal table via :class:`CausalTabularTextEncoder` (dual-role deviance embeddings,
+local predecessor lags, CP concept coordinates, salience-gated temporal traces, salient-only
+frozen content traces, autonomous orthogonal ``ConceptBank`` slots, algebraic role binding, and
+unbounded whole-prefix mean); the tabular :class:`ConceptModel` learns its multi-layer concept
+hierarchy, online morphogenetic splits, orthogonal multi-perspective concept trees, exact sparse
+CSR hierarchical counts, and closed-form empirical-Bayes intra-concept conditionals with the exact
+same engine used on relational tabular datasets.
 """
 import gc
 import json
@@ -14,7 +16,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from acan.core import discriminative, innovation, perspectives
+from acan.core import composition, discriminative, innovation, perspectives
 from acan.core.concepts import ConceptModel, Encoder
 from .tabular_text import (
     CausalTabularTextEncoder,
@@ -30,9 +32,10 @@ CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
 CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
 PERSPECTIVE_FORMAT = 'acan-unified-tabular-concept-model/v8'
 DISCRIMINATIVE_FORMAT = 'acan-unified-tabular-concept-model/v9'
+PURE_CONCEPT_FORMAT = 'acan-unified-tabular-concept-model/v10'
 
 
-def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
+def _draw_token(probabilities, temperature=0.0, seed=0, rng=None, top_p=1.0):
     probs = np.asarray(probabilities, dtype=np.float64).reshape(-1)
     probs = np.maximum(probs, 0.0)
     total = float(probs.sum())
@@ -48,6 +51,17 @@ def _draw_token(probabilities, temperature=0.0, seed=0, rng=None):
         log_p -= log_p.max()
         probs = np.exp(log_p)
         probs /= probs.sum()
+    p_cut = float(top_p if top_p is not None else 1.0)
+    if 0.0 < p_cut < 1.0 and len(probs) > 1:
+        order = np.argsort(probs)[::-1]
+        csum = np.cumsum(probs[order])
+        keep_n = int(np.searchsorted(csum, p_cut, side='left')) + 1
+        keep_n = max(1, min(keep_n, len(probs)))
+        keep_idx = order[:keep_n]
+        sub_p = probs[keep_idx]
+        sub_p = sub_p / max(float(sub_p.sum()), 1e-300)
+        gen = np.random.default_rng(int(seed)) if rng is None else rng
+        return int(keep_idx[int(gen.choice(len(keep_idx), p=sub_p))])
     gen = np.random.default_rng(int(seed)) if rng is None else rng
     return int(gen.choice(len(probs), p=probs))
 
@@ -93,9 +107,10 @@ class _CausalTableCursor:
 
 
 class TabularNextTokenModel:
-    """Unified ACAN 14.1 model: the tabular ``ConceptModel`` applied directly to the causal table of text."""
+    """Unified ACAN 15.0 pure-concept model: ``ConceptModel`` applied directly to the causal table of text."""
 
     EMA_HORIZONS = (8, 64, 512)
+    SALIENT_HORIZONS = (4, 16)
     REVIEW_ROWS = 200_000                 # rows between online morphogenetic split / merge reviews
     HEAD_ROWS = 200_000                   # rows between live readings when fitting an external head
     ANSWERS_ROWS = 1_000_000              # rows between live probe answers during long training (first at first live_nll)
@@ -232,17 +247,39 @@ class TabularNextTokenModel:
             e_far = space['far_embeddings']
             sal = space['salience']
         coordinates = None
+        bank = None
+        relation_keys = None
         if compose and len(sample):
             if e_x is None:
                 # An externally supplied basis also uses the same profile map.
                 e_x = e_far = CausalTabularTextEncoder(self.vocabulary, e_y).context_embeddings
             profiles = np.hstack((e_x, e_y[:, :e_x.shape[1]]))
-            size = min(1024, len(sample))
-            ids = np.random.default_rng(self.seed).choice(self.vocabulary, size, p=mass / mass.sum())
-            training = profiles[ids]
-            layer = ConceptModel(max_concepts=32, covariance=False, seed=self.seed, restarts=1)
-            layer.fit(training, encoder=Encoder().fit_chunks([training]))
-            coordinates = np.hstack(layer.concept_coordinates(profiles, e_far, mass))
+            size = min(2048, len(sample))
+            obs_ids = np.flatnonzero(mass > 0)
+            if len(obs_ids) >= 2:
+                # Stratified sampling ensures rare high-salience semantic clusters are well represented.
+                w_m = np.sqrt(mass.astype(np.float64))
+                w_m /= max(float(w_m.sum()), 1e-12)
+                ids = np.random.default_rng(self.seed).choice(self.vocabulary, size, p=w_m)
+                training = profiles[ids]
+                layer = ConceptModel(max_concepts=min(48, max(16, len(obs_ids) // 2)),
+                                     covariance=False, seed=self.seed, restarts=1)
+                layer.fit(training, encoder=Encoder().fit_chunks([training]))
+                t_coords, r_coords = layer.concept_coordinates(profiles, e_far, mass)
+                coordinates = np.hstack((t_coords, r_coords))
+                part = composition.cohesive_concept_partition(layer, profiles, mass)
+                valid_mask = composition.whole_word_mask(self.vocabulary, self.decode, eos=self.eos)
+                bank = composition.fit_concept_bank(
+                    part, r_coords, e_y, mass, sal, eos=self.eos,
+                    max_slots=16, max_width=64, valid_mask=valid_mask,
+                )
+                if bank is not None:
+                    d_rel = min(32, max(16, int(e_x.shape[1])))
+                    relation_keys = composition.bank_binding_keys(bank, d_rel, seed=self.seed)
+        sal_thr = composition.salience_threshold(sal, mass, eos=self.eos) if compose else 0.0
+        sal_horizons = self.SALIENT_HORIZONS if compose else ()
+        local_order = (5 if self.vocabulary <= 512 else 4) if compose else 3
+        inc_prods = bool(compose and self.vocabulary <= 512 and bank is not None and bank.n_slots >= 3)
         self.causal_encoder = CausalTabularTextEncoder(
             self.vocabulary,
             target_embeddings=e_y,
@@ -250,8 +287,13 @@ class TabularNextTokenModel:
             far_embeddings=e_far,
             salience=sal, coordinates=coordinates,
             ema_horizons=self.EMA_HORIZONS,
-            max_local_order=3,
+            max_local_order=local_order,
             eos=self.eos,
+            bank=bank,
+            relation_keys=relation_keys,
+            salient_horizons=sal_horizons,
+            salience_thr=sal_thr,
+            include_slot_products=inc_prods,
         )
         self.encoder = self.causal_encoder
         self._names = list(self.causal_encoder.feature_names)
@@ -501,8 +543,14 @@ class TabularNextTokenModel:
         model.report = progress
         if resume and resume.get('encoder') is not None:
             model.encoder = resume['encoder']
+        use_disc = bool(
+            getattr(model, 'discriminative', False)
+            or (resume and isinstance(resume.get('model'), dict)
+                and isinstance(resume['model'].get('outcome'), dict)
+                and resume['model']['outcome'].get('disc') is not None)
+        )
         held_x, held_y, held_sym = self._collect_calibration(
-            validation, limit=4096, distributed=codec == 'profiles', with_symbolic=True,
+            validation, limit=4096, distributed=codec == 'profiles', with_symbolic=use_disc,
         )
         held = (held_x, held_y)
         answered = {'rows': -10**12}
@@ -530,9 +578,13 @@ class TabularNextTokenModel:
 
         def _live_footprint():
             enc_b = (int(enc.target_embeddings.nbytes) + int(enc.context_embeddings.nbytes)
-                     + int(enc.far_embeddings.nbytes) + int(enc.salience.nbytes) + enc.coordinates.nbytes)
+                     + int(enc.far_embeddings.nbytes) + int(enc.salience.nbytes) + enc.coordinates.nbytes
+                     + (int(enc.relation_keys.nbytes) if enc.relation_keys is not None else 0)
+                     + (sum(int(a.nbytes) for a in enc.bank.arrays().values()) if enc.bank is not None else 0))
             enc_p = (int(enc.target_embeddings.size) + int(enc.context_embeddings.size)
-                     + int(enc.far_embeddings.size) + enc.coordinates.size)
+                     + int(enc.far_embeddings.size) + enc.coordinates.size
+                     + (int(enc.relation_keys.size) if enc.relation_keys is not None else 0)
+                     + (sum(int(a.size) for a in enc.bank.arrays().values()) if enc.bank is not None else 0))
             lv_b, lv_p = 0, 0
             for lv in (getattr(model, 'levels', None) or ()):
                 st = lv.get('statistics') or {}
@@ -620,9 +672,11 @@ class TabularNextTokenModel:
             checkpoint(phase, state)
 
         model.report = learn_progress
+        v_groups = enc.perspective_view_groups() if hasattr(enc, 'perspective_view_groups') else None
+        c_budgets = enc.conditional_view_budgets() if hasattr(enc, 'conditional_view_budgets') else None
         try:
             model.fit_chunks(
-                lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip, with_symbolic=True),
+                lambda skip=0: self._numeric_batches(source(), with_targets=True, skip=skip, with_symbolic=use_disc),
                 labels=(),
                 progress=learn_progress,
                 resume=resume, checkpoint=save_phase if checkpoint else None, checkpoint_rows=checkpoint_rows,
@@ -631,6 +685,7 @@ class TabularNextTokenModel:
                 scale_rows=self.scale_rows,
                 live_head_rows=(self.ANSWERS_ROWS if self.answers is not None else 0),
                 calibration_symbolic=held_sym, salience=enc.salience,
+                view_groups=v_groups, cond_budgets=c_budgets,
             )
             if len(model.encoder.numeric) == len(self._names):
                 model.encoder.numeric = list(self._names)
@@ -641,7 +696,8 @@ class TabularNextTokenModel:
                 ready = (counted and counted.get('counts') and counted.get('categories') == self.vocabulary
                          and float(sum(float(c.sum()) for c in counted['counts'])) > 0)
                 if ready:
-                    model.finish_outcome('y', categories, [(held[0], held[1], held_sym)],
+                    val_item = (held[0], held[1], held_sym) if held_sym is not None else (held[0], held[1])
+                    model.finish_outcome('y', categories, [val_item],
                                          embeddings=self.causal_encoder.target_embeddings)
                 else:
                     model.fit_observed_target('y', categories, self._numeric_batches(source(), with_targets=True),
@@ -666,10 +722,10 @@ class TabularNextTokenModel:
     def to_continuation_state(self):
         """Convert a completed checkpoint into an exact additive ``resume`` state for a new corpus in a queue.
 
-        Preserves the frozen text coordinate system, all discovered graph levels and sufficient
-        statistics, exact sparse CSR category counts, orthogonal perspective counts, conditional
-        operator shrinkage prior, and all trained Concept-FiLM discriminative parameters, while
-        starting the next corpus stream from row 0 so progress and pause/resume stay exact.
+        Preserves the frozen text coordinate system (including ``ConceptBank``, ``relation_keys``,
+        and salient traces), all discovered graph levels and sufficient statistics, exact sparse
+        CSR category counts, orthogonal perspective counts, and closed-form conditional shrinkage
+        prior, while starting the next corpus stream from row 0 so progress and pause/resume stay exact.
         """
         enc = self.causal_encoder
         cm = self.model
@@ -680,7 +736,6 @@ class TabularNextTokenModel:
         if not levels:
             raise ValueError('Il checkpoint non contiene livelli del grafo su cui proseguire.')
         d_full = int(len(cm.encoder.numeric))
-        d_ctx = int(enc.context_dim)
         prev_rows = int(getattr(cm, 'rows', 0) or 0) + int(getattr(cm, '_prior_rows', 0) or 0)
 
         # Ensure working leaf table has full-width additive arrays matching _hard_statistics().
@@ -717,38 +772,54 @@ class TabularNextTokenModel:
         else:
             counts_list = [cm._empty_counts(len(lv['mass']), self.vocabulary) for lv in levels[:-1]] + [leaf_counts.copy()]
 
+        # Restore exact additive CSR perspective counts + fresh online leaf moment buffers.
+        persp_states = None
+        p_specs = getattr(cm, 'perspectives', None) or []
+        p_head = head.get('perspectives')
+        if p_specs:
+            item_by_idx = {int(it['index']): it for it in ((p_head or {}).get('items') or ())}
+            persp_states = perspectives.init_counts(p_specs, self.vocabulary)
+            for pi, st in enumerate(persp_states):
+                it = item_by_idx.get(pi)
+                if it is not None and it.get('counts') and len(it['counts']) == len(st['counts']):
+                    st['counts'] = [c.copy() for c in it['counts']]
+
         # Re-initialize additive conditional moments (inheriting prior_W when shapes align).
         cond_state = None
         cond_head = head.get('conditional')
-        cond_lv = int(cond_head['level']) if (cond_head is not None and 0 <= int(cond_head['level']) < len(levels)) else (len(levels) - 1)
-        cond_k = int(len(levels[cond_lv]['mass']))
-        if cm._cond_max_concepts(int(cm.projection['B_cond'].shape[1]) if (getattr(cm, 'projection', None) and cm.projection.get('B_cond') is not None) else d_full,
-                                 int(enc.target_embeddings.shape[1])) >= cond_k:
-            cond_state = cm._init_cond_stats(enc.target_embeddings, label=None, level=cond_lv, k=cond_k)
-            if (cond_state is not None and cond_head is not None and cond_head.get('W') is not None
-                    and tuple(cond_head['W'].shape) == (cond_k, int(cond_state['d']), int(cond_state['L']))):
+        cond_basis_use = (np.asarray(cond_head['basis'], dtype=np.float32)
+                          if (cond_head is not None and cond_head.get('basis') is not None)
+                          else enc.target_embeddings)
+        if cond_head is not None and cond_head.get('persp_index') is not None:
+            cond_state = cm._init_cond_stats(cond_basis_use, label=None)
+            if (cond_state is not None and cond_head.get('W') is not None
+                    and tuple(cond_head['W'].shape) == (int(cond_state['k']), int(cond_state['d']), int(cond_state['L']))):
                 cond_state['prior_W'] = np.asarray(cond_head['W'], dtype=np.float32).copy()
-                cond_state['prior_map'] = np.arange(cond_k, dtype=np.int64)
+                cond_state['prior_map'] = np.arange(int(cond_state['k']), dtype=np.int64)
+        else:
+            cond_lv = int(cond_head['level']) if (cond_head is not None and 0 <= int(cond_head['level']) < len(levels)) else (len(levels) - 1)
+            cond_k = int(len(levels[cond_lv]['mass']))
+            b_d = (int(cm.projection['B_cond'].shape[1])
+                   if (getattr(cm, 'projection', None) and cm.projection.get('B_cond') is not None) else d_full)
+            if cm._cond_max_concepts(b_d, int(cond_basis_use.shape[1])) >= cond_k:
+                cond_state = cm._init_cond_stats(cond_basis_use, label=None, level=cond_lv, k=cond_k)
+                if (cond_state is not None and cond_head is not None and cond_head.get('W') is not None
+                        and tuple(cond_head['W'].shape) == (cond_k, int(cond_state['d']), int(cond_state['L']))):
+                    cond_state['prior_W'] = np.asarray(cond_head['W'], dtype=np.float32).copy()
+                    cond_state['prior_map'] = np.arange(cond_k, dtype=np.int64)
 
         # Re-initialize innovation moments for the new corpus stream.
         innov_state = (innovation.allocate(cm.projection.get('B_cond'), self.vocabulary, cm._memory_budget_bytes())
                        if (getattr(cm, 'projection', None) is not None and cm.projection.get('B_cond') is not None)
                        else None)
 
-        # Restore exact additive CSR perspective counts.
-        persp_states = None
-        p_specs = getattr(cm, 'perspectives', None) or []
-        p_head = head.get('perspectives')
-        if p_specs and p_head and p_head.get('items') and len(p_head['items']) == len(p_specs):
-            persp_states = [dict(counts=[c.copy() for c in it['counts']]) for it in p_head['items']]
-
-        # Restore trained Concept-FiLM discriminative operator with exact weights & smooth LR continuation.
+        # Preserve legacy discriminative operator ONLY if the loaded checkpoint actually had one.
         disc_obj = None
         disc_lv = -1
         dh = head.get('discriminative')
-        prior_counts = cm._count_col_sums(counts_list[0]).astype(np.float64)
-        prior_prob = (prior_counts + 0.5) / (prior_counts.sum() + 0.5 * self.vocabulary)
         if dh is not None:
+            prior_counts = cm._count_col_sums(counts_list[0]).astype(np.float64)
+            prior_prob = (prior_counts + 0.5) / (prior_counts.sum() + 0.5 * self.vocabulary)
             disc_lv = int(dh.get('concept_level', -1))
             k_c = int(dh.get('k_concepts', 0)) if (0 <= disc_lv < len(levels) and len(levels[disc_lv]['mass']) == int(dh.get('k_concepts', 0))) else 0
             if k_c == 0:
@@ -779,33 +850,6 @@ class TabularNextTokenModel:
                 disc_obj.G[...] = np.asarray(dh['G'], dtype=np.float32)
                 disc_obj.B_concept[...] = np.asarray(dh['B_concept'], dtype=np.float32)
             disc_obj.rows_seen = int(prev_rows)
-            disc_obj.freq = prior_counts.copy()
-            disc_obj.refresh_proposal()
-        else:
-            pool = range(len(levels) - 1) if len(levels) > 1 else range(len(levels))
-            cands = [(li, int(len(levels[li]['mass']))) for li in pool if 2 <= len(levels[li]['mass']) <= 64]
-            if not cands and len(levels) > 1 and 2 <= len(levels[-1]['mass']) <= 64:
-                cands = [(len(levels) - 1, int(len(levels[-1]['mass'])))]
-            k_c = 0
-            if cands:
-                disc_lv, k_c = max(cands, key=lambda pair: (pair[1], pair[0]))
-            init_b = np.log(np.maximum(prior_prob, 1e-12)).astype(np.float32)
-            disc_obj = discriminative.ConceptExponentialFamily(
-                int(self.vocabulary),
-                int(enc.target_embeddings.shape[1]),
-                k_lags=5,
-                horizons=discriminative.DEFAULT_TRACE_HORIZONS,
-                d_num=0,
-                k_concepts=k_c,
-                concept_level=disc_lv,
-                init_E=enc.target_embeddings,
-                init_b=init_b,
-                prior=prior_prob,
-                salience=enc.salience,
-                lr=4e-3,
-                k_neg=384,
-                seed=self.seed,
-            )
             disc_obj.freq = prior_counts.copy()
             disc_obj.refresh_proposal()
 
@@ -932,8 +976,9 @@ class TabularNextTokenModel:
 
     prediction_cursor = cursor
 
-    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0, cursor=None, evidence=None):
-        """Decode tokens directly from the model's predictive distribution (no external guards)."""
+    def generate(self, prompt, count=None, *, steps=None, stop=(), temperature=0.0, seed=0,
+                 cursor=None, evidence=None, top_p=1.0):
+        """Decode tokens directly from the model's pure-concept predictive distribution."""
         return_with_prompt = count is None
         n_new = int(8 if steps is None else steps) if count is None else int(count)
         stop_set = {int(t) for t in (stop or ()) if t is not None}
@@ -944,7 +989,7 @@ class TabularNextTokenModel:
         produced = []
         for _ in range(max(0, n_new)):
             dist = cur.distribution()
-            token = _draw_token(dist, temperature=temp, rng=rng)
+            token = _draw_token(dist, temperature=temp, rng=rng, top_p=top_p)
             if stop_set and token in stop_set:
                 break
             if evidence is not None:
@@ -975,7 +1020,7 @@ class TabularNextTokenModel:
         return float(min(1.0, math.exp(h) / len(mass)))
 
     def describe(self, decode=None):
-        """Telemetry of the tabular ``ConceptModel`` on the causal table, for the UI and checkpoints."""
+        """Telemetry of the pure-concept tabular ``ConceptModel`` on the causal table, for the UI and checkpoints."""
         levels = list(getattr(self.model, 'levels', None) or ()) if self.model is not None else []
         c_list = [int(lv.get('concepts', 0)) for lv in levels]
         if not c_list and self.model is not None:
@@ -985,6 +1030,12 @@ class TabularNextTokenModel:
         enc = self.causal_encoder
         horizons = ([f'lag_0..{enc.max_local_order - 1}'] if enc else []) \
             + ([f'ema_{h}' for h in enc.ema_horizons] if enc else []) + ['prefisso_intero']
+        if enc is not None and getattr(enc, 'salient_horizons', ()):
+            horizons.append('tracce_salienti')
+        if enc is not None and getattr(enc, 'relation_keys', None) is not None:
+            horizons.append('relazioni')
+        if enc is not None and getattr(enc, 'bank', None) is not None:
+            horizons.append(f'banca_concetti({enc.bank.n_slots})')
         pred_cols = int(enc.width) if enc else 0
         target_dim = int(enc.target_dim) if enc else 0
         space = int(self.vocabulary * ((target_dim + 2 * enc.context_dim + enc.coordinates.shape[1]) if enc else 0))
@@ -1003,6 +1054,14 @@ class TabularNextTokenModel:
             live_cond = self.model.outcome.get('cond')
             if live_cond is not None:
                 cond_concepts = int(live_cond.get('k', 0))
+        p_specs = list(getattr(self.model, 'perspectives', None) or ()) if self.model is not None else []
+        p_head = head.get('perspectives') if head else None
+        p_alpha = {int(it['index']): float(it['alpha']) for it in ((p_head or {}).get('items') or ())}
+        persp_summary = [
+            dict(name=str(sp.get('name', f'vista_{i}')), leaves=int(sp['widths'][-1]),
+                 alpha=round(p_alpha.get(i, 0.0), 3))
+            for i, sp in enumerate(p_specs)
+        ]
         disc = head.get('discriminative') if head else None
         disc_concepts = 0
         disc_level = -1
@@ -1017,6 +1076,7 @@ class TabularNextTokenModel:
             if live_disc is not None:
                 disc_concepts = int(getattr(live_disc, 'k_concepts', 0) or 0)
                 disc_level = int(self.model.outcome.get('disc_level', getattr(live_disc, 'concept_level', -1)))
+        bank_slots = int(enc.bank.n_slots) if (enc is not None and getattr(enc, 'bank', None) is not None) else 0
         concept_params = int(sum(c_list) * 2 * pred_cols)
         return dict(
             concepts_per_level=c_list,
@@ -1026,6 +1086,9 @@ class TabularNextTokenModel:
             view_names=horizons,
             network_races=[],
             engine='ConceptModel',
+            pure_concepts=(disc_concepts == 0),
+            bank_slots=bank_slots,
+            perspectives=persp_summary,
             network=dict(
                 bytes=self.nbytes(),
                 parameters=space + concept_params + head_params,
@@ -1039,6 +1102,9 @@ class TabularNextTokenModel:
                 horizon_names=horizons,
                 discrete_orders_active=0,
                 tabular=True,
+                pure_concepts=(disc_concepts == 0),
+                bank_slots=bank_slots,
+                perspectives=persp_summary,
                 head_parameters=head_params,
                 cond_concepts=cond_concepts,
                 disc_concepts=disc_concepts,
@@ -1071,7 +1137,7 @@ class TabularNextTokenModel:
         if statistics['U'].shape[1] >= d_ctx:
             mean, std = self.model.encoder.mean, self.model.encoder.std
             mu_x0 = (statistics['U'][concept_idx, :d_ctx] / c_val) * std[:d_ctx] + mean[:d_ctx]
-            ctx_scores = enc.context_embeddings @ mu_x0.astype(np.float32)
+            ctx_scores = (enc.context_embeddings @ mu_x0.astype(np.float32)) * np.maximum(enc.salience, np.float32(0.15))
             if 0 <= self.eos < len(ctx_scores):
                 ctx_scores = ctx_scores.copy()
                 ctx_scores[self.eos] = -np.inf
@@ -1081,7 +1147,9 @@ class TabularNextTokenModel:
         head = self.model.observed_targets.get('y')
         fol_ids = np.zeros(0, np.int64)
         row = None
+        prior_vec = None
         if head is not None:
+            prior_vec = np.asarray(head.get('prior'), dtype=np.float64).ravel() if head.get('prior') is not None else None
             shallow = head.get('shallow') or []
             if 0 <= level_idx < len(shallow) and concept_idx < shallow[level_idx]['counts'].shape[0]:
                 c_sh = shallow[level_idx]['counts']
@@ -1109,7 +1177,9 @@ class TabularNextTokenModel:
         if row is not None and float(row.max()) > 0.0:
             if 0 <= self.eos < len(row):
                 row[self.eos] = -1.0
-            fol_ids = np.argsort(-row)[:k_words]
+            # Distinctive lift-weighted score highlights topical words instead of generic stop-words.
+            score_row = row / np.sqrt(prior_vec + 1e-3) if (prior_vec is not None and len(prior_vec) == len(row)) else row
+            fol_ids = np.argsort(-score_row)[:k_words]
             fol_ids = fol_ids[row[fol_ids] > 0.0]
         follows = [self._decode_token_label(int(i), decode) for i in fol_ids]
         return enters, follows
@@ -1148,7 +1218,7 @@ class TabularNextTokenModel:
         return selected, carried
 
     def graph(self, top=64, decode=None):
-        """A connected sample of the actual concept graph, including inherited paths."""
+        """A connected sample of the pure-concept graph, including autonomous ConceptBank slots."""
         lvs = list(getattr(self.model, 'levels', None) or ())
         if not lvs or self.causal_encoder is None:
             return {}
@@ -1156,6 +1226,34 @@ class TabularNextTokenModel:
         per_layer = max(6, min(8, int(top) // len(lvs)))
         chosen, carried = self._graph_sample(lvs, per_layer)
         nodes, edges = [], []
+        # Include autonomous orthogonal ConceptBank slots as explicit self-explanatory layer-0 nodes.
+        bank = getattr(self.causal_encoder, 'bank', None)
+        if bank is not None and bank.n_slots > 0:
+            sal = self.causal_encoder.salience
+            l1_chosen = list(chosen.get(0, ()))
+            for si in range(min(bank.n_slots, 12)):
+                members = bank.slot_members(si)
+                if not len(members):
+                    continue
+                order_m = members[np.argsort(-sal[members])[:5]]
+                words_m = [self._decode_token_label(int(tok), decode) for tok in order_m]
+                sid = f'S{si}'
+                nodes.append(dict(
+                    id=sid, group=0, layer=0, concept=si, kind='bank_slot',
+                    mass=float(len(members)) / max(float(self.vocabulary), 1.0),
+                    role='slot concettuale ortogonale',
+                    enters=words_m[:4], follows=[],
+                    parent_count=0, displayed_share=0.0,
+                    examples=words_m[:5], heads=1,
+                    member_count=int(len(members)),
+                ))
+                if l1_chosen:
+                    tgt_k = l1_chosen[si % len(l1_chosen)]
+                    edges.append(dict(
+                        source=sid, target=f'L1_C{tgt_k}',
+                        weight=0.25, parent_share=0.25, lift=1.0,
+                        kind='slot', continuation=False,
+                    ))
         for li, lv in enumerate(lvs):
             layer = li + 1
             masses = np.asarray(lv['mass'], dtype=np.float64)
@@ -1180,7 +1278,7 @@ class TabularNextTokenModel:
                                           weight=float(share * masses[k]), parent_share=share,
                                           lift=lift, kind='porta a', continuation=bool(carried[li][k])))
                 nodes.append(dict(
-                    id=f'L{layer}_C{k}', group=1, layer=layer, concept=k,
+                    id=f'L{layer}_C{k}', group=1, layer=layer, concept=k, kind='concept',
                     mass=float(masses[k]), role=role, enters=enters, follows=follows,
                     parent_count=count, displayed_share=displayed,
                     examples=enters[:2] + follows[:2], heads=1,
@@ -1191,8 +1289,9 @@ class TabularNextTokenModel:
                     if a in chosen[li] and b in chosen[li] and a != b and float(w) > 1e-3:
                         edges.append(dict(source=f'L{layer}_C{a}', target=f'L{layer}_C{b}',
                                           weight=float(w), kind='legge'))
-        total = sum(len(lv['mass']) for lv in lvs)
-        return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total)
+        total = sum(len(lv['mass']) for lv in lvs) + (bank.n_slots if bank is not None else 0)
+        return dict(nodes=nodes, edges=edges, shown=len(nodes), total=total,
+                    bank_slots=(bank.n_slots if bank is not None else 0))
 
     @staticmethod
     def _token_evidence(prob, token):
@@ -1200,7 +1299,7 @@ class TabularNextTokenModel:
         return float(prob[token]), [(int(i), float(prob[i])) for i in np.argsort(-prob)[:3]]
 
     def explain(self, prompt_ids, produced_ids, decode, *, evidence=None):
-        """Trace each generated token through the tabular concept level that produced it."""
+        """Trace each generated token through the pure-concept graph, bank slots, and perspectives."""
         if self.causal_encoder is None or self.model is None:
             return None
         prompt_list = [int(t) for t in prompt_ids]
@@ -1218,6 +1317,15 @@ class TabularNextTokenModel:
         prior = np.asarray(head.get('prior', np.ones(self.vocabulary))).reshape(-1)
         levels = list(getattr(self.model, 'levels', None) or ())
         layer = int(levels[-1].get('depth', len(levels) or 1)) if levels else 1
+        bank = getattr(enc, 'bank', None)
+        p_head = head.get('perspectives') or {}
+        p_specs = getattr(self.model, 'perspectives', None) or []
+        p_items = [
+            dict(name=str(p_specs[int(it['index'])].get('name', f"vista_{it['index']}")),
+                 alpha=round(float(it['alpha']), 3))
+            for it in (p_head.get('items') or ())
+            if 0 <= int(it['index']) < len(p_specs)
+        ]
         steps = []
         for step_idx in range(len(produced)):
             pos = len(prompt_list) + step_idx
@@ -1239,18 +1347,31 @@ class TabularNextTokenModel:
             reference = float(prior[token]) if token < len(prior) else 1e-300
             effect = float(math.log(max(p_tok, 1e-300)) - math.log(max(reference, 1e-300)))
             looked, total = [], 0.0
-            for lag_off, weight in ((0, 1.0), (1, 0.7), (2, 0.45)):
+            for lag_off, weight in ((0, 1.0), (1, 0.7), (2, 0.45), (3, 0.30)):
                 if src - lag_off >= 0:
                     looked.append((int(src - lag_off), weight))
                     total += weight
             looked = [[j, round(float(w / max(total, 1e-6)), 4)] for j, w in looked[:6]]
+            active_slots = []
+            if bank is not None:
+                seen_slots = {}
+                for j_pos in range(src, max(-1, src - 64), -1):
+                    s_id = int(bank.slot_of[int(full[j_pos])])
+                    if s_id >= 0 and s_id not in seen_slots:
+                        seen_slots[s_id] = dict(slot=s_id, word=words[j_pos].strip(), position=int(j_pos))
+                        if len(seen_slots) >= 6:
+                            break
+                active_slots = list(seen_slots.values())
             steps.append(dict(
                 position=pos, token=token, logp=float(math.log(max(p_tok, 1e-300))),
                 levels=[dict(level=layer, says=says, effect=effect,
                              lit=[dict(id=cid, membership=float(t[best_k]), looked=looked, held=looked[:2])])],
+                active_slots=active_slots,
+                perspectives=p_items,
                 memory=dict(weight=0.0, sources=[]),
             ))
-        return dict(words=words, prompt_length=len(prompt_list), steps=steps, names=names)
+        return dict(words=words, prompt_length=len(prompt_list), steps=steps, names=names,
+                    pure_concepts=True, perspectives=p_items)
 
     # ---- persistence (v7 with complementary coordinates, v4-v6 compatible) ---------------------------
     @staticmethod

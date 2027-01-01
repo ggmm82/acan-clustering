@@ -205,6 +205,57 @@ def _nested_tree(z, k_leaf, seed=0):
     )
 
 
+def _hybrid_subspace(x_sub, y_rem, r_view, unsup_frac=0.5):
+    """Balanced predictive + orthogonal PCA subspace so nonlinear/sparse concepts are never blinded."""
+    n, d = x_sub.shape
+    r_eff = min(int(r_view), d)
+    if r_eff <= 0:
+        return None, 0.0
+    if d <= r_eff:
+        return np.eye(d, dtype=np.float32), 1.0
+
+    def _top_pca(mat, k):
+        s = (mat.T @ mat).astype(np.float64) / max(len(mat), 1)
+        s = 0.5 * (s + s.T)
+        ev, evec = np.linalg.eigh(s)
+        order = np.argsort(ev)[::-1][:k]
+        return evec[:, order], float(max(ev[order[0]], 0.0)) if len(order) else 0.0
+
+    if unsup_frac >= 0.99 or y_rem is None or y_rem.shape[1] < 1:
+        w_pca, top_ev = _top_pca(x_sub, r_eff)
+        return w_pca.astype(np.float32), top_ev
+
+    r_pred = max(1, min(r_eff, int(round(r_eff * (1.0 - float(unsup_frac))))))
+    wp, top_ev = _predictive_subspace(x_sub, y_rem, r_pred)
+    if wp is None or wp.shape[1] == 0:
+        w_pca, top_ev = _top_pca(x_sub, r_eff)
+        return w_pca.astype(np.float32), top_ev
+    q_pred, _ = np.linalg.qr(wp.astype(np.float64))
+    rem_k = r_eff - q_pred.shape[1]
+    if rem_k <= 0:
+        return q_pred[:, :r_eff].astype(np.float32), top_ev
+    x_orth = x_sub.astype(np.float64) - (x_sub.astype(np.float64) @ q_pred) @ q_pred.T
+    s_orth = (x_orth.T @ x_orth) / max(n, 1)
+    s_orth = 0.5 * (s_orth + s_orth.T)
+    ev, evec = np.linalg.eigh(s_orth)
+    order = np.argsort(ev)[::-1]
+    cols = []
+    for idx in order:
+        if len(cols) >= rem_k or ev[idx] <= 1e-10:
+            break
+        v = evec[:, idx]
+        v = v - q_pred @ (q_pred.T @ v)
+        nrm = float(np.linalg.norm(v))
+        if nrm > 1e-6:
+            cols.append(v / nrm)
+    if cols:
+        q_orth, _ = np.linalg.qr(np.column_stack(cols))
+        w_all = np.hstack((q_pred, q_orth[:, :rem_k]))
+    else:
+        w_all = q_pred
+    return w_all.astype(np.float32), max(top_ev, 1e-6)
+
+
 def _predictive_subspace(x_sub, y_rem, r_view):
     """Top predictive directions of ridge regression x_sub -> y_rem."""
     n, d = x_sub.shape
@@ -249,21 +300,70 @@ def _partition_r2_and_deflate(x_sub, y_rem, z_w, k_proto, seed):
     return r2, y_next
 
 
-def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024, k_proto=256, seed=0):
-    """Discover up to ``max_extra`` complementary disjoint-column concept perspectives.
+def _build_group_spec(x_std, y_emb, cols, *, name, r_view, k_leaf, seed, unsup_frac=0.5):
+    """Build one 3-level nested concept perspective on an explicit column group."""
+    cols_m = np.asarray(cols, dtype=np.int32)
+    cols_m = cols_m[(cols_m >= 0) & (cols_m < x_std.shape[1])]
+    if len(cols_m) == 0:
+        return None
+    x_m = np.ascontiguousarray(x_std[:, cols_m], dtype=np.float32)
+    wp_c, eig_c = _hybrid_subspace(x_m, y_emb, r_view, unsup_frac=unsup_frac)
+    if wp_c is None or eig_c <= 1e-10:
+        return None
+    zm_c = x_m @ wp_c
+    z_mu = zm_c.mean(axis=0, dtype=np.float64).astype(np.float32)
+    z_sd = np.maximum(zm_c.std(axis=0, dtype=np.float64).astype(np.float32), np.float32(1e-6))
+    zm_w = (zm_c - z_mu) / z_sd
+    tree = _nested_tree(zm_w, k_leaf=k_leaf, seed=seed)
+    return dict(
+        name=str(name),
+        cols=cols_m,
+        W=wp_c.astype(np.float32),
+        mean=z_mu,
+        std=z_sd,
+        centroids=tree['centroids'],
+        c_norm=tree['c_norm'],
+        parents=tree['parents'],
+        widths=tree['widths'],
+        d_full=int(x_std.shape[1]),
+    )
 
-    Uses the primary graph's projection to identify which columns are already explained by
-    the primary concept partition, peels them off via Otsu's threshold on per-column ``R^2``,
-    and iteratively discovers complementary concept perspectives on the remaining columns.
-    Returns a list of perspective spec dicts (empty if the table is already low-dimensional
-    or fully explained by the primary partition).
+
+def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024, k_proto=256,
+             seed=0, view_groups=None):
+    """Discover complementary orthogonal concept perspectives.
+
+    When ``view_groups`` is provided (e.g. structural views of a causal text table), builds
+    dedicated 3-level nested CP concept trees for each non-empty view group using hybrid
+    predictive + orthogonal PCA projections so sparse/nonlinear views are never blinded.
+    Otherwise uses domain-agnostic Otsu ``R^2`` column peeling on any wide numeric table.
     """
     x_std = np.asarray(x_std, dtype=np.float32)
     y_emb = np.asarray(y_emb, dtype=np.float32)
     if x_std.ndim != 2 or y_emb.ndim != 2 or len(x_std) != len(y_emb):
         return []
     n, d = x_std.shape
-    if d < 48 or n < 512 or y_emb.shape[1] < 2 or max_extra < 1:
+    if n < 64 or y_emb.shape[1] < 2:
+        return []
+
+    if view_groups:
+        specs = []
+        for vi, item in enumerate(view_groups):
+            if len(item) == 3:
+                name, cols, uf = item
+            else:
+                name, cols = item
+                uf = 1.0 if str(name) == 'local' else 0.5
+            rv = min(64, max(int(r_view), 48)) if str(name) == 'local' else int(r_view)
+            spec = _build_group_spec(
+                x_std, y_emb, cols, name=name, r_view=rv,
+                k_leaf=k_leaf, seed=seed + 313 * (vi + 1), unsup_frac=uf,
+            )
+            if spec is not None:
+                specs.append(spec)
+        return specs
+
+    if d < 48 or n < 512 or max_extra < 1:
         return []
     if primary_proj is None or primary_proj.get('W') is None:
         return []
@@ -291,6 +391,8 @@ def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024,
         x_rem = np.ascontiguousarray(x_std[:, rem])
         wp_init, top_eig = _predictive_subspace(x_rem, y_rem, r_view)
         if wp_init is None or top_eig <= 1e-7:
+            wp_init, top_eig = _hybrid_subspace(x_rem, y_rem, r_view, unsup_frac=0.5)
+        if wp_init is None or top_eig <= 1e-9:
             break
         zm = x_rem @ wp_init
         zm = (zm - zm.mean(axis=0, dtype=np.float64).astype(np.float32)) / np.maximum(
@@ -308,10 +410,10 @@ def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024,
         cols_m = rem[chosen].astype(np.int32)
         rem = rem[~chosen]
 
-        # Re-fit a clean, noise-free projection on cols_m alone.
+        # Re-fit a clean hybrid projection on cols_m alone.
         x_m = np.ascontiguousarray(x_std[:, cols_m])
-        wp_c, eig_c = _predictive_subspace(x_m, y_rem, r_view)
-        if wp_c is None or eig_c <= 1e-7:
+        wp_c, eig_c = _hybrid_subspace(x_m, y_rem, r_view, unsup_frac=0.35)
+        if wp_c is None or eig_c <= 1e-9:
             continue
         zm_c = x_m @ wp_c
         z_mu = zm_c.mean(axis=0, dtype=np.float64).astype(np.float32)
@@ -321,9 +423,8 @@ def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024,
 
         # Build the 3-level nested concept tree in whitened z_m space.
         tree = _nested_tree(zm_w, k_leaf=k_leaf, seed=seed + 313 * (m_i + 1))
-        # Embed wp_c into a full-width sparse-zero (D, r) matrix for zero-copy SGEMM projection,
-        # while persisting only compact (cols, W) on disk.
         specs.append(dict(
+            name=f'perspective_{m_i}',
             cols=cols_m,
             W=wp_c.astype(np.float32),
             mean=z_mu,
@@ -372,6 +473,33 @@ def route_argmax(spec, x_std):
     return out
 
 
+def route_argmax_and_update(spec, x_std, state=None):
+    """Exact tiled argmax leaf assignment while updating lightweight additive leaf moments."""
+    z = _project_rows(spec, x_std)
+    centroids = spec['centroids']
+    c_norm = spec['c_norm']
+    n = len(z)
+    out = np.empty(n, dtype=np.int32)
+    tile = 4096
+    for s0 in range(0, n, tile):
+        s1 = min(s0 + tile, n)
+        out[s0:s1] = (z[s0:s1] @ centroids.T - c_norm[None, :]).argmax(axis=1)
+    if state is not None and n > 0:
+        k_leaf, r = centroids.shape
+        if 'leaf_mass' not in state or len(state['leaf_mass']) != k_leaf:
+            state['leaf_mass'] = np.zeros(k_leaf, dtype=np.float64)
+            state['leaf_sum'] = np.zeros((k_leaf, r), dtype=np.float64)
+            state['leaf_sq'] = np.zeros((k_leaf, r), dtype=np.float64)
+        inc = sparse.csr_matrix(
+            (np.ones(n, dtype=np.float32), (out, np.arange(n, dtype=np.int32))),
+            shape=(k_leaf, n),
+        )
+        state['leaf_mass'] += np.bincount(out, minlength=k_leaf).astype(np.float64)
+        state['leaf_sum'] += np.asarray(inc @ z, dtype=np.float64)
+        state['leaf_sq'] += np.asarray(inc @ (z * z), dtype=np.float64)
+    return out
+
+
 def route_topk(spec, x_std, temp=0.35, top_k=8):
     """Soft top-k leaf routing returning (indices (N, k), weights (N, k)) in float32."""
     z = _project_rows(spec, x_std)
@@ -393,7 +521,7 @@ def route_topk(spec, x_std, temp=0.35, top_k=8):
 
 
 def init_counts(specs, categories):
-    """Allocate empty additive CSR (or dense for small vocab) count lists per perspective."""
+    """Allocate empty additive CSR (or dense for small vocab) count lists + leaf moments."""
     use_sparse = int(categories) > 256
     out = []
     for spec in specs:
@@ -403,7 +531,13 @@ def init_counts(specs, categories):
                 layers.append(sparse.csr_matrix((int(width), int(categories)), dtype=np.float32))
             else:
                 layers.append(np.zeros((int(width), int(categories)), dtype=np.float64))
-        out.append(dict(counts=layers))
+        k_leaf, r = spec['centroids'].shape
+        out.append(dict(
+            counts=layers,
+            leaf_mass=np.zeros(int(k_leaf), dtype=np.float64),
+            leaf_sum=np.zeros((int(k_leaf), int(r)), dtype=np.float64),
+            leaf_sq=np.zeros((int(k_leaf), int(r)), dtype=np.float64),
+        ))
     return out
 
 
@@ -438,6 +572,101 @@ def flush_counts(specs, states, owner_chunks, y_all, categories):
             for lv in range(len(layers) - 2, -1, -1):
                 cur_own = parents[lv][cur_own]
                 np.add.at(layers[lv], (cur_own, y_all), 1.0)
+
+
+def grow_perspective(spec, state, *, max_leaves=4096, n_split=16, min_leaf_mass=96.0):
+    """Online morphogenetic leaf splitting preserving exact parent-child count conservation.
+
+    Splits up to ``n_split`` highest-energy (mass * variance) leaf concepts along their
+    highest-variance whitened axis. Both children inherit the exact same parent and divide
+    existing leaf counts equally (0.5 / 0.5) so ancestor sums remain identically conserved
+    with zero cold-start NLL drop while subsequent streaming rows specialize each child.
+    """
+    centroids = spec['centroids']
+    k_cur, r = centroids.shape
+    room = int(max_leaves) - k_cur
+    if room <= 0 or n_split <= 0:
+        return 0
+    mass = state.get('leaf_mass')
+    lsum = state.get('leaf_sum')
+    lsq = state.get('leaf_sq')
+    if mass is None or len(mass) != k_cur:
+        return 0
+    elig = mass >= float(min_leaf_mass)
+    if not elig.any():
+        return 0
+    safe_m = np.maximum(mass, 1.0)
+    mu = lsum / safe_m[:, None]
+    var = np.maximum(lsq / safe_m[:, None] - mu * mu, 0.0)
+    max_var = var.max(axis=1)
+    elig &= max_var > 1e-3
+    if not elig.any():
+        return 0
+    energy = np.where(elig, mass * var.sum(axis=1), -1.0)
+    take = min(int(n_split), room, int(elig.sum()))
+    chosen = np.argsort(energy)[::-1][:take]
+    chosen = [int(c) for c in chosen if energy[c] > 0.0]
+    if not chosen:
+        return 0
+
+    k_new = k_cur + len(chosen)
+    new_c = np.empty((k_new, r), dtype=np.float32)
+    new_c[:k_cur] = centroids
+    new_parents = None
+    if spec.get('parents'):
+        p_old = np.asarray(spec['parents'][-1], dtype=np.int32)
+        new_parents = np.empty(k_new, dtype=np.int32)
+        new_parents[:k_cur] = p_old
+
+    for idx_i, cid in enumerate(chosen):
+        axis = int(np.argmax(var[cid]))
+        delta = np.float32(0.5 * np.sqrt(max(float(var[cid, axis]), 1e-6)))
+        center = mu[cid].astype(np.float32)
+        left = center.copy()
+        right = center.copy()
+        left[axis] -= delta
+        right[axis] += delta
+        new_c[cid] = left
+        new_c[k_cur + idx_i] = right
+        if new_parents is not None:
+            new_parents[k_cur + idx_i] = p_old[cid]
+
+    # Split leaf counts conservatively (0.5 / 0.5) so sum(children) == parent identically.
+    leaf_counts = state['counts'][-1]
+    chosen_arr = np.asarray(chosen, dtype=np.int32)
+    if sparse.issparse(leaf_counts):
+        csr = leaf_counts.tocsr()
+        half_rows = csr[chosen_arr].multiply(np.float32(0.5)).tocsr()
+        scale = np.ones(k_cur, dtype=np.float32)
+        scale[chosen_arr] = np.float32(0.5)
+        scaled_old = sparse.diags(scale, format='csr') @ csr
+        state['counts'][-1] = sparse.vstack([scaled_old, half_rows], format='csr', dtype=np.float32)
+    else:
+        arr = np.asarray(leaf_counts, dtype=np.float64)
+        extra = 0.5 * arr[chosen_arr]
+        arr[chosen_arr] *= 0.5
+        state['counts'][-1] = np.vstack([arr, extra])
+
+    spec['centroids'] = new_c
+    spec['c_norm'] = (0.5 * np.einsum('ij,ij->i', new_c, new_c)).astype(np.float32)
+    if new_parents is not None:
+        spec['parents'][-1] = new_parents
+    spec['widths'][-1] = int(k_new)
+    spec.pop('_w_full', None)
+
+    new_mass = np.zeros(k_new, dtype=np.float64)
+    new_sum = np.zeros((k_new, r), dtype=np.float64)
+    new_sq = np.zeros((k_new, r), dtype=np.float64)
+    new_mass[:k_cur] = mass
+    new_sum[:k_cur] = lsum
+    new_sq[:k_cur] = lsq
+    new_mass[chosen_arr] = 0.0
+    new_sum[chosen_arr] = 0.0
+    new_sq[chosen_arr] = 0.0
+    state['leaf_mass'] = new_mass
+    state['leaf_sum'] = new_sum
+    state['leaf_sq'] = new_sq
+    return len(chosen)
 
 
 def layer_stats(counts_list):
