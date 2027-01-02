@@ -413,6 +413,11 @@ class StreamingReviewTests(unittest.TestCase):
                         with m.repeated_predictions('y', directory):
                             tiles = read.call_count
                             self.assertEqual(tiles, 9)
+                            # Non-contiguous rows include the final leaf and a short last tile.
+                            weights = np.eye(k, dtype='f')[[0, k - 1]]
+                            reference = m._mix_reading(weights, final['probability'])
+                            np.testing.assert_allclose(head['_fixed_mix'](weights), reference, atol=1e-7)
+                            tiles = read.call_count
                             for _ in range(3):
                                 np.testing.assert_allclose(m.predict_proba(x, 'y')[0], expected, atol=1e-7)
                             self.assertEqual(read.call_count, tiles)

@@ -1,18 +1,16 @@
-"""ACAN 14.1 causal text-to-table codec: dual-role association space and multi-scale causal rows.
+"""ACAN 15 causal text-to-table codec: dual-role association space and multi-scale causal rows.
 
 Converts any token sequence ``(w_0, ..., w_{T-1})`` of arbitrary length into a pure numeric causal
 table with one row per position ``t``:
 
-* predictor columns ``X_t in R^D`` combine the immediate outgoing profile ``E_x^(1)[w_t]`` and
-  incoming distributional role ``U_y[w_t, :d_x]`` of the current token, exact local predecessor
-  lags ``E_x^(2)[w_{t-1}], E_x^(2)[w_{t-2}]`` with presence masks, salience-gated multi-scale
-  memberships and reconstruction residuals with their causal trace, exponential traces ``ema_h`` over ``E_x^(2)``, the unbounded whole-prefix mean ``global_prefix``,
-  ``log(1 + t)``, and the current token's informational salience ``g(w_t)``;
-* the last ``L`` columns of ``encode_table`` are the bounded unit-sphere target vector
-  ``Y_t = U_y[w_{t+1}]`` of the next token to predict.
+* the predictors combine the current symbol's profiles, predecessor lags,
+  traces at multiple scales, the prefix mean and length, salience, a weighted
+  trace of informative symbols and ordered second moments.
+* the last ``L`` columns of ``encode_table`` are the target coordinates
+  ``Y_t = U_y[w_{t+1}]`` of the next token.
 
-Zero hash collisions on the vocabulary, zero n-gram tables, zero discrete identity columns, and
-``O(D)`` constant streaming state per token for exact bulk/cursor parity.
+The cursor stores the local rows, traces and a bounded square matrix of relation
+moments. Its size is independent of the document length.
 """
 
 from __future__ import annotations
@@ -324,15 +322,29 @@ class MultiViewTabularEncoder:
     2. exact predecessor lags ``E_x^(2)[w_{t-1}], ..., E_x^(2)[w_{t-m+1}]`` with presence masks,
     3. salience-gated exponential traces ``ema_h`` over ``E_x^(2)``,
     4. unbounded whole-prefix salience-weighted mean ``global_prefix`` over ``E_x^(2)``,
-    5. current concept coordinates and their exclusive trace,
-    6. ``log(1 + t)`` and the current token's informational salience ``g(w_t)``.
+    5. current multi-position continuation profile when the joint view would compress it,
+    6. ``log(1 + t)`` and the current token's informational salience ``g(w_t)``,
+    7. salient traces, ordered second moments and an inverse-frequency weighted
+       trace of informative symbol indicators. Older encoders retain their original
+       profile coordinates and lexical groups.
 
     ``encode_table`` appends the ``L`` target columns ``Y_t = U_y[w_{t+1}]`` at the right end of
     every row. ``features_document`` and ``step`` agree causally at every position.
     """
 
+    # Defaults for paused jobs serialized before the additional columns existed.
+    contextual = False
+    content_weights = None
+    bank = relation_keys = None
+    salient_horizons = ()
+    salience_thr = 0.
+    include_slot_products = False
+    slot_prod_width = 0
+
     def __init__(self, vocabulary, target_embeddings, context_embeddings=None, far_embeddings=None,
-                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None):
+                 salience=None, ema_horizons=(8, 64, 512), max_local_order=3, eos=0, coordinates=None,
+                 bank=None, relation_keys=None, salient_horizons=(), salience_thr=0.0,
+                 include_slot_products=False, contextual=False, content_weights=None):
         self.vocabulary = int(vocabulary)
         self.eos = int(eos)
         self.target_embeddings = np.asarray(target_embeddings, np.float32)
@@ -366,6 +378,32 @@ class MultiViewTabularEncoder:
                 or (self.coordinates.shape[1] and self.coordinates.shape[1] <= self.context_dim)):
             raise ValueError('Coordinate concettuali incompatibili.')
         self.concept_dim = max(0, self.coordinates.shape[1] - self.context_dim)
+        self.bank = bank
+        self.contextual = contextual
+        if relation_keys is not None:
+            rk = np.asarray(relation_keys, np.float32)
+            if rk.ndim != 2 or rk.shape[0] != self.vocabulary or rk.shape[1] < 1:
+                raise ValueError('relation_keys incompatibili con il vocabolario.')
+            self.relation_keys = rk
+        else:
+            self.relation_keys = None
+        if contextual and (self.concept_dim or bank is not None or include_slot_products):
+            raise ValueError('Il contesto non può includere gruppi lessicali preassegnati.')
+        if (contextual and relation_keys is not None) != (content_weights is not None):
+            raise ValueError('Pesi dei simboli informativi mancanti o inattesi.')
+        if content_weights is not None:
+            w = np.asarray(content_weights, np.float32)
+            if (w.shape != (self.vocabulary,) or not np.isfinite(w).all() or np.any(w < 0)
+                    or w[self.eos] != 0 or not np.array_equal(w > 0, np.any(rk != 0, axis=1))):
+                raise ValueError('Pesi dei simboli informativi non validi.')
+            self.content_weights = w
+        self.salient_horizons = tuple(sorted({int(h) for h in (salient_horizons or ()) if int(h) >= 2}))
+        self.salience_thr = float(salience_thr)
+        from acan.core.composition import slot_product_width
+        self.include_slot_products = bool(
+            include_slot_products and self.bank is not None and self.bank.n_slots >= 3
+        )
+        self.slot_prod_width = (slot_product_width(self.bank) if self.include_slot_products else 0)
         self._names, self._slices = self._build_schema()
 
     def _build_schema(self):
@@ -373,9 +411,17 @@ class MultiViewTabularEncoder:
         start = 0
         names += [f'local_lag0_{j}' for j in range(self.context_dim)]
         names += [f'local_role0_{j}' for j in range(self.role_dim)]
+        slices['lag0'] = (start, len(names))
         for lag in range(1, self.max_local_order):
             names += [f'local_lag{lag}_{j}' for j in range(self.context_dim)]
         names += [f'local_mask_{lag}' for lag in range(1, self.max_local_order)]
+        # As for the continuation and role views, expose the second
+        # outgoing profile separately when the joint view needs compression.
+        from acan.core.perspectives import DEFAULT_VIEW_RANK
+        if self.contextual and self.context_dim + self.role_dim > DEFAULT_VIEW_RANK:
+            start_far = len(names)
+            names += [f'local_far0_{j}' for j in range(self.context_dim)]
+            slices['far'] = (start_far, len(names))
         if self.concept_dim:
             axes = ([f'concept_{j}' for j in range(self.concept_dim)]
                     + [f'residual_{j}' for j in range(self.context_dim)])
@@ -389,9 +435,100 @@ class MultiViewTabularEncoder:
 
         s_glob = len(names)
         names += [f'global_prefix_{j}' for j in range(self.context_dim)]
+        slices['topic_long'] = (s_glob, len(names))
         names += ['log_prefix_length', 'salience_0']
         slices['global'] = (s_glob, len(names))
+
+        if self.salient_horizons:
+            s_sal = len(names)
+            for h in self.salient_horizons:
+                names += [f'salient_{h}_{j}' for j in range(self.context_dim)]
+            slices['salient'] = (s_sal, len(names))
+
+        if self.relation_keys is not None:
+            s_rel = len(names)
+            names += [f'relation_{j}' for j in range(self.relation_keys.shape[1])]
+            slices['relation'] = (s_rel, len(names))
+            if self.contextual:
+                start = len(names)
+                names += [f'content_{j}' for j in range(self.relation_keys.shape[1])]
+                slices['content'] = (start, len(names))
+
+        if self.bank is not None:
+            s_bk = len(names)
+            for si in range(self.bank.n_slots):
+                d_s = int(self.bank.offsets[si + 1] - self.bank.offsets[si])
+                names += [f'bank_s{si}_{j}' for j in range(d_s)]
+            slices['bank'] = (s_bk, len(names))
+
+        if self.slot_prod_width > 0:
+            s_sp = len(names)
+            names += [f'slot_prod_{j}' for j in range(self.slot_prod_width)]
+            slices['slot_products'] = (s_sp, len(names))
+
         return names, slices
+
+    def perspective_view_groups(self):
+        """Structured, overlapping concept view groups for ``ConceptModel`` multi-perspective discovery."""
+        sl = self._slices
+        groups = []
+        lag0_a, lag0_b = sl['lag0']
+        loc_a, loc_b = sl['local']
+        groups.append(('lag0', list(range(lag0_a, lag0_b)), 0.5))
+        groups.append(('local', list(range(loc_a, loc_b)), 1.0))
+        if loc_b > lag0_b:
+            groups.append(('lag_past', list(range(lag0_b, loc_b)), 0.5))
+        if self.ema_horizons:
+            h0 = self.ema_horizons[0]
+            a, b = sl[f'ema_{h0}']
+            groups.append(('ema_short', list(range(a, b)), 0.5))
+        if 'topic_long' in sl:
+            a, b = sl['topic_long']
+            groups.append(('topic_long', list(range(a, b)), 0.5))
+        if 'salient' in sl:
+            a, b = sl['salient']
+            groups.append(('salient', list(range(a, b)), 0.5))
+        for name in ('relation', 'content', 'bank'):
+            if name in sl:
+                a, b = sl[name]
+                groups.append((name, list(range(lag0_a, lag0_b)) + list(range(a, b)), 0.5))
+        # A joint projection can discard either half of the current
+        # symbol's profile. Expose both subspaces when compression is needed.
+        from acan.core.perspectives import DEFAULT_VIEW_RANK
+        if lag0_b - lag0_a > DEFAULT_VIEW_RANK:
+            split = lag0_a + self.context_dim
+            outgoing = list(range(lag0_a, split))
+            groups.append(('continuation', outgoing, 0.5))
+            groups.append(('role', list(range(split, lag0_b)), 0.5))
+            if self.max_local_order > 1:
+                previous = list(range(lag0_b, lag0_b + self.context_dim))
+                groups.append(('order', outgoing + previous, 0.5))
+            if 'far' in sl:
+                groups.append(('far', list(range(*sl['far'])), 0.5))
+        return groups
+
+    def conditional_view_budgets(self):
+        """Per-view column slices and rank budgets for hybrid intra-concept conditional basis ``B_cond``."""
+        sl = self._slices
+        budgets = []
+        if 'local' in sl:
+            budgets.append(('local', sl['local'], 48))
+        if self.ema_horizons:
+            h0 = self.ema_horizons[0]
+            budgets.append((f'ema_{h0}', sl[f'ema_{h0}'], 24))
+        if 'topic_long' in sl:
+            budgets.append(('topic_long', sl['topic_long'], 32))
+        if 'salient' in sl:
+            budgets.append(('salient', sl['salient'], 48))
+        if 'relation' in sl:
+            budgets.append(('relation', sl['relation'], 48))
+        if 'content' in sl:
+            budgets.append(('content', sl['content'], self.relation_keys.shape[1]))
+        if 'bank' in sl:
+            budgets.append(('bank', sl['bank'], 64))
+        if 'slot_products' in sl:
+            budgets.append(('slot_products', sl['slot_products'], min(128, sl['slot_products'][1] - sl['slot_products'][0])))
+        return budgets
 
     @property
     def feature_names(self):
@@ -429,6 +566,41 @@ class MultiViewTabularEncoder:
         inclusive, _ = lfilter([alpha], [1., alpha - 1.], x, axis=0, zi=(1. - alpha) * initial)
         return np.vstack((initial, inclusive[:-1])).astype(np.float32), inclusive[-1].copy()
 
+    def _composition_rows(self, seg, state):
+        from acan.core.composition import (
+            concept_bank_rows,
+            relation_rows,
+            salient_trace_rows,
+            slot_tensor_products,
+        )
+
+        extra_parts = []
+        if self.salient_horizons:
+            sal_arr, state['sal_state'] = salient_trace_rows(
+                seg, self.far_embeddings, self.salience, self.salience_thr,
+                horizons=self.salient_horizons, state=state['sal_state'], eos=self.eos,
+            )
+            extra_parts.append(sal_arr)
+        if self.relation_keys is not None:
+            rk_seg = self.relation_keys[seg]
+            rel_arr, state['rel_state'] = relation_rows(rk_seg, rk_seg, state=state['rel_state'])
+            extra_parts.append(rel_arr)
+            if self.contextual:
+                content, state['content_state'] = salient_trace_rows(
+                    seg, self.relation_keys, self.content_weights, np.finfo(np.float32).tiny,
+                    horizons=(2,), state=state.get('content_state'), eos=self.eos,
+                )
+                extra_parts.append(content)
+        if self.bank is not None:
+            bk_arr, state['bank_state'] = concept_bank_rows(
+                seg, self.bank, state=state['bank_state'], eos=self.eos,
+            )
+            extra_parts.append(bk_arr)
+            if self.slot_prod_width > 0:
+                extra_parts.append(slot_tensor_products(bk_arr, self.bank))
+
+        return np.hstack(extra_parts) if extra_parts else np.zeros((len(seg), 0), np.float32)
+
     def _segment_views(self, seg, state=None):
         """Carry the sufficient statistics across blocks of an EOS-free segment."""
         if state is None:
@@ -453,6 +625,8 @@ class MultiViewTabularEncoder:
             masks.append(mask)
         state['history'] = recent[-self.max_local_order:].tolist()
         lag_blocks.extend(masks)
+        if 'far' in self._slices:
+            lag_blocks.append(ex2)
         if self.concept_dim:
             z = self.coordinates[seg]
             past, state['previous'] = self._trace(z, 8, state['previous'])
@@ -470,12 +644,16 @@ class MultiViewTabularEncoder:
         glob_arr = ec[:-1] / np.maximum(wc[:-1], 1e-6)
         log_pos = np.log1p(np.arange(pos, pos + T).astype(np.float32))[:, None]
         global_x = np.hstack([glob_arr, log_pos, gs])
-        return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views, global_x=global_x)
 
-    def blocks(self, ids, size=8192):
+        extra_x = self._composition_rows(seg, state)
+        return dict(local_x=np.hstack(lag_blocks), ema_views=ema_views,
+                    global_x=global_x, extra_x=extra_x)
+
+    def blocks(self, ids, size=8192, *, state=None):
         """Yield (start, views) with bounded workspace. Only EOS resets the prefix."""
         ids = np.asarray(ids, np.int64).reshape(-1)
-        state = self.initial_state()
+        if state is None:
+            state = self.initial_state()
         for start in range(0, len(ids), size):
             block = ids[start:start + size]
             if block.min() < 0 or block.max() >= self.vocabulary:
@@ -487,10 +665,17 @@ class MultiViewTabularEncoder:
             offset = 0
             for stop in cuts:
                 yield start + offset, self._segment_views(block[offset:stop], state)
-                state = self.initial_state()
+                state.update(self.initial_state())
                 offset = stop
             if offset < len(block):
                 yield start + offset, self._segment_views(block[offset:], state)
+
+    def _extra_width(self):
+        return (len(self.salient_horizons) * self.context_dim
+                + (self.relation_keys.shape[1] if self.relation_keys is not None else 0)
+                + (self.relation_keys.shape[1] if self.content_weights is not None else 0)
+                + (self.bank.width if self.bank is not None else 0)
+                + self.slot_prod_width)
 
     def extract_views(self, ids):
         """Extract causal view arrays across ``ids``, resetting causal state right after every ``eos``."""
@@ -501,6 +686,7 @@ class MultiViewTabularEncoder:
                 local_x=np.zeros((0, self._slices['local'][1] - self._slices['local'][0]), np.float32),
                 ema_views={h: np.zeros((0, self.context_dim), np.float32) for h in self.ema_horizons},
                 global_x=np.zeros((0, self.context_dim + 2), np.float32),
+                extra_x=np.zeros((0, self._extra_width()), np.float32),
             )
         parts = [views for _, views in self.blocks(ids)]
         if len(parts) == 1:
@@ -509,6 +695,7 @@ class MultiViewTabularEncoder:
             local_x=np.vstack([p['local_x'] for p in parts]),
             ema_views={h: np.vstack([p['ema_views'][h] for p in parts]) for h in self.ema_horizons},
             global_x=np.vstack([p['global_x'] for p in parts]),
+            extra_x=np.vstack([p['extra_x'] for p in parts]),
         )
 
     def compact_features_from_views(self, views, positions=None):
@@ -521,6 +708,9 @@ class MultiViewTabularEncoder:
         for h in self.ema_horizons:
             blocks.append(views['ema_views'][h][sl])
         blocks.append(views['global_x'][sl])
+        ex = views.get('extra_x')
+        if ex is not None and ex.shape[1] > 0:
+            blocks.append(ex[sl])
         return np.hstack(blocks).astype(np.float32)
 
     def compact_row_from_snap(self, snap):
@@ -529,6 +719,9 @@ class MultiViewTabularEncoder:
         for h in self.ema_horizons:
             parts.append(snap['ema_views'][h])
         parts.append(snap['global_x'])
+        ex = snap.get('extra_x')
+        if ex is not None and len(ex):
+            parts.append(ex)
         return np.concatenate(parts).astype(np.float32)
 
     def features_document(self, ids, positions=None):
@@ -586,10 +779,14 @@ class MultiViewTabularEncoder:
             glob_num=np.zeros(self.context_dim, np.float32),
             glob_den=np.float32(0.),
             pos_in_doc=0,
+            sal_state=None,
+            rel_state=None,
+            bank_state=None,
+            content_state=None,
         )
 
     def step_views(self, state, token, record=True):
-        """Advance causal streaming state by one ``token`` in ``O(D)`` time and return structured view snapshot."""
+        """Advance one token with fixed-size state, including the quadratic key moment."""
         token = int(token)
         if token < 0 or token >= self.vocabulary:
             raise ValueError('Token fuori vocabolario nello stato streaming.')
@@ -618,6 +815,8 @@ class MultiViewTabularEncoder:
                 masks.append(np.float32(0.0))
         local_x = np.concatenate(lag_blocks + ([np.asarray(masks, np.float32)] if masks else [])).astype(np.float32)
 
+        if 'far' in self._slices:
+            local_x = np.concatenate((local_x, ex2_t))
         previous = state['previous']
         if self.concept_dim:
             z = self.coordinates[token]
@@ -632,6 +831,10 @@ class MultiViewTabularEncoder:
                      for h in self.ema_horizons}
         glob_vec = glob_num / max(glob_den, floor)
         global_x = np.concatenate([glob_vec, np.array([np.log1p(np.float32(pos)), g_t], np.float32)])
+
+        tok_arr = np.array([token], dtype=np.int64)
+        composition_state = state.copy()
+        extra_x = self._composition_rows(tok_arr, composition_state)[0]
 
         if token == self.eos:
             next_state = self.initial_state()
@@ -652,9 +855,13 @@ class MultiViewTabularEncoder:
                 glob_num=glob_num,
                 glob_den=glob_den,
                 pos_in_doc=pos + 1,
+                sal_state=composition_state.get('sal_state'),
+                rel_state=composition_state.get('rel_state'),
+                content_state=composition_state.get('content_state'),
+                bank_state=composition_state.get('bank_state'),
             )
 
-        return dict(local_x=local_x, ema_views=ema_views, global_x=global_x), next_state
+        return dict(local_x=local_x, ema_views=ema_views, global_x=global_x, extra_x=extra_x), next_state
 
     def step(self, state, token):
         """Advance causal state by one ``token`` and return ``(feature_row, next_state)``."""

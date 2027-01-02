@@ -176,11 +176,12 @@ class LongTrainingPageTest(unittest.TestCase):
             self.assertIn(text, page)
         self.assertIn('Ancora nessuna risposta', str(answers_view([])))
         entries = [dict(step=100, validation_nll=3.4, answers=[dict(question='Ciao!', answer='ciao ciao ciao')]),
-                   dict(step=200, validation_nll=3.2, answers=[dict(question='Ciao!', answer='Ciao! Come posso aiutarti?')])]
+                   dict(step=200, seconds=17.5, validation_nll=3.2, answers=[dict(question='Ciao!', answer='Ciao! Come posso aiutarti?')])]
         page = str(answers_view(entries))
         self.assertIn('ciao ciao ciao', page)
         self.assertIn('Come posso aiutarti?', page)
         self.assertIn('confronto con il passo 100', page)
+        self.assertIn('17.5 secondi per generare le risposte', page)
 
 
 class ContractTest(unittest.TestCase):
@@ -451,12 +452,87 @@ class StructureProgressTest(unittest.TestCase):
                     checkpoints=None, token_bytes=1024, corpus_bytes=2048,
                     disk_free=10 * 1024 ** 3, disk_total=20 * 1024 ** 3)
         fp_html = str(footprint_view(item))
-        self.assertIn('ACAN 14.1', fp_html)
+        self.assertIn('ConceptModel · lettura precedente', fp_html)
         self.assertIn('357 concetti nel sottospazio predittivo', fp_html)
         self.assertIn('23 concetti (livello 3)', fp_html)
         self.assertIn('automatico dalla RAM', fp_html)
         self.assertNotIn('L²(π)', fp_html)
         self.assertNotIn('predecessori discreti', fp_html)
+        progress['network'].update(pure_concepts=True, disc_concepts=0, bank_slots=3,
+                                   perspectives=[dict(name='local', leaves=10, alpha=.25, conditional=True)])
+        progress['structure']['disc_concepts'] = 0
+        updated = str(footprint_view(item))
+        self.assertIn('lettura multi-concetto', updated)
+        self.assertIn('Gruppi lessicali', updated)
+        self.assertIn('contesto locale · 10 foglie · α = 0.25 · condizionamento', updated)
+        self.assertNotIn('Modulazione', updated)
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_tabular_live_weights_keep_their_measurement_time_and_score_label(self):
+        from acan.lm.tabular_trainer import _update_view_report
+        from acan.vis.long_training import footprint_view, guide, queue_table
+        shape = dict(dim=128, predictor_columns=887, table_columns=1015, bank_slots=16,
+                     horizon_names=['lag_0..3', 'ema_64', 'banca_concetti(16)'], pure_concepts=True)
+        measured = [dict(name='bank', leaves=64, alpha=.25, conditional=False),
+                    dict(name='relation', leaves=32, alpha=0., conditional=True)]
+        _update_view_report(shape, measured, 1000)
+        _update_view_report(shape, [dict(v, leaves=70, alpha=None, conditional=False) for v in measured], 1200)
+        self.assertEqual(shape['perspectives'][0]['leaves'], 70)
+        cfg = dict(total_steps=20, series=dict(id='q1', variant='queue', order=0, label='Testo'))
+        progress = dict(network=shape, step=0, reading=dict(vocabulary=32000), concepts_per_level=[4, 17],
+                        tabular_next=True, validation_nll=6.1, live_calibration_nll=6.1, trace_kind='calibration',
+                        network_trace=[[0., 10.37], [1., 6.4], [2., 6.1]], calibration_rows=1200,
+                        structure=dict(phase='learn', done=1200, piece=12000, label='risposte di prova'))
+        job = dict(config=cfg, status='running', checkpoint=None, progress=progress)
+        page = str(footprint_view(job))
+        for expected in ('Ultima misura a 1,000 righe', 'Viste che contribuiscono direttamente · 1 su 2', 'Peso diretto zero · relazioni',
+                         '887 colonne', '16 gruppi lessicali', 'limite di 16 gruppi', '4 token più recenti', 'genera le risposte',
+                         'variazione -0.300', 'NLL · calibrazione', 'Nessun salvataggio finale'):
+            self.assertIn(expected, page)
+        for wrong in ('banca_concetti', 'lag_0', 'Concetti attivi', 'testo mai visto', 'Dimensione checkpoint'):
+            self.assertNotIn(wrong, page)
+        self.assertIn('6.100 · calibrazione', str(queue_table([job])))
+        self.assertIn('200.000 righe', page)
+        message = str(guide(dict(jobs=[job]), []))
+        self.assertNotIn('passo 0', message)
+        self.assertIn('La lettura riprenderà', message)
+        job.update(status='completed', checkpoint='step-20')
+        progress.update(validation_nll=6.3, step=20)
+        progress.pop('structure')
+        self.assertIn('6.300 · validazione', str(queue_table([job])))
+        self.assertIn('NLL · validazione', str(footprint_view(job)))
+        _update_view_report(shape, [], 1300)
+        self.assertNotIn('measured_rows', shape)
+        self.assertNotIn('measured_views', shape)
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_contextual_encoding_explains_the_row_without_fixed_groups(self):
+        from acan.vis.long_training import footprint_view
+        shape = dict(dim=64, predictor_columns=400, table_columns=464, bank_slots=0,
+                     horizon_names=['lag_0..3', 'simboli_informativi'], pure_concepts=True,
+                     perspectives=[dict(name='content', leaves=7, alpha=.3, conditional=False)])
+        progress = dict(network=shape, step=1, tabular_next=True, concepts_per_level=[2, 4])
+        page = str(footprint_view(dict(config=dict(total_steps=2), progress=progress, status='running')))
+        self.assertIn('identità nel contesto', page)
+        self.assertIn('all’intera riga', page)
+        self.assertNotIn('gruppi lessicali', page.lower())
+        self.assertNotIn('simboli_informativi', page)
+
+    @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_multi_concept_answer_uses_actual_layer_ids_and_memberships(self):
+        from acan.vis.long_training import answer_walk_view
+        step = dict(position=1, logp=-.5, active_slots=[dict(slot=1, word='cane')],
+                    perspectives=[dict(name='local', concept=10, alpha=.3, membership=.82)],
+                    levels=[dict(level=4, effect=.4, says=[('abbaia', .61)],
+                                 lit=[dict(id='L4_C3', membership=.73), dict(id='L4_C8', membership=.27)])])
+        path = dict(words=['cane', 'abbaia'], steps=[step], concept_reading=True)
+        data = dict(paths=[path], questions=['cane'], step=5)
+        body, figure, detail = answer_walk_view(data, dict(trail=['token:1']))
+        self.assertIn('G1 «cane»', str(body))
+        self.assertIn('contesto locale', str(body))
+        self.assertEqual(list(figure.data[0].x), [.73, .27])
+        self.assertIn('L4_C8', str(detail))
+        self.assertNotIn('memoria del documento', str(body))
 
     def test_cap_trace_preserves_full_long_training_horizon(self):
         from acan.lm.tabular_trainer import _cap_trace

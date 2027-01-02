@@ -145,7 +145,9 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             docs.append(np.asarray(seq, dtype=np.int64))
         train_docs, cal_docs, test_docs = docs[:150], docs[150:168], docs[168:]
 
-        lm = TabularNextTokenModel(V, eos=0, embed_dim=16, seed=3)
+        lm = TabularNextTokenModel(V, eos=0, embed_dim=16, discriminative=True, seed=3)
+        # Exercise the historical checkpoint with its original three-lag schema.
+        lm._ensure_causal_encoder(train_docs, codec='deviance')
         lm.fit(train_docs, calibration_sequences=cal_docs)
         head = lm.model.observed_targets['y']
         self.assertIsNotNone(head.get('discriminative'))
@@ -244,7 +246,8 @@ class DiscriminativeOperatorTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             ckpt1 = os.path.join(td, 'corpus1.safetensors')
-            m1 = TabularNextTokenModel(V, eos=0, embed_dim=16, seed=5)
+            m1 = TabularNextTokenModel(V, eos=0, embed_dim=16, discriminative=True, seed=5)
+            m1._ensure_causal_encoder(corpus1, codec='deviance')
             m1.fit(corpus1, calibration_sequences=cal1)
             self.assertIsNotNone(m1.model.observed_targets['y'].get('discriminative'))
             rows1 = int(m1.model.rows)
@@ -258,7 +261,7 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             self.assertEqual(cont_state['model']['_prior_rows'], rows1)
             self.assertIsNotNone(cont_state['model']['outcome']['disc'])
 
-            m2 = TabularNextTokenModel(V, eos=0, embed_dim=16, seed=5)
+            m2 = TabularNextTokenModel(V, eos=0, embed_dim=16, discriminative=True, seed=5)
             m2.fit(corpus2, calibration_sequences=cal2, resume=cont_state)
             rows2 = int(m2.model.rows)
             self.assertGreater(rows2, 10_000)
@@ -326,7 +329,20 @@ class DiscriminativeOperatorTests(unittest.TestCase):
             s2 = store.job(j2['id'])
             self.assertEqual(s2['status'], 'completed', msg=s2.get('error'))
             self.assertTrue(s2['checkpoint'])
-            self.assertGreater(int(s2['progress']['tokens_trained']), int(s1['progress']['tokens_trained']))
+            cumulative = 0
+            for job, passes in ((s1, 1), (s2, 2)):
+                source = store.directory('jobs', job['id']) / 'train.bin'
+                rows = min(source.stat().st_size // 4, base_cfg['tabular_max_tokens']) * passes
+                cumulative += rows
+                self.assertEqual(job['progress']['tokens_trained'], rows)
+                self.assertTrue(job['progress']['network']['pure_concepts'])
+            path = store.directory('jobs', s2['id']) / 'checkpoints' / s2['checkpoint']
+            final = TabularNextTokenModel.load(path / 'model.pkl')
+            self.assertEqual(final.model.rows, cumulative)
+            self.assertTrue(final.model._perspective_counts)
+            for layers in final.model._perspective_counts:
+                for counts in layers:
+                    self.assertEqual(int(counts.sum()), cumulative)
 
 
 if __name__ == '__main__':

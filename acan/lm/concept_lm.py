@@ -1,9 +1,9 @@
-"""Memory budget helpers and retired-checkpoint guard for the ACAN 14.1 generative worker."""
+"""Memory budget helpers and retired-checkpoint guard for the ACAN 15 generative worker."""
 from pathlib import Path
 
 OLD_CHECKPOINT = ('Questo checkpoint è stato salvato con un modello generativo precedente '
                   '(contatore di suffissi, rete a concetti o modello a coppie) che non fa più parte '
-                  'del prodotto. Riaddestra il progetto con il modello tabellare unificato ACAN 14.1.')
+                  'del prodotto. Riaddestra il progetto con il modello tabellare unificato ACAN 15.')
 
 
 def memory_limit():
@@ -34,7 +34,7 @@ def from_checkpoint_arrays(arrays, budget_bytes=None):
 
 
 def load(directory, expected=None, budget_bytes=None):
-    """Load a verified unified ACAN 14.1 checkpoint or refuse retired legacy checkpoints."""
+    """Load a verified unified ACAN 15 checkpoint or refuse retired legacy checkpoints."""
     from . import checkpoints
     directory = Path(directory)
     checkpoints.verify(directory, expected)

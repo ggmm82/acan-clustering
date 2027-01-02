@@ -134,11 +134,13 @@ class CodecTest(unittest.TestCase):
 
     def test_the_table_is_the_context_columns_and_the_next_symbol(self):
         model = self.model
-        self.assertGreater(model.encoder.concept_dim, 0)
+        self.assertEqual(model.encoder.concept_dim, 0)
+        self.assertIsNone(model.encoder.bank)
+        self.assertTrue(model.encoder.contextual)
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
-        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'concept_', 'residual_', 'ema_', 'global_prefix',
-                    'log_prefix_length', 'salience_0')
+        prefixes = ('local_lag', 'local_far0_', 'local_role0_', 'local_mask', 'ema_', 'global_prefix',
+                    'log_prefix_length', 'salience_0', 'salient_', 'relation_', 'content_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
         self.assertIsNotNone(model.model.projection)                       # target-aware routing subspace
@@ -340,6 +342,29 @@ class ResumableFitTest(unittest.TestCase):
         self.assertTrue(all(st['codec'] == 'sppmi' for st in saved))
         np.testing.assert_array_equal(old.encoder.target_embeddings, fresh.encoder.target_embeddings)
         np.testing.assert_allclose(old.logp(self.docs[22]), fresh.logp(self.docs[22]), rtol=1e-5, atol=1e-5)
+
+    def test_pause_between_periodic_saves_keeps_the_reported_chunk(self):
+        from acan.lm.tabular_lm import TrainingPaused
+        checkpoints, paused = {}, []
+
+        def progress(event):
+            if event.get('phase') == 'learn' and event.get('levels'):
+                paused.append(event['rows'])
+                raise TrainingPaused()
+
+        options = dict(embed_dim=12, max_concepts=24, seed=5, refine_rows=200, chunk_rows=150)
+        lm = UnifiedTabularLM(self.vocab, **options)
+        with self.assertRaises(TrainingPaused):
+            lm.fit(self.docs[:18], calibration_sequences=self.docs[18:22], progress=progress,
+                   checkpoint=lambda phase, state: checkpoints.update({phase: state}),
+                   checkpoint_rows=10_000_000)
+        snapshot = checkpoints['learn']
+        self.assertEqual(snapshot['rows'], paused[0])
+        self.assertTrue(snapshot['model']['perspectives'])
+        self.assertIn('text_encoder', snapshot)
+        resumed = UnifiedTabularLM(self.vocab, **options)
+        resumed.fit(self.docs[:18], calibration_sequences=self.docs[18:22], resume=snapshot)
+        self.assertEqual(resumed.model.rows, sum(len(d)-1 for d in self.docs[:18]))
 
     def test_mid_pass_checkpoint_rows_resumes_to_identical_model(self):
         import copy
