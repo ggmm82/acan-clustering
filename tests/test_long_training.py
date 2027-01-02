@@ -506,6 +506,18 @@ class StructureProgressTest(unittest.TestCase):
         self.assertNotIn('measured_views', shape)
 
     @unittest.skipUnless(UI, 'Requires the ui extra')
+    def test_contextual_encoding_explains_the_row_without_fixed_groups(self):
+        from acan.vis.long_training import footprint_view
+        shape = dict(dim=64, predictor_columns=400, table_columns=464, bank_slots=0,
+                     horizon_names=['lag_0..3', 'simboli_informativi'], pure_concepts=True,
+                     perspectives=[dict(name='content', leaves=7, alpha=.3, conditional=False)])
+        progress = dict(network=shape, step=1, tabular_next=True, concepts_per_level=[2, 4])
+        page = str(footprint_view(dict(config=dict(total_steps=2), progress=progress, status='running')))
+        self.assertIn('identità nel contesto', page)
+        self.assertIn('all’intera riga', page)
+        self.assertNotIn('gruppi lessicali', page.lower())
+        self.assertNotIn('simboli_informativi', page)
+
     def test_multi_concept_answer_uses_actual_layer_ids_and_memberships(self):
         from acan.vis.long_training import answer_walk_view
         step = dict(position=1, logp=-.5, active_slots=[dict(slot=1, word='cane')],

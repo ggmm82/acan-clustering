@@ -192,7 +192,7 @@ def tabular_card(job, state, config, texts, licence, test):
         '3. **Conditional & orthogonal readings:** combines hierarchical Dirichlet-smoothed leaf distributions with '
         'closed-form empirical-Bayes within-concept linear operators, residual innovation coordinates, and '
         'complementary orthogonal conceptual perspectives.',
-        ('4. **Context columns:** learned lexical groups, relations and salient traces enrich the same causal row.'
+        ('4. **Context columns:** the graph learns concepts from causal rows containing salient traces and ordered relations.'
          if config.get('pure_concepts') else '4. **Legacy checkpoint:** includes a discriminative reading.'),
         '5. **Streaming inference:** the cursor updates bounded state for each new token.',
         '',
@@ -208,7 +208,7 @@ def tabular_card(job, state, config, texts, licence, test):
         f"| Hierarchical layers ({len(levels)}) | {' → '.join(f'{k:,}' for k in levels) if levels else '—'} |",
         f"| Total discovered concepts | {config.get('total_concepts', 0):,} |",
         f"| Conditional operator (`K_cond`) | {config.get('cond_concepts', 0):,} concepts |",
-        f"| Lexical groups | {config.get('bank_slots', 0)} |",
+        *([f"| Lexical groups | {config['bank_slots']} |"] if config.get('bank_slots') else []),
         f"| Concept views | {len(config.get('perspectives') or [])} |",
         *([] if config.get('pure_concepts') else [f"| Legacy modulation | {disc_txt} |"]),
         f"| Total parameters | {config.get('parameters', 0):,} |",

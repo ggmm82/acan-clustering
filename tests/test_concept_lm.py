@@ -122,7 +122,7 @@ class UnifiedQueueLifecycleTests(unittest.TestCase):
                     self.assertEqual(cfg_exp['model_type'], 'acan-tabular')
                     self.assertEqual(cfg_exp['weights_file'], 'model.safetensors')
                     self.assertEqual(cfg_exp['acan_version'], '15.0.0')
-                    self.assertTrue(cfg_exp['checkpoint_format'].endswith('/v10'))
+                    self.assertTrue(cfg_exp['checkpoint_format'].endswith('/v11'))
                     self.assertTrue(cfg_exp['pure_concepts'])
                     self.assertNotIn('Concept-FiLM', card)
 

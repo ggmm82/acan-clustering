@@ -134,11 +134,13 @@ class CodecTest(unittest.TestCase):
 
     def test_the_table_is_the_context_columns_and_the_next_symbol(self):
         model = self.model
-        self.assertGreater(model.encoder.concept_dim, 0)
+        self.assertEqual(model.encoder.concept_dim, 0)
+        self.assertIsNone(model.encoder.bank)
+        self.assertTrue(model.encoder.contextual)
         frame = model._table(self.ids)
         self.assertEqual(len(frame.columns), len(model._names))
-        prefixes = ('local_lag', 'local_role0_', 'local_mask', 'concept_', 'residual_', 'ema_', 'global_prefix',
-                    'log_prefix_length', 'salience_0', 'salient_', 'relation_', 'bank_s', 'slot_prod_')
+        prefixes = ('local_lag', 'local_far0_', 'local_role0_', 'local_mask', 'ema_', 'global_prefix',
+                    'log_prefix_length', 'salience_0', 'salient_', 'relation_', 'content_')
         self.assertEqual([n for n in model._names if not n.startswith(prefixes)], [])
         self.assertEqual(list(model.model.encoder.categorical), [])        # no hidden bigram identity table
         self.assertIsNotNone(model.model.projection)                       # target-aware routing subspace

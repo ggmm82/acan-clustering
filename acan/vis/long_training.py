@@ -198,11 +198,11 @@ def _word(words, j):
     return (words[j].replace('\n', '⏎') if 0 <= j < len(words) else '?').strip() or '·'
 
 
-_VIEW_NAMES = dict(lag0='ultimo token', local='contesto locale', lag_past='token precedenti',
+_VIEW_NAMES = dict(lag0='ultimo token', local='contesto locale', lag_past='altri profili locali',
                    ema_short='traccia breve', topic_long='prefisso', salient='token salienti',
-                   relation='relazioni', bank='gruppi lessicali',
+                   relation='relazioni', content='identità nel contesto', bank='gruppi lessicali',
                    continuation='cosa tende a seguire il token', role='in quali contesti compare',
-                   order='ordine dei due profili recenti')
+                   far='continuazioni a distanza', order='ordine dei due profili recenti')
 
 
 def _view_name(view):
@@ -840,6 +840,7 @@ def _adaptation_summary(event):
 def _context_description(horizons):
     parts, scales = [], []
     labels = {'prefisso_intero': 'riassunto del testo già letto', 'tracce_salienti': 'token in evidenza',
+              'simboli_informativi': 'traccia dei simboli informativi',
               'relazioni': 'ordine delle associazioni', 'interazioni': 'combinazioni di gruppi'}
     for name in horizons:
         lag = re.fullmatch(r'lag_0\.\.(\d+)', name)
@@ -867,6 +868,10 @@ def _prediction_guide(shape, levels, views, target_dim, table_cols, legacy):
     groups = (f"La codifica usa {slots} gruppi lessicali di token simili. "
               "Il limite di 16 gruppi vale solo per la codifica."
               if slots and not legacy else '')
+    if 'simboli_informativi' in (shape.get('horizon_names') or []):
+        groups = ("Una traccia distingue simboli che compaiono in frasi simili, per esempio due nomi. "
+                  "Il grafo assegna i concetti all’intera riga. La stessa parola può quindi attivare "
+                  "concetti diversi al cambiare del contesto.")
     hierarchy = (f"Il grafo ha {len(levels)} livelli. " if levels else '')
     hierarchy += ("Il modello confronta la riga con i concetti appresi, dal generale al particolare. "
                   "Nell’esempio possono contare sia l’animale sia l’azione di bere.")
@@ -983,7 +988,7 @@ def _tabular_footprint_view(item):
             ('Concetti per livello', levels_txt),
             ('Operatore condizionale (K_cond)', f'{int(cond_concepts):,} concetti nel sottospazio predittivo' if cond_concepts else '—'),
             *([('Modulazione del checkpoint precedente', disc_txt)] if legacy else []),
-            ('Gruppi lessicali della codifica', str(shape.get('bank_slots', '—'))),
+            *([('Gruppi lessicali della codifica', str(shape['bank_slots']))] if shape.get('bank_slots') else []),
             *([('Come leggere le viste', 'Le foglie sono i concetti più specifici di ciascuna vista. '
                 'Il peso α regola il contributo diretto alla previsione. Non è una percentuale. '
                 'Il condizionamento indica quale vista sceglie il concetto per la correzione locale.')] if views else []),

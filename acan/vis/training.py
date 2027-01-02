@@ -3,10 +3,9 @@ import multiprocessing as mp
 import threading
 import time
 
-from acan import AlgebraicClusterLearner, GraphClusterModel
-
 
 def train_native(data, labels, options, report=None):
+    from acan import AlgebraicClusterLearner, GraphClusterModel
     normalized, minmax = GraphClusterModel.normalizeData(GraphClusterModel.full_dummies(data))
     graph = GraphClusterModel()
     graph.minMax, graph.labels = minmax, list(labels)
@@ -76,6 +75,7 @@ class NativeTraining:
     def nLearn(self, **unused):
         payload = run_isolated(_worker, (self.data, self.labels, self.options, self.base_model, self.branch), self._stop,
                                on_progress=lambda facts: setattr(self, 'status', facts))
+        from acan import GraphClusterModel
         self.graph = GraphClusterModel.loadModel(payload)
 
 

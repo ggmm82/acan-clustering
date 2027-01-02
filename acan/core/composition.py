@@ -1,4 +1,4 @@
-"""Pure-concept algebraic composition: ConceptBank slots, role binding, and salient frozen traces.
+"""Causal numeric columns for the shared graph. ConceptBank is for legacy checkpoints.
 
 Lexical contrasts, ordered second moments and traces use fixed-size state.
 The size of the relation matrix is quadratic in the key dimension, independent
@@ -21,7 +21,7 @@ def whole_word_mask(vocabulary, decode=None, eos=0):
     When ``decode`` is not provided (e.g. synthetic integer vocabularies), all non-EOS tokens
     are valid. When a tokenizer ``decode`` callback is supplied, only standalone word tokens
     (starting a word or clean alphabetic tokens of length >= 2 without replacement chars) qualify
-    for autonomous ``ConceptBank`` slots.
+    for the informative-symbol columns.
     """
     V = int(vocabulary)
     mask = np.ones(V, dtype=bool)
@@ -304,21 +304,26 @@ def slot_tensor_products(bank_rows, bank, max_slots=6, max_dim=4):
     return np.hstack(parts).astype(np.float32, copy=False)
 
 
-def bank_binding_keys(bank, d_key, active_slots=None, seed=0, informative=None):
-    """Represent informative symbols exactly when their indicators fit.
+def symbol_keys(informative, width, seed):
+    """Project symbol indicators, without clustering or selecting a subset of types."""
+    active = np.flatnonzero(informative)
+    if not len(active):
+        return None
+    keys = np.zeros((len(informative), min(width, len(active))), dtype=np.float32)
+    if len(active) <= width:
+        keys[active, np.arange(len(active))] = 1
+    else:
+        z = np.random.default_rng(seed).standard_normal((len(active), width))
+        z /= np.maximum(np.linalg.norm(z, axis=1, keepdims=True), 1e-12)
+        keys[active] = z
+    return keys
 
-    Otherwise compress within the selected lexical groups. An explicit slot
-    restriction always takes priority over the full dictionary mask.
-    """
+
+def bank_binding_keys(bank, d_key, active_slots=None, seed=0):
+    """Reconstruct the projected keys of a legacy partial fit."""
     if bank is None:
         return None
     d_key = max(1, int(d_key))
-    if active_slots is None and informative is not None:
-        active = np.flatnonzero(informative)
-        if 0 < len(active) <= d_key:
-            keys = np.zeros((len(informative), len(active)), dtype=np.float32)
-            keys[active, np.arange(len(active))] = 1
-            return keys
     V = len(bank.slot_of)
     if active_slots is None:
         slots = list(range(bank.n_slots))
@@ -428,7 +433,7 @@ def concept_bank_rows(ids, bank, state=None, eos=0):
 def relation_rows(z, attributes, state=None):
     """Ordered second moment of concept contrasts with exact frozen readout across filler tokens."""
     z64 = np.asarray(z, dtype=np.float64)
-    attr64 = np.asarray(attributes, dtype=np.float64)
+    attr64 = z64 if attributes is z else np.asarray(attributes, dtype=np.float64)
     n, d = z64.shape
     width = attr64.shape[1]
     if state is None:
@@ -461,35 +466,39 @@ def relation_rows(z, attributes, state=None):
         rows = z64[start:stop]
         t_len = len(rows)
         hist, _ = lfilter([1.0], [1.0, -decay], rows, axis=0, zi=(decay * past)[None, :])
-        previous = np.vstack((past, hist[:-1]))
-        products = np.einsum('ij,ik->ijk', previous, attr64[start:stop])
-        products[0] += moment
-        np.cumsum(products, axis=0, out=products)
-
+        # Decay the prefix at every position. Only nonzero attributes
+        # change the second moment, and only nonzero keys need a read.
         active = np.flatnonzero(np.einsum('ij,ij->i', rows, rows) > 1e-24)
+        attrs = attr64[start:stop]
+        updates = np.flatnonzero(np.any(attrs, axis=1))
+        if len(updates):
+            previous = np.vstack((past, hist[:-1]))[updates]
+            # Contiguous time axis for the cumulative sum. Slice zero is
+            # the incoming moment, before the first update in this block.
+            products = np.empty((d, width, len(updates) + 1), dtype=np.float64)
+            products[:, :, 0] = moment
+            np.einsum('ij,ik->jki', previous, attrs[updates], out=products[:, :, 1:])
+            np.cumsum(products, axis=2, out=products)
+            if len(active):
+                before = np.searchsorted(updates, active, side='left')
+                resp = np.einsum('ij,ijk->ik', rows[active], products.transpose(2, 0, 1)[before])
+            moment = products[:, :, -1].copy()
+        elif len(active):
+            resp = rows[active] @ moment
         if len(active):
-            resp = np.empty((len(active), width), dtype=np.float64)
-            if active[0] == 0:
-                resp[0] = rows[0] @ moment
-                if len(active) > 1:
-                    resp[1:] = np.einsum('ij,ijk->ik', rows[active[1:]], products[active[1:] - 1])
-            else:
-                resp[:] = np.einsum('ij,ijk->ik', rows[active], products[active - 1])
             rn = np.linalg.norm(resp, axis=1)
-            hit_mask = rn > 1e-8
-            if hit_mask.any():
-                hits = active[hit_mask]
-                vals = resp[hit_mask] / np.maximum(1.0, rn[hit_mask, None])
+            mask = rn > 1e-8
+            if mask.any():
+                vals = resp[mask] / np.maximum(1.0, rn[mask, None])
                 all_vals = np.vstack((trace[None, :], vals))
-                pos_map = np.searchsorted(hits, np.arange(t_len), side='right')
-                result[start:stop] = all_vals[pos_map].astype(np.float32)
+                pos_map = np.searchsorted(active[mask], np.arange(t_len), side='right')
+                result[start:stop] = all_vals[pos_map]
                 trace = vals[-1].copy()
             else:
-                result[start:stop] = trace.astype(np.float32)
+                result[start:stop] = trace
         else:
-            result[start:stop] = trace.astype(np.float32)
+            result[start:stop] = trace
         past = hist[-1].copy()
-        moment = products[-1].copy()
     return result, (past, moment, trace)
 
 
@@ -538,7 +547,9 @@ def salient_trace_rows(ids, embeddings, salience, threshold, horizons=(4, 16), s
     if n == 0 or n_h == 0:
         return np.zeros((n, n_h * d), dtype=np.float32), (nums, dens)
 
-    floor = 1e-6
+    # A rare type can outweigh a very common one by more than 10^6.
+    # Only the empty trace should need a floor when normalizing these weights.
+    floor = np.finfo(np.float64).tiny
     thr = float(threshold)
     sal_ids = salience[ids]
     valid = (ids != int(eos)) & (sal_ids >= thr)

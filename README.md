@@ -11,15 +11,15 @@ OpenBLAS multi-thread), PyTorch opzionale. Richiede Python 3.12 o successivo.
 
 Il modello tabellare `ConceptModel` scopre gruppi di osservazioni, ne conserva le statistiche e può prevedere una colonna mancante. Per il testo ogni prefisso diventa una riga e il token successivo è l’esito categoriale. La [guida del modello](acan/MODEL.md) alimenta le schede **Matematica** e **Informatica**.
 
-- **Dal testo alla tabella.** I profili dei simboli e le loro appartenenze si stimano sul testo di addestramento. L’ordine locale, le tracce su scale diverse, i gruppi lessicali e le relazioni ordinate descrivono il prefisso. Il simbolo da predire resta fuori dalle colonne di riconoscimento.
+- **Dal testo alla tabella.** Il testo di addestramento determina i profili dei simboli e il peso delle loro identità. L’ordine locale, le tracce su scale diverse e le relazioni ordinate descrivono il prefisso. Il grafo assegna i concetti a ogni riga, così la stessa parola può attivare concetti diversi in frasi diverse. Il simbolo da predire resta fuori dalle colonne di riconoscimento.
 - **Dalla tabella ai concetti.** Il grafo principale collega concetti generali e specifici, anche con più genitori. Le viste considerano gruppi di colonne e possono riconoscere concetti diversi per la stessa riga. I loro conteggi riguardano il medesimo esito.
 - **Dai concetti alla previsione.** Il grafo combina la distribuzione principale, le viste informative e il condizionamento locale in una distribuzione normalizzata. La calibrazione può assegnare peso zero a una vista. Per i nuovi addestramenti non entrano in gioco predittori neurali, indici di suffissi o archivi di risposte.
 
 ### Avviare e leggere una coda
 
-In **Generativo**, prepara i testi e crea una coda nuova. Il primo testo fissa i profili dei simboli. I testi successivi riusano le colonne, aggiornano i conteggi del grafo e delle viste e ricalibrano la lettura. Una pausa conserva lo stato parziale. Un checkpoint completato in formato v10 può essere esportato con il tokenizzatore e il codice necessario alla generazione. I checkpoint precedenti mantengono la loro lettura originale.
+In **Generativo**, prepara i testi e crea una coda nuova. Il primo testo fissa i profili dei simboli. I testi successivi riusano le colonne, aggiornano i conteggi del grafo e delle viste e ricalibrano la lettura. Una pausa conserva lo stato parziale. Un checkpoint completato in formato v11 può essere esportato con il tokenizzatore e il codice necessario alla generazione. I checkpoint precedenti mantengono la loro lettura originale.
 
-La scheda del modello distingue gruppi lessicali, livelli del grafo e foglie delle viste. Nelle risposte di prova, seleziona un token per vedere le appartenenze principali, le viste attive e la probabilità assegnata. I coefficienti delle viste sono pesi di calibrazione, non percentuali.
+La scheda del modello distingue livelli del grafo e foglie delle viste. I gruppi lessicali fissi compaiono solo nei modelli precedenti che li usano. Nelle risposte di prova, seleziona un token per vedere le appartenenze principali, le viste attive e la probabilità assegnata. I coefficienti delle viste sono pesi di calibrazione, non percentuali.
 
 La NLL è la media del logaritmo negativo della probabilità assegnata al simbolo corretto. A parità di tokenizzatore e dati, un valore più basso è migliore. Il grafico durante la lettura mostra le misure di calibrazione. La valutazione finale usa posizioni riservate. Un maggior numero di concetti è utile solo se distingue esiti diversi anche fuori dal campione.
 

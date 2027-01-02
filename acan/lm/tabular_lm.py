@@ -26,7 +26,8 @@ CALIBRATED_FORMAT = 'acan-unified-tabular-concept-model/v6'
 CHECKPOINT_FORMAT = 'acan-unified-tabular-concept-model/v7'
 PERSPECTIVE_FORMAT = 'acan-unified-tabular-concept-model/v8'
 DISCRIMINATIVE_FORMAT = 'acan-unified-tabular-concept-model/v9'
-PURE_CONCEPT_FORMAT = 'acan-unified-tabular-concept-model/v10'
+BANK_FORMAT = 'acan-unified-tabular-concept-model/v10'
+PURE_CONCEPT_FORMAT = 'acan-unified-tabular-concept-model/v11'
 
 
 class TrainingPaused(Exception):
@@ -65,7 +66,7 @@ def _draw_token(probabilities, temperature=0.0, seed=0, rng=None, top_p=1.0):
 
 
 class _CausalTableCursor:
-    """Causal cursor: the codec advances one table row in O(D), the tabular model reads p(w_{t+1} | X_t)."""
+    """Causal cursor: the codec advances a row with bounded state, the tabular model reads p(w_{t+1} | X_t)."""
 
     def __init__(self, model, ids=()):
         self.model = model
@@ -251,8 +252,19 @@ class TabularNextTokenModel:
             sal = space['salience']
         coordinates = None
         bank = None
-        relation_keys = None
-        if compose and len(sample):
+        relation_keys = content_weights = None
+        if codec == 'profiles' and len(sample):
+            # A decoder is for display. It must not change the learned columns
+            # or silently remove digits, subwords or non-Latin symbols.
+            active = composition.informative_symbols(events[0], mass, self.eos, None)
+            relation_keys = composition.symbol_keys(active, width=32, seed=self.seed)
+            if relation_keys is not None:
+                # Give each active type the same aggregate weight on training data.
+                content_weights = np.zeros(self.vocabulary, np.float32)
+                content_weights[active] = 1. / mass[active]
+                content_weights /= content_weights.max()
+        elif codec == 'concepts' and len(sample):
+            # Reconstruct the frozen columns only for historical partial fits.
             if e_x is None:
                 # An externally supplied basis also uses the same profile map.
                 e_x = e_far = CausalTabularTextEncoder(self.vocabulary, e_y).context_embeddings
@@ -272,16 +284,12 @@ class TabularNextTokenModel:
                 coordinates = np.hstack((t_coords, r_coords))
                 part = composition.cohesive_concept_partition(layer, profiles, mass)
                 valid_mask = composition.whole_word_mask(self.vocabulary, self.decode, eos=self.eos)
-                if events is not None:
-                    valid_mask = composition.informative_symbols(events[0], mass, self.eos, valid_mask)
                 bank = composition.fit_concept_bank(
                     part, r_coords, e_y, mass, sal, eos=self.eos,
                     max_slots=16, max_width=64, valid_mask=valid_mask,
                 )
                 if bank is not None:
-                    relation_keys = composition.bank_binding_keys(
-                        bank, 32, seed=self.seed, informative=valid_mask if events is not None else None,
-                    )
+                    relation_keys = composition.bank_binding_keys(bank, 32, seed=self.seed)
         sal_thr = composition.salience_threshold(sal, mass, eos=self.eos) if compose else 0.0
         sal_horizons = self.SALIENT_HORIZONS if compose else ()
         local_order = (5 if self.vocabulary <= 512 else 4) if compose else 3
@@ -295,8 +303,8 @@ class TabularNextTokenModel:
             ema_horizons=self.EMA_HORIZONS,
             max_local_order=local_order,
             eos=self.eos,
-            bank=bank,
-            relation_keys=relation_keys,
+            bank=bank, contextual=codec == 'profiles',
+            relation_keys=relation_keys, content_weights=content_weights,
             salient_horizons=sal_horizons,
             salience_thr=sal_thr,
             include_slot_products=inc_prods,
@@ -588,10 +596,12 @@ class TabularNextTokenModel:
         def _live_footprint():
             enc_b = (int(enc.target_embeddings.nbytes) + int(enc.context_embeddings.nbytes)
                      + int(enc.far_embeddings.nbytes) + int(enc.salience.nbytes) + enc.coordinates.nbytes
+                     + (int(enc.content_weights.nbytes) if enc.content_weights is not None else 0)
                      + (int(enc.relation_keys.nbytes) if enc.relation_keys is not None else 0)
                      + (sum(int(a.nbytes) for a in enc.bank.arrays().values()) if enc.bank is not None else 0))
             enc_p = (int(enc.target_embeddings.size) + int(enc.context_embeddings.size)
                      + int(enc.far_embeddings.size) + enc.coordinates.size
+                     + (int(enc.content_weights.size) if enc.content_weights is not None else 0)
                      + (int(enc.relation_keys.size) if enc.relation_keys is not None else 0)
                      + (sum(int(a.size) for a in enc.bank.arrays().values()) if enc.bank is not None else 0))
             lv_b, lv_p = 0, 0
@@ -748,7 +758,7 @@ class TabularNextTokenModel:
     def to_continuation_state(self):
         """Convert a completed checkpoint into an exact additive ``resume`` state for a new corpus in a queue.
 
-        Preserves the frozen text coordinate system (including ``ConceptBank``, ``relation_keys``,
+        Preserves the frozen text coordinate system (including symbol weights, relation keys,
         and salient traces), all discovered graph levels and sufficient statistics, exact sparse
         CSR category counts, orthogonal perspective counts, and closed-form conditional shrinkage
         prior, while starting the next corpus stream from row 0 so progress and pause/resume stay exact.
@@ -1057,6 +1067,8 @@ class TabularNextTokenModel:
             horizons.append('tracce_salienti')
         if enc is not None and getattr(enc, 'relation_keys', None) is not None:
             horizons.append('relazioni')
+            if enc.contextual:
+                horizons.append('simboli_informativi')
         if enc is not None and getattr(enc, 'bank', None) is not None:
             horizons.append(f'banca_concetti({enc.bank.n_slots})')
         if enc is not None and enc.include_slot_products:
@@ -1085,6 +1097,10 @@ class TabularNextTokenModel:
         pred_cols = int(enc.width) if enc else 0
         target_dim = int(enc.target_dim) if enc else 0
         space = int(self.vocabulary * ((target_dim + 2 * enc.context_dim + enc.coordinates.shape[1]) if enc else 0))
+        if enc is not None and enc.relation_keys is not None:
+            space += enc.relation_keys.size
+        if enc is not None and enc.content_weights is not None:
+            space += enc.content_weights.size
         head = ((self.model.observed_targets.get('y') or getattr(self.model, '_live_head', None))
                 if self.model is not None else None) or {}
         head_params = (head['probability'].size if isinstance(head.get('probability'), np.ndarray)
@@ -1465,6 +1481,8 @@ class TabularNextTokenModel:
             tensors.update(enc.bank.arrays())
         if enc.relation_keys is not None:
             tensors['enc.relation_keys'] = np.ascontiguousarray(enc.relation_keys, np.float32)
+        if enc.content_weights is not None:
+            tensors['enc.content_weights'] = np.ascontiguousarray(enc.content_weights, np.float32)
         meta.update(salient_horizons=list(enc.salient_horizons), salience_thr=float(enc.salience_thr),
                     include_slot_products=bool(enc.include_slot_products),
                     bank_slots=enc.bank.n_slots if enc.bank is not None else 0)
@@ -1598,7 +1616,7 @@ class TabularNextTokenModel:
                 width = None if i == len(levels)-1 else d_ctx
                 tensors[f'lv.{i}.table_U'] = np.ascontiguousarray(lv['table']['U'][:, :width], np.float32)
         if 'discriminative' not in meta:
-            meta['format'] = PURE_CONCEPT_FORMAT
+            meta['format'] = PURE_CONCEPT_FORMAT if enc.contextual else BANK_FORMAT
         tensors['tabular_concept_model.meta'] = np.frombuffer(
             json.dumps(meta, ensure_ascii=False).encode('utf-8'), np.uint8).copy()
         return tensors
@@ -1634,10 +1652,10 @@ class TabularNextTokenModel:
         meta = json.loads(meta_bytes.tobytes().decode('utf-8'))
         fmt = meta.get('format')
         if fmt not in (PREVIOUS_FORMAT, COORDINATE_FORMAT, CALIBRATED_FORMAT,
-                       CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, PURE_CONCEPT_FORMAT):
-            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v10.')
+                       CHECKPOINT_FORMAT, PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, BANK_FORMAT, PURE_CONCEPT_FORMAT):
+            raise ValueError('Formato del checkpoint non supportato. Sono leggibili i formati da v4 a v11.')
         powers = (meta.get('conditional') or {}).get('powers')
-        if fmt not in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, PURE_CONCEPT_FORMAT):
+        if fmt not in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, BANK_FORMAT, PURE_CONCEPT_FORMAT):
             if (fmt == CHECKPOINT_FORMAT) != ('innovation_strength' in meta):
                 raise ValueError('Componente residua incoerente con la versione del checkpoint.')
             if fmt in (CALIBRATED_FORMAT, CHECKPOINT_FORMAT):
@@ -1672,19 +1690,25 @@ class TabularNextTokenModel:
             auto_dim=meta.get('auto_dim', True),
             **(meta.get('concept_options') or {}),
         )
+        contextual = fmt == PURE_CONCEPT_FORMAT
+        if contextual and ('enc.coordinates' in tensors or any(k.startswith('enc.bank.') for k in tensors)):
+            raise ValueError('Il checkpoint contestuale contiene gruppi lessicali incompatibili.')
         bank = composition.ConceptBank.from_arrays(tensors)
         keys = tensors.get('enc.relation_keys')
         horizons = tuple(meta.get('salient_horizons', ()))
         threshold = float(meta.get('salience_thr', 0.))
+        if fmt in (BANK_FORMAT, PURE_CONCEPT_FORMAT) and (
+                meta.get('discriminative') is not None or any(k.startswith('disc.') for k in tensors)):
+            raise ValueError('Lettura discriminativa incompatibile con il checkpoint.')
         if (int(meta.get('bank_slots', 0)) != (bank.n_slots if bank is not None else 0)
                 or (bank is not None and (len(bank.slot_of) != obj.vocabulary or keys is None
                                           or 'enc.bank.alpha' not in tensors))
-                or (keys is not None and (bank is None or not np.isfinite(keys).all()))
-                or not math.isfinite(threshold) or any(type(h) is not int or h <= 0 for h in horizons)
-                or (fmt == PURE_CONCEPT_FORMAT and meta.get('discriminative') is not None)):
+                or (keys is not None and ((bank is None and not contextual) or not np.isfinite(keys).all()))
+                or not math.isfinite(threshold) or any(type(h) is not int or h <= 0 for h in horizons)):
             raise ValueError('Codifica multi-concetto del checkpoint non valida.')
         enc = CausalTabularTextEncoder(
-            obj.vocabulary, bank=bank, relation_keys=keys, salient_horizons=horizons,
+            obj.vocabulary, contextual=contextual, bank=bank, relation_keys=keys, salient_horizons=horizons,
+            content_weights=tensors.get('enc.content_weights'),
             salience_thr=threshold, include_slot_products=meta.get('include_slot_products', False),
             target_embeddings=tensors['enc.target_embeddings'],
             context_embeddings=tensors['enc.context_embeddings'],
@@ -1791,7 +1815,7 @@ class TabularNextTokenModel:
                 transport=bool(cond_meta.get('transport', False)), powers=cond_meta.get('powers'),
             )
             if (fmt == CHECKPOINT_FORMAT
-                    or (fmt in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, PURE_CONCEPT_FORMAT) and 'innovation_strength' in meta)):
+                    or (fmt in (PERSPECTIVE_FORMAT, DISCRIMINATIVE_FORMAT, BANK_FORMAT, PURE_CONCEPT_FORMAT) and 'innovation_strength' in meta)):
                 strength = meta['innovation_strength']
                 if (b_proj is None or not isinstance(strength, (int, float))
                         or not math.isfinite(strength) or strength <= 0):

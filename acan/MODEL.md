@@ -94,29 +94,21 @@ Se tutte le direzioni di un simbolo sono vuote, il codec ne distingue l'identit�
 
 Per i dataset tabulari relazionali con $C$ classi discrete, il ruolo della base bersaglio $U_y$ è svolto senza alcuna modifica dall'esatto **simplesso regolare centrato di norma unitaria** $U_y \in \mathbb{R}^{C \times (C-1)}$ ottenuto per ortogonalizzazione di Helmert normalizzata ($\|u_c\|_2 = 1$, $\sum_{c=1}^C u_c = 0$), che nel caso binario ($C = 2$) coincide con $u_0 = -1$, $u_1 = +1$.
 
-#### 3.2 · Dal profilo al concetto e al dettaglio
+#### 3.2 · Il profilo di una parola e il concetto di una riga
 
-Due simboli possono svolgere lo stesso ruolo e avere continuazioni diverse. Usare soltanto il centro del gruppo li renderebbe indistinguibili. Usare soltanto le coordinate della SVD lascerebbe al grafo il compito di riscoprire lo stesso ruolo in molte frasi. Per questo la riga contiene entrambe le informazioni.
+In «la pesca in mare» e «la pesca è matura» il simbolo *pesca* ha la stessa voce nel dizionario. Il profilo riassume tutti gli usi osservati. Le parole che lo accompagnano cambiano le altre colonne della riga. È su queste righe che il grafo può distinguere l’attività dal frutto, se la distinzione è sostenuta dai dati.
 
-Prepariamo una tabella di profili osservati $a_v=[E_x^{(1)}[v],u_v[1:d_x]]$. Il primo livello di concetti si impara con la stessa regola delle tabelle, senza etichetta. Dato il profilo $a_v$, il peso di un concetto $k$ è proporzionale alla sua massa $M_k$ e alla verosimiglianza del profilo secondo quel concetto. Le appartenenze morbide $T_{vk}$ sommano a uno. Per descrivere i dettagli usiamo la seconda vista $f_v=E_x^{(2)}[v]$ e la frequenza di addestramento $n_v$.
+Indichiamo con $X_t=\Phi(w_{0:t})$ la riga costruita dopo aver letto il simbolo $w_t$. Per un insieme di colonne osservate $J$, la stessa regola di appartenenza usata nelle tabelle dà
 
-$$T_{vk}=\frac{M_k\,p(a_v\mid k)}{\sum_j M_j\,p(a_v\mid j)}.$$
+$$T_{tk}=\frac{M_k\,p(X_{t,J}\mid k)}{\sum_j M_j\,p(X_{t,J}\mid j)}.$$
 
-$$\mu_k=\frac{\sum_v n_v T_{vk} f_v}{\sum_v n_v T_{vk}},\qquad R_v=f_v-\sum_k T_{vk}\mu_k.$$
-
-Il centro è la media che minimizza la somma degli scarti quadratici pesati per quel gruppo. Una massa nulla dà centro zero. A centri fissati vale $F=T\mu+R$. Un simbolo può appartenere a più gruppi e conserva lo scarto dalla loro media. Questa identità riguarda il profilo compresso $F$. Non implica che la SVD sia invertibile o che il grafo conservi ogni dettaglio del testo.
-
-Il codec conserva $z_v=[T_v,R_v]$. Le righe di un documento hanno un ordine, quindi possiamo anche riassumere le coordinate già viste. L'aggiornamento usa l'orizzonte breve di otto passi.
-
-$$h_0=0,\qquad h_{t+1}=\frac{7}{8} h_t+\frac{1}{8} z_{w_t}.$$
-
-La riga contiene $[z_{w_t},h_t]$ e osserva la traccia **prima** di inserirvi il simbolo corrente. Per esempio, alla seconda posizione la traccia contiene un ottavo delle coordinate della prima. Il bersaglio è ancora assente. Le medie più lunghe usano i profili descritti sotto. Una tabella senza ordine non riceve tracce temporali.
+Il pedice $t$ identifica un’occorrenza. Due righe che terminano con lo stesso simbolo possono avere appartenenze diverse. La codifica fissa gli assi numerici condivisi dalla coda. Il grafo impara dai contesti quali righe raggruppare, aggiorna le statistiche e può suddividere un concetto quando la distinzione aiuta a prevedere l’esito. Ogni vista considera una parte delle colonne, come spiegato nella sezione 4.
 
 #### 3.3 · Come il contesto diventa una riga
 
 In «Ada ha un’auto rossa. Bruno ha un’auto blu. Di che colore è l’auto di Ada?» l’ultimo nome indica chi ci interessa. La risposta dipende anche da un legame precedente. Una media del documento può conservare entrambi i colori e perdere l’abbinamento. Per questo la riga descrive aspetti diversi dello stesso prefisso.
 
-**Ordine e durata.** Il simbolo corrente entra con i suoi due profili e le coordinate di concetto. Entrano anche i profili dei tre predecessori, quattro con vocabolari fino a 512 simboli, e indicatori delle posizioni disponibili. La media del prefisso e le tracce su 8, 64 e 512 posizioni riassumono i simboli precedenti con peso di salienza $g_i$. Scrivendo $f_i$ per il profilo e $a=1-1/h$ per il fattore di persistenza, la traccia vale
+**Ordine e durata.** Il simbolo corrente entra con il profilo di continuazione immediata e quello dei contesti in cui compare. Quando la loro larghezza congiunta supera il rango della vista, entra anche il profilo delle continuazioni a due, tre e quattro posizioni. Entrano anche i profili dei tre predecessori, quattro con vocabolari fino a 512 simboli, e indicatori delle posizioni disponibili. La media del prefisso e le tracce su 8, 64 e 512 posizioni riassumono i simboli precedenti con peso di salienza $g_i$. Scrivendo $f_i$ per il profilo e $a=1-1/h$ per il fattore di persistenza, la traccia vale
 
 $$u_t^{(h)}=\frac{\sum_{i<t} a^{t-1-i} g_i f_i}{\sum_{i<t}a^{t-1-i} g_i}.$$
 
@@ -126,17 +118,17 @@ La media dell’intero prefisso corrisponde ad $a=1$. Una traccia vuota vale zer
 
 $$I(v)=\frac{1}{n(v)}\sum_{u:n(v,u)>0} n(v,u)\log\frac{n(u)}{n(v,u)}.$$
 
-Qui $n(v)$ e $n(u)$ sono le due somme marginali della stessa tabella. Quando un vicino determina sempre il simbolo, il contributo è zero. Se in quella posizione sono equiprobabili venti nomi, ciascuno contribuisce con $\log 20$. La codifica seleziona i simboli che superano la media ponderata in entrambi i versi. Esclude il confine di documento e applica il filtro di forma quando il decodificatore è disponibile. Il vicino di destra serve solo per stimare il dizionario sul corpus. Quando si prepara una riga bastano i simboli già letti.
+Qui $n(v)$ e $n(u)$ sono le due somme marginali della stessa tabella. Quando un vicino determina sempre il simbolo, il contributo è zero. Se in quella posizione sono equiprobabili venti nomi, ciascuno contribuisce con $\log 20$. La codifica seleziona i simboli che superano la media ponderata in entrambi i versi. Esclude il confine di documento. La selezione dipende dalle frequenze osservate e rimane identica per qualunque grafia dei simboli. Il vicino di destra serve solo per stimare il dizionario sul corpus. Quando si prepara una riga bastano i simboli già letti.
 
-**Gruppi lessicali.** La somiglianza tra i profili normalizzati e il centro individua nuclei di almeno due simboli. Fra questi si conservano fino a 16 gruppi, in funzione di salienza, numerosità e frequenza. Un gruppo può raccogliere colori o nomi senza che nessuno gli abbia fornito questa etichetta.
+**Identità nel contesto.** Ai simboli selezionati assegniamo vettori unitari $k_v$. Fino a 32 simboli usiamo indicatori ortogonali. Oltre questa dimensione proiettiamo gli indicatori in 32 coordinate con vettori gaussiani normalizzati e riproducibili. Tutti i simboli selezionati conservano una direzione, ma possono interferire. Il numero 32 limita il costo del calcolo delle relazioni. Il grafo può imparare molti più concetti. Gli altri simboli hanno chiave nulla e rimangono visibili attraverso i profili.
 
-All’interno di un gruppo $g$, il codice $c_v$ distingue i membri con un simplesso centrato se lo spazio basta. Altrimenti si combinano le direzioni principali dei profili centrati e una proiezione riproducibile degli indicatori di appartenenza dei singoli simboli. Si normalizzano i due vettori prima di sommarli e si normalizza il risultato. Così anche due profili uguali possono avere coordinate diverse. Solo quando si incontra un membro si aggiornano le sue somme
+Una parola molto frequente può coprire un nome importante. Se $m_v$ è il numero di occorrenze nel testo di addestramento e $m_{\min}$ è la frequenza minima tra i simboli selezionati, poniamo $q_v=m_{\min}/m_v$. Prima di considerare l’ordine, ogni tipo selezionato ha lo stesso peso totale $m_vq_v=m_{\min}$. Per conservare anche la recenza aggiorniamo due somme, inizialmente nulle, solo all’arrivo di un simbolo selezionato $v$.
 
-$$A_g\leftarrow (1-\eta)A_g+\eta c_v,\qquad b_g\leftarrow(1-\eta)b_g+\eta,\qquad x_g=A_g/b_g.$$
+$$A\leftarrow (A+q_vk_v)/2,\qquad b\leftarrow(b+q_v)/2,\qquad x=A/b.$$
 
-Con $\eta=0{,}9$ il membro recente pesa molto. Un altro gruppo lascia invariate queste coordinate. Nei vocabolari piccoli con almeno tre gruppi entrano anche prodotti fra coordinate di gruppi diversi. Il grafo può così distinguere combinazioni che hanno le stesse medie marginali.
+Se $b=0$ la traccia vale zero. Un simbolo non selezionato la lascia invariata. Se arrivano prima un nome e poi un verbo quattro volte più frequente, il nome mantiene due terzi del peso. Se arrivano altre parole informative la sua influenza diminuisce. Il grafo riceve $x$ tra le colonne della riga insieme al profilo corrente.
 
-**Relazioni ordinate.** Quando esistono gruppi lessicali si calcolano anche le relazioni. Se i simboli selezionati entrano nei 32 assi disponibili, ciascuno riceve un vettore unitario $k_t$ su un asse distinto, anche se non ha compagni di gruppo. Il prodotto scalare di due chiavi diverse vale allora zero. Con più simboli si usano i contrasti dei gruppi lessicali, compressi quando necessario. In questo caso chiavi diverse possono interferire e i simboli senza gruppo hanno chiave nulla. Partendo da somme nulle si calcolano in quest’ordine
+**Relazioni ordinate.** Per riconoscere anche quale attributo accompagna un nome, indichiamo con $k_t$ la chiave del simbolo letto alla posizione $t$. Partendo da somme nulle calcoliamo nell’ordine
 
 $$r_t=k_t^\top M_{t-1},\qquad M_t=M_{t-1}+h_{t-1}k_t^\top,\qquad h_t=\tfrac78 h_{t-1}+k_t.$$
 
@@ -228,13 +220,13 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
 
 6. **Più concetti per una singola previsione.** Il grafo principale descrive la riga nel suo insieme. Una vista considera un sottoinsieme di colonne. Due situazioni possono assomigliarsi per argomento e differire per ordine delle parole. Perciò ogni vista ha le proprie appartenenze e i propri conteggi. Le colonne delle viste possono sovrapporsi.
 
-   Nelle tabelle numeriche ampie le viste possono essere ricavate dai gruppi di colonne con capacità predittiva complementare. Nel testo i gruppi provengono dallo schema della riga, per esempio ordine locale, prefisso, relazioni e gruppi lessicali. Una proiezione conserva direzioni predittive e di variabilità dei dati. Le direzioni con varianza numericamente indistinguibile da zero vengono scartate. Le righe proiettate sono raggruppate per distanza dai centri e poi suddivise entro i gruppi. Le gerarchie delle viste hanno un padre per figlio. Il grafo principale può avere più padri.
+   Nelle tabelle numeriche ampie le viste possono essere ricavate dai gruppi di colonne con capacità predittiva complementare. Nel testo i gruppi provengono dallo schema della riga, per esempio ordine locale, prefisso, relazioni e identità nel contesto. Una proiezione conserva direzioni predittive e di variabilità dei dati. Le direzioni con varianza numericamente indistinguibile da zero vengono scartate. Le righe proiettate sono raggruppate per distanza dai centri e poi suddivise entro i gruppi. Le gerarchie delle viste hanno un padre per figlio. Il grafo principale può avere più padri.
 
    In addestramento la foglia più vicina e i suoi antenati ricevono il conteggio dell’esito. In previsione ciascuna vista combina fino a otto foglie vicine. Il peso di una foglia è proporzionale a $\exp(-\tau\lVert z-c\rVert^2/2)$ per riga proiettata $z$ e centro $c$. Il condizionamento locale può invece scegliere una singola regione della vista locale o un suo antenato. I rispettivi coefficienti sono stimati dalle statistiche interne, con regolarizzazione verso i coefficienti del padre.
 
-   Un token ha due profili. Uno descrive cosa tende a seguirlo, l’altro i contesti in cui compare. Se insieme superano le 32 direzioni della proiezione della vista, dalla proiezione congiunta possono sparire differenze importanti. Il grafo può allora leggere separatamente le due parti e confrontare il primo profilo con quello del simbolo precedente nella stessa vista di ordine. Si usano le colonne numeriche già disponibili. Gli stessi centri possono riconoscere parole diverse.
+   Due profili descrivono cosa tende a seguire immediatamente un token e in quali contesti compare. Se insieme superano le 32 direzioni della proiezione della vista, dalla proiezione congiunta possono sparire differenze importanti. Il grafo può allora leggere separatamente le due parti e confrontare il primo profilo con quello del simbolo precedente nella stessa vista di ordine. Un’altra vista legge il profilo delle continuazioni a due, tre e quattro posizioni. Gli stessi centri possono riconoscere parole diverse.
 
-   Le viste di relazione e dei gruppi lessicali includono anche il profilo del simbolo corrente. La stessa persona può quindi contribuire in modo diverso mentre si legge la domanda e quando inizia la risposta. Per calibrare ogni vista si provano $\tau\in\{0{,}25,0{,}5,1,4,16,64\}$ e $\kappa\in\{1,4,16\}$ sulle righe riservate. Cambiare $\tau>0$ modifica i pesi e conserva l’ordine delle distanze. Per ogni esempio si percorrono una sola volta le otto foglie più vicine, o tutte se sono meno di otto, e i rispettivi antenati. Per confrontare le coppie basta la probabilità dell’esito osservato.
+   Le viste delle relazioni e dell’identità nel contesto includono anche il profilo del simbolo corrente. La stessa persona può quindi contribuire in modo diverso mentre si legge la domanda e quando inizia la risposta. Per calibrare ogni vista si provano $\tau\in\{0{,}25,0{,}5,1,4,16,64\}$ e $\kappa\in\{1,4,16\}$ sulle righe riservate. Cambiare $\tau>0$ modifica i pesi e conserva l’ordine delle distanze. Per ogni esempio si percorrono una sola volta le otto foglie più vicine, o tutte se sono meno di otto, e i rispettivi antenati. Per confrontare le coppie basta la probabilità dell’esito osservato.
 
    Siano $p_0$ la frequenza regolarizzata, $p_G$ la lettura principale e $p_j$ quella della vista $j$. Nella calibrazione congiunta il punteggio di un esito $v$ è
 
@@ -333,16 +325,16 @@ La gerarchia principale va dal generale al particolare. Il grafo conserva le quo
 ### 3 · Addestramento su un testo
 
 1. **Separare i dati.** La coda prepara il testo di addestramento e le porzioni riservate alla calibrazione, al giudizio finale e al test. Il grafico durante la lettura rappresenta la calibrazione. La NLL finale del checkpoint appartiene a un campione diverso.
-2. **Imparare il dizionario.** Una prima lettura del testo di addestramento raccoglie frequenze e un campione limitato di contesti. Dalle co-occorrenze si ottengono i profili dei simboli. Il grafo raggruppa i profili e la codifica fissa le coordinate, i gruppi lessicali e le tracce da aggiornare.
+2. **Imparare il dizionario.** Una prima lettura del testo di addestramento raccoglie frequenze e un campione limitato di contesti. Dalle co-occorrenze si ottengono i profili dei simboli. La codifica fissa gli assi, i simboli informativi e i loro pesi. In questa fase non si assegna alcun simbolo a un concetto.
 3. **Creare le righe mentre il testo scorre.** Per ogni documento il cursore parte vuoto. Dopo aver letto un simbolo si conoscono tutte le colonne della sua riga. Quando arriva il simbolo seguente si conosce anche l’esito. Blocchi consecutivi dello stesso documento condividono lo stato. Il limite configurato per il contesto può suddividere documenti più lunghi.
 4. **Imparare e calibrare.** Una porzione iniziale determina le scale e le proiezioni. Durante la lettura il grafo accumula statistiche e conteggi, riesamina le suddivisioni e aggiorna le viste. Le prove su righe riservate determinano quali letture contribuiscono alla previsione. Aumentare il numero di concetti da solo non garantisce una NLL inferiore.
-5. **Salvare.** Durante una pausa si conserva lo stato parziale. Il checkpoint completato in formato v10 contiene codifica, grafo, viste, conteggi, coefficienti e basi per riprodurre le probabilità. Un testo successivo nella stessa coda riusa le coordinate e i conteggi, anche delle viste con peso zero. I momenti locali ripartono usando i coefficienti compatibili come riferimento. Questo proseguimento differisce dal ricalcolo del dizionario sull’unione dei testi.
+5. **Salvare.** Durante una pausa si conserva lo stato parziale. Il checkpoint completato in formato v11 contiene codifica, grafo, viste, conteggi, coefficienti e basi per riprodurre le probabilità. Un testo successivo nella stessa coda riusa le coordinate e i conteggi, anche delle viste con peso zero. I momenti locali ripartono usando i coefficienti compatibili come riferimento. Questo proseguimento differisce dal ricalcolo del dizionario sull’unione dei testi. Una coda già iniziata conserva il proprio schema di colonne. Per apprendere con la nuova codifica si avvia una coda nuova.
 
 ### 4 · Inferenza
 
 Il prompt usa il tokenizzatore e le coordinate del checkpoint. Il cursore lo legge a blocchi, conserva solo lo stato necessario a costruire la prossima riga e passa la riga al grafo. La distribuzione risultante assegna una probabilità a ogni voce del vocabolario. Dopo la scelta del token il cursore avanza di una posizione. La generazione termina al marcatore di arresto o al limite richiesto.
 
-Nella scheda Generativo il grafo mostra un campione dei collegamenti appresi. I gruppi lessicali appartengono alla codifica e si consultano separatamente. Aprendo una risposta si possono selezionare i token e confrontare le appartenenze principali, le viste attive e la probabilità del token. Le parole mostrate accanto ai concetti sono esempi statistici. Una forte appartenenza non quantifica da sola l’effetto di rimuovere una parola.
+Nella scheda Generativo il grafo mostra un campione dei collegamenti appresi. Le viste mostrano quali sottoinsiemi di colonne partecipano alla previsione. Solo i checkpoint che conservano gruppi lessicali preassegnati li mostrano separatamente. Aprendo una risposta si possono selezionare i token e confrontare le appartenenze principali, le viste attive e la probabilità del token. Le parole mostrate accanto ai concetti sono esempi statistici. Una forte appartenenza non quantifica da sola l’effetto di rimuovere una parola.
 
 ### 5 · Costo e limiti
 

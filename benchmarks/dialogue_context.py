@@ -69,6 +69,6 @@ def run(seed, decode_words=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--decode-words', action='store_true', help='Apply the production word filter')
+    parser.add_argument('--decode-words', action='store_true', help='Supply a display decoder as in the training queue')
     args = parser.parse_args()
     run(args.seed, args.decode_words)
