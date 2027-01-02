@@ -72,11 +72,15 @@ class TabularNextTokenTest(unittest.TestCase):
         self.assertEqual(len(with_prompt), 15)
 
     def test_calibrated_weights_survive_export_and_invalid_weights_are_rejected(self):
-        model = self.fitted()
+        # Random outcomes can legitimately reject the conditional during calibration.
+        from test_multiconcept import context_documents
+        train, calibration, probe = context_documents()
+        model = TabularNextTokenModel(16, seed=7, max_concepts=16).fit(
+            train, calibration_sequences=calibration)
         conditional = model.model.observed_targets['y']['conditional']
         conditional['powers'] = (.85, 1.15)
         conditional.pop('innovation', None)
-        doc = self.corpus(np.random.default_rng(42), docs=1)[0]
+        doc = np.tile(probe, 3)
         expected = model.logp(doc)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'model.safetensors'
@@ -240,7 +244,7 @@ class TabularNextTokenTest(unittest.TestCase):
             self.assertEqual(imported['status'], 'completed')
 
     @unittest.skipUnless(__import__('importlib.util').util.find_spec('dash') is not None, 'Requires the ui extra')
-    def test_tabular_summary_tracks_whole_corpus_scale_and_learn_phases(self):
+    def test_tabular_summary_reports_the_fraction_of_each_named_phase(self):
         from acan.vis.long_training import _tabular_summary
         cfg = dict(total_steps=225, tabular_step_rows=200_000, tabular_start_dim=32)
         prog_scale = dict(
@@ -251,9 +255,10 @@ class TabularNextTokenTest(unittest.TestCase):
         )
         profiles = dict(prog_scale, structure=dict(prog_scale['structure'], phase='profiles'))
         out_profiles = _tabular_summary(profiles, cfg, status='running')
-        self.assertEqual(float(out_profiles.children[0].value), 0.)
+        self.assertEqual(float(out_profiles.children[0].value), 50.)
+        self.assertIn('Profili dei simboli', str(out_profiles))
         out_scale = _tabular_summary(prog_scale, cfg, status='running')
-        self.assertAlmostEqual(float(out_scale.children[0].value), 1.0, places=1)
+        self.assertAlmostEqual(float(out_scale.children[0].value), 50.0, places=1)
         prog_learn = dict(
             step=0, tokens_trained=22_500_000, baseline_nll=10.373, validation_nll=6.25,
             reading=dict(vocabulary=32000),

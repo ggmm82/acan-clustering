@@ -13,6 +13,15 @@ from acan.lm.tabular_lm import PERSPECTIVE_FORMAT, TabularNextTokenModel
 
 
 class ComplementaryPerspectivesTests(unittest.TestCase):
+    def test_constrained_step_refits_correlated_view_after_another_hits_zero(self):
+        # The unconstrained minimum is (-1, 2). With the first coordinate
+        # clamped to 0, the second has to move from 2 to 1.5.
+        initial = np.array([.5, .5])
+        hessian = np.array([[2., 1.], [1., 2.]])
+        grad = hessian @ (initial - [-1., 2.])
+        step = ConceptModel._constrained_fisher_step(initial, grad, hessian, [(0., 5.)] * 2)
+        np.testing.assert_allclose(step, [0., 1.5], atol=1e-5)
+
     def test_r2_peeling_discovers_complementary_subspaces_without_column_names(self):
         rng = np.random.default_rng(7)
         n = 2048
@@ -97,6 +106,32 @@ class ComplementaryPerspectivesTests(unittest.TestCase):
             ))
         tiled_out = np.hstack(parts)
         np.testing.assert_allclose(tiled_out, full_ref, rtol=1e-5, atol=1e-6)
+
+        # Single-token sparse inference expands the mixture backwards through
+        # shared parents. Compare against the independent full forward pass.
+        for i in range(5):
+            single = tuple(part[i:i + 1] for part in routed)
+            result = perspectives.tile_log_ratio(spec, head_p, single, None, log_prior, prior)
+            np.testing.assert_allclose(result[0], full_ref[i], rtol=1e-5, atol=1e-6)
+
+    def test_target_only_calibration_agrees_with_full_vocabulary_grid(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(64, 5)).astype('f')
+        tree = perspectives._nested_tree(rng.normal(size=(512, 5)).astype('f'), 32)
+        spec = dict(tree, W=np.eye(5, dtype='f'), cols=np.arange(5),
+                    mean=np.zeros(5, dtype='f'), std=np.ones(5, dtype='f'), d_full=5)
+        y = rng.integers(0, 13, len(x))
+        prior = rng.dirichlet(np.ones(13))
+        matrices = [rng.poisson(.7, size=(w, 13)) for w in tree['widths']]
+        for counts in (matrices, [sparse.csr_matrix(m, dtype='f') for m in matrices]):
+            cfg = perspectives.calibrate_perspective(spec, counts, x, y, prior)
+            grid = {}
+            for temp in (.25, .5, 1., 4., 16., 64.):
+                ids, wt = perspectives.route_topk(spec, x, temp=temp)
+                for kappa in (1., 4., 16.):
+                    p = perspectives.mix_on_cols(spec, cfg['stats'], ids, wt, kappa, prior)
+                    grid[kappa, temp] = np.log(p[np.arange(len(y)), y]).mean()
+            self.assertAlmostEqual(grid[cfg['kappa'], cfg['temp']], max(grid.values()), places=6)
 
     def test_delayed_compaction_works_with_measured_fractional_parents(self):
         rng = np.random.default_rng(19)
