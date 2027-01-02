@@ -272,13 +272,16 @@ class TabularNextTokenModel:
                 coordinates = np.hstack((t_coords, r_coords))
                 part = composition.cohesive_concept_partition(layer, profiles, mass)
                 valid_mask = composition.whole_word_mask(self.vocabulary, self.decode, eos=self.eos)
+                if events is not None:
+                    valid_mask = composition.informative_symbols(events[0], mass, self.eos, valid_mask)
                 bank = composition.fit_concept_bank(
                     part, r_coords, e_y, mass, sal, eos=self.eos,
                     max_slots=16, max_width=64, valid_mask=valid_mask,
                 )
                 if bank is not None:
-                    d_rel = min(32, max(16, int(e_x.shape[1])))
-                    relation_keys = composition.bank_binding_keys(bank, d_rel, seed=self.seed)
+                    relation_keys = composition.bank_binding_keys(
+                        bank, 32, seed=self.seed, informative=valid_mask if events is not None else None,
+                    )
         sal_thr = composition.salience_threshold(sal, mass, eos=self.eos) if compose else 0.0
         sal_horizons = self.SALIENT_HORIZONS if compose else ()
         local_order = (5 if self.vocabulary <= 512 else 4) if compose else 3

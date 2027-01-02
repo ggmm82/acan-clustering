@@ -25,12 +25,13 @@ La NLL è la media del logaritmo negativo della probabilità assegnata al simbol
 
 ### Verifiche riproducibili
 
-Eseguire dalla radice dopo l’installazione. La seconda prova scambia gli attributi di due persone lasciando invariata la domanda. Le coppie del test sono escluse da addestramento e calibrazione. La terza prova richiede i file di WikiText-2 `train.txt`, `valid.txt` e `test.txt` con token separati da spazi.
+Eseguire dalla radice dopo l’installazione. La seconda prova scambia gli attributi di due persone lasciando invariata la domanda. Le coppie del test sono escluse da addestramento e calibrazione. La terza verifica le città associate a venti nomi, cambiando la formulazione della domanda e la distanza dalla risposta. La quarta richiede i file di WikiText-2 `train.txt`, `valid.txt` e `test.txt` con token separati da spazi.
 
 ```sh
 python -m unittest discover -s tests -v
 python benchmarks/role_binding.py --seed 42
-python benchmarks/context_nll.py /percorso/wikitext-2 --train-size 250000 --blocks 1 --seed 42
+python benchmarks/dialogue_context.py --seed 42
+python benchmarks/context_nll.py /percorso/wikitext-2 --train-size 250000 --blocks 2 --seed 42
 ```
 
 La prova sulle associazioni misura un’abilità circoscritta. La NLL su testo naturale e la qualità delle risposte aperte richiedono valutazioni distinte.

@@ -1,8 +1,8 @@
 """Pure-concept algebraic composition: ConceptBank slots, role binding, and salient frozen traces.
 
-Every operator in this module is purely algebraic and closed-form (zero neural layers, zero
-gradient descent, zero discrete lookup caches), and maintains O(D) constant streaming state
-with exact bulk/cursor parity across arbitrarily long documents.
+Lexical contrasts, ordered second moments and traces use fixed-size state.
+The size of the relation matrix is quadratic in the key dimension, independent
+of the number of symbols read.
 """
 from dataclasses import dataclass
 import math
@@ -181,10 +181,8 @@ def fit_concept_bank(parent, residuals, target_embeddings, counts, salience, eos
                      max_slots=16, max_width=64, alpha=0.90, valid_mask=None):
     """Build an autonomous ConceptBank from CP-discovered cohesive dictionary concepts.
 
-    Ranks candidate CP concepts by salience-weighted semantic diversity so high-information
-    multi-member concepts (people, places, colors, topics, tones, actions) always precede
-    low-salience filler pairs. Allocates orthogonal intra-concept contrast coordinates per slot
-    (exact Helmert simplex for compact concepts, truncated SVD for large concepts).
+    Rank cohesive groups by salience, cardinality and mass. Use an exact simplex
+    where it fits, otherwise combine semantic and categorical projections.
     """
     parent = np.asarray(parent, dtype=np.int64).reshape(-1)
     V = len(parent)
@@ -211,9 +209,6 @@ def fit_concept_bank(parent, residuals, target_embeddings, counts, salience, eos
             continue
         feat = np.hstack((res[members], tgt[members, :min(tgt.shape[1], res.shape[1])]))
         centered = feat - feat.mean(axis=0, keepdims=True)
-        disp = float(np.mean(np.sum(centered * centered, axis=1)))
-        if disp <= 1e-8 and len(members) > 16:
-            continue
         size_bonus = math.sqrt(float(len(members))) * (1.0 if len(members) >= 3 else 0.35)
         mass_bonus = math.log1p(float(np.sum(counts[members] * sal[members])))
         score = (mean_sal ** 3) * size_bonus * mass_bonus
@@ -260,6 +255,12 @@ def fit_concept_bank(parent, residuals, target_embeddings, counts, salience, eos
                     proj[:, j] = -col
             nrm = np.linalg.norm(proj, axis=1, keepdims=True)
             proj = np.where(nrm > 1e-8, proj / np.maximum(nrm, 1e-8), 0.0)
+            # Project centred categorical contrasts independently of semantic rank.
+            contrast = np.random.default_rng(si).standard_normal(proj.shape)
+            contrast -= contrast.mean(axis=0, keepdims=True)
+            contrast /= np.maximum(np.linalg.norm(contrast, axis=1, keepdims=True), 1e-8)
+            proj += contrast
+            proj /= np.maximum(np.linalg.norm(proj, axis=1, keepdims=True), 1e-8)
             codes[members, :take] = proj.astype(np.float32)
     if 0 <= int(eos) < V:
         slot_of[int(eos)] = -1
@@ -303,18 +304,22 @@ def slot_tensor_products(bank_rows, bank, max_slots=6, max_dim=4):
     return np.hstack(parts).astype(np.float32, copy=False)
 
 
-def bank_binding_keys(bank, d_key, active_slots=None, seed=0):
-    """Build orthogonal intra-concept key/value vectors for relational binding ``M_t``.
+def bank_binding_keys(bank, d_key, active_slots=None, seed=0, informative=None):
+    """Represent informative symbols exactly when their indicators fit.
 
-    Uses exact block-diagonal ConceptBank simplex coordinates whenever they fit inside
-    ``d_key`` (zero cross-concept interference!), otherwise embeds each active concept's
-    centered orthogonal simplex / Johnson-Lindenstrauss basis in ``R^{d_key}``.
-    Unassigned / boilerplate tokens map strictly to zero so they never pollute ``M_t``.
+    Otherwise compress within the selected lexical groups. An explicit slot
+    restriction always takes priority over the full dictionary mask.
     """
     if bank is None:
         return None
-    V = len(bank.slot_of)
     d_key = max(1, int(d_key))
+    if active_slots is None and informative is not None:
+        active = np.flatnonzero(informative)
+        if 0 < len(active) <= d_key:
+            keys = np.zeros((len(informative), len(active)), dtype=np.float32)
+            keys[active, np.arange(len(active))] = 1
+            return keys
+    V = len(bank.slot_of)
     if active_slots is None:
         slots = list(range(bank.n_slots))
     else:
@@ -577,3 +582,25 @@ def salient_trace_rows(ids, embeddings, salience, threshold, horizons=(4, 16), s
         nums[hi] = num_inc[-1]
         dens[hi] = float(den_inc[-1, 0])
     return out, (nums, dens)
+
+
+def informative_symbols(windows, mass, eos, valid_mask):
+    """Mean conditional surprisal given a neighbour on either side, on training profiles only."""
+    n = len(mass)
+    pairs = windows[:, 0].astype(np.int64) * n + windows[:, 1]
+    keys, counts = np.unique(pairs, return_counts=True)
+    current, previous = divmod(keys, n)
+    # Profile sampling guarantees representation of rare symbols. Restore
+    # their population weights before estimating either conditional entropy.
+    support = np.bincount(current, weights=counts, minlength=n)
+    counts = counts * (mass / np.maximum(support, 1))[current]
+    keep = np.ones(n, dtype=bool)
+    for symbol, neighbour in ((current, previous), (previous, current)):
+        freq = np.bincount(neighbour, weights=counts, minlength=n)
+        cost = counts * np.log(freq[neighbour] / counts)
+        total = np.bincount(symbol, weights=cost, minlength=n)
+        support = np.bincount(symbol, weights=counts, minlength=n)
+        score = total / np.maximum(support, 1)
+        keep &= score > total.sum() / max(1, support.sum())
+    keep[eos] = False
+    return keep if valid_mask is None else keep & valid_mask

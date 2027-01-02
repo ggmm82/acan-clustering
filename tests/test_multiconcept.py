@@ -39,6 +39,42 @@ class CausalColumnsTest(unittest.TestCase):
         self.assertIn('slot_products', enc._slices)
         self.assertIn('relation', enc._slices)
 
+    def test_profile_uncertainty_keeps_interchangeable_symbols_and_excludes_fixed_markers(self):
+        # A fixed frame contains one variable word. No target class is supplied.
+        sequence = np.array([[0, 1, i, 2, 3] for i in range(4, 12)] * 4).ravel()
+        windows = np.column_stack((sequence[1:], sequence[:-1]))
+        mass = np.bincount(sequence[1:])
+        mask = composition.informative_symbols(windows, mass, 0, None)
+        np.testing.assert_array_equal(np.flatnonzero(mask), np.arange(4, 12))
+        bank = composition.ConceptBank(slot_of=[-1] * 4 + [0, 0] + [-1] * 6,
+                                       offsets=[0, 1], codes=np.ones((12, 1)))
+        keys = composition.bank_binding_keys(bank, 8, informative=mask)
+        np.testing.assert_array_equal(keys[:4], 0.)
+        np.testing.assert_array_equal(keys[4:] @ keys[4:].T, np.eye(8))
+        doubled = np.vstack((windows, windows[windows[:, 0] == 4]))
+        np.testing.assert_array_equal(composition.informative_symbols(doubled, mass, 0, None), mask)
+        mask[6] = False
+        filtered = composition.informative_symbols(windows, mass, 0, mask)
+        np.testing.assert_array_equal(filtered, mask)
+
+    def test_equal_profiles_keep_distinct_contrasts_under_compression(self):
+        v = 70
+        profiles = np.ones((v, 12))
+        bank = composition.fit_concept_bank(np.zeros(v), profiles, profiles, np.ones(v),
+                                            np.ones(v), max_width=8)
+        self.assertEqual(bank.width, 8)
+        self.assertEqual(len(np.unique(bank.codes[1:], axis=0)), v - 1)
+        np.testing.assert_allclose(np.linalg.norm(bank.codes[1:], axis=1), 1., atol=1e-6)
+
+    def test_distinct_profile_views_only_use_the_existing_columns(self):
+        enc = CausalTabularTextEncoder(64, np.eye(64), max_local_order=3)
+        views = {name: cols for name, cols, _ in enc.perspective_view_groups()}
+        self.assertEqual(views['continuation'] + views['role'], views['lag0'])
+        previous = [i for i, name in enumerate(enc.feature_names) if name.startswith('local_lag1_')]
+        self.assertEqual(views['order'], views['continuation'] + previous)
+        compact = CausalTabularTextEncoder(8, np.eye(8))
+        self.assertNotIn('order', [name for name, _, _ in compact.perspective_view_groups()])
+
     def test_fractional_pass_and_partial_last_document_count_targets(self):
         piece = np.array([1, 2, 0, 3, 4, 5, 6, 0])
         self.assertEqual(_training_rows(8, .5, {}), 4)

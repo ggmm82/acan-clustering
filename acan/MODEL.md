@@ -122,15 +122,21 @@ $$u_t^{(h)}=\frac{\sum_{i<t} a^{t-1-i} g_i f_i}{\sum_{i<t}a^{t-1-i} g_i}.$$
 
 La media dell’intero prefisso corrisponde ad $a=1$. Una traccia vuota vale zero. Altre due tracce, su 4 e 16 eventi, si aggiornano solo quando la salienza raggiunge la soglia stimata sul corpus. Comprendono il simbolo corrente se supera la soglia. La riga include anche la salienza corrente e il logaritmo di uno più il numero di posizioni precedenti.
 
-**Gruppi lessicali.** Si considerano i gruppi coesi della gerarchia dei profili. La somiglianza tra i profili normalizzati e il centro individua nuclei di almeno due simboli. Fra questi si conservano fino a 16 gruppi, in funzione di salienza, numerosità e frequenza. Con un decodificatore si filtrano anche i simboli di controllo e i frammenti secondo la forma testuale. Sono raggruppamenti statistici. Un gruppo può raccogliere colori o nomi, senza che nessuno gli abbia fornito questa etichetta.
+**Quali parole distinguere.** Nella frase “Ada abita a Roma”, sostituire Ada con Berto può cambiare la risposta anche se i due nomi hanno profili quasi uguali. Per capire dove serve conservare questa distinzione, si misura quanto sia difficile ricostruire ogni simbolo $v$ conoscendo il vicino a sinistra oppure quello a destra. Per ciascun verso si usano le frequenze $n(v,u)$ del solo testo di addestramento, corrette per il campionamento dei profili.
 
-All’interno di un gruppo $g$, il codice $c_v$ distingue i membri con un simplesso centrato se lo spazio basta, altrimenti con le principali direzioni dei profili centrati. Solo quando si incontra un membro si aggiornano le sue somme
+$$I(v)=\frac{1}{n(v)}\sum_{u:n(v,u)>0} n(v,u)\log\frac{n(u)}{n(v,u)}.$$
+
+Qui $n(v)$ e $n(u)$ sono le due somme marginali della stessa tabella. Quando un vicino determina sempre il simbolo, il contributo è zero. Se in quella posizione sono equiprobabili venti nomi, ciascuno contribuisce con $\log 20$. La codifica seleziona i simboli che superano la media ponderata in entrambi i versi. Esclude il confine di documento e applica il filtro di forma quando il decodificatore è disponibile. Il vicino di destra serve solo per stimare il dizionario sul corpus. Quando si prepara una riga bastano i simboli già letti.
+
+**Gruppi lessicali.** La somiglianza tra i profili normalizzati e il centro individua nuclei di almeno due simboli. Fra questi si conservano fino a 16 gruppi, in funzione di salienza, numerosità e frequenza. Un gruppo può raccogliere colori o nomi senza che nessuno gli abbia fornito questa etichetta.
+
+All’interno di un gruppo $g$, il codice $c_v$ distingue i membri con un simplesso centrato se lo spazio basta. Altrimenti si combinano le direzioni principali dei profili centrati e una proiezione riproducibile degli indicatori di appartenenza dei singoli simboli. Si normalizzano i due vettori prima di sommarli e si normalizza il risultato. Così anche due profili uguali possono avere coordinate diverse. Solo quando si incontra un membro si aggiornano le sue somme
 
 $$A_g\leftarrow (1-\eta)A_g+\eta c_v,\qquad b_g\leftarrow(1-\eta)b_g+\eta,\qquad x_g=A_g/b_g.$$
 
 Con $\eta=0{,}9$ il membro recente pesa molto. Un altro gruppo lascia invariate queste coordinate. Nei vocabolari piccoli con almeno tre gruppi entrano anche prodotti fra coordinate di gruppi diversi. Il grafo può così distinguere combinazioni che hanno le stesse medie marginali.
 
-**Relazioni ordinate.** Si rappresenta il simbolo con un vettore $k_t$ derivato dal suo gruppo, nullo se non assegnato. Gli assi dei gruppi sono distinti quando la dimensione lo permette, altrimenti sono compressi. Partendo da somme nulle si calcolano in quest’ordine
+**Relazioni ordinate.** Quando esistono gruppi lessicali si calcolano anche le relazioni. Se i simboli selezionati entrano nei 32 assi disponibili, ciascuno riceve un vettore unitario $k_t$ su un asse distinto, anche se non ha compagni di gruppo. Il prodotto scalare di due chiavi diverse vale allora zero. Con più simboli si usano i contrasti dei gruppi lessicali, compressi quando necessario. In questo caso chiavi diverse possono interferire e i simboli senza gruppo hanno chiave nulla. Partendo da somme nulle si calcolano in quest’ordine
 
 $$r_t=k_t^\top M_{t-1},\qquad M_t=M_{t-1}+h_{t-1}k_t^\top,\qquad h_t=\tfrac78 h_{t-1}+k_t.$$
 
@@ -226,11 +232,17 @@ Una partizione a concetti puramente costante a tratti approssima la distribuzion
 
    In addestramento la foglia più vicina e i suoi antenati ricevono il conteggio dell’esito. In previsione ciascuna vista combina fino a otto foglie vicine. Il peso di una foglia è proporzionale a $\exp(-\tau\lVert z-c\rVert^2/2)$ per riga proiettata $z$ e centro $c$. Il condizionamento locale può invece scegliere una singola regione della vista locale o un suo antenato. I rispettivi coefficienti sono stimati dalle statistiche interne, con regolarizzazione verso i coefficienti del padre.
 
+   Un token ha due profili. Uno descrive cosa tende a seguirlo, l’altro i contesti in cui compare. Se insieme superano le 32 direzioni della proiezione della vista, dalla proiezione congiunta possono sparire differenze importanti. Il grafo può allora leggere separatamente le due parti e confrontare il primo profilo con quello del simbolo precedente nella stessa vista di ordine. Si usano le colonne numeriche già disponibili. Gli stessi centri possono riconoscere parole diverse.
+
+   Le viste di relazione e dei gruppi lessicali includono anche il profilo del simbolo corrente. La stessa persona può quindi contribuire in modo diverso mentre si legge la domanda e quando inizia la risposta. Per calibrare ogni vista si provano $\tau\in\{0{,}25,0{,}5,1,4,16,64\}$ e $\kappa\in\{1,4,16\}$ sulle righe riservate. Cambiare $\tau>0$ modifica i pesi e conserva l’ordine delle distanze. Per ogni esempio si percorrono una sola volta le otto foglie più vicine, o tutte se sono meno di otto, e i rispettivi antenati. Per confrontare le coppie basta la probabilità dell’esito osservato.
+
    Siano $p_0$ la frequenza regolarizzata, $p_G$ la lettura principale e $p_j$ quella della vista $j$. Nella calibrazione congiunta il punteggio di un esito $v$ è
 
    $$s_v=b\log p_0(v)+a\log\frac{p_G(v\mid x)}{p_0(v)}+\sum_j\alpha_j\log\frac{p_j(v\mid x)}{p_0(v)}+c\langle\theta(x),u_v\rangle.$$
 
    $$p(v\mid x)=\frac{\exp(s_v)}{\sum_w\exp(s_w)}.$$
+
+   La calibrazione congiunta richiede invece la normalizzazione su tutti gli esiti. Ad ogni passo si minimizza l’approssimazione quadratica della NLL rispettando insieme i limiti dei pesi. Quando due viste spiegano gli stessi dati e una arriva a peso zero, anche il peso dell’altra può cambiare. Il grafo verifica sulla NLL effettiva sia il passo intero sia quello dimezzato prima di accettare un miglioramento.
 
    Il termine locale entra una sola volta. Se la correzione è già compresa nella lettura principale si omette l’ultimo addendo. I coefficienti si scelgono sulle righe riservate alla calibrazione. Se una vista riproduce la sola frequenza di base, il suo rapporto vale uno e il logaritmo vale zero. Se più viste ripetono la stessa informazione, la calibrazione può ridurne i pesi. Un coefficiente $\alpha_j$ misura l’intensità della correzione e può superare uno. L’appartenenza a una foglia è invece una probabilità. Senza viste accettate resta la lettura principale.
 

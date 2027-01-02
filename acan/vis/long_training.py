@@ -200,7 +200,9 @@ def _word(words, j):
 
 _VIEW_NAMES = dict(lag0='ultimo token', local='contesto locale', lag_past='token precedenti',
                    ema_short='traccia breve', topic_long='prefisso', salient='token salienti',
-                   relation='relazioni', bank='gruppi lessicali')
+                   relation='relazioni', bank='gruppi lessicali',
+                   continuation='cosa tende a seguire il token', role='in quali contesti compare',
+                   order='ordine dei due profili recenti')
 
 
 def _view_name(view):

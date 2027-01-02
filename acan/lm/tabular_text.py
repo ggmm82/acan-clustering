@@ -11,8 +11,8 @@ table with one row per position ``t``:
 * the last ``L`` columns of ``encode_table`` are the bounded unit-sphere target vector
   ``Y_t = U_y[w_{t+1}]`` of the next token to predict.
 
-Zero hash collisions on the vocabulary, zero n-gram tables, zero discrete identity columns, and
-``O(D)`` constant streaming state per token for exact bulk/cursor parity.
+The cursor stores the local rows, traces and a bounded square matrix of relation
+moments. Its size is independent of the document length.
 """
 
 from __future__ import annotations
@@ -447,7 +447,7 @@ class MultiViewTabularEncoder:
         return names, slices
 
     def perspective_view_groups(self):
-        """Structured orthogonal concept view groups for ``ConceptModel`` multi-perspective discovery."""
+        """Structured, overlapping concept view groups for ``ConceptModel`` multi-perspective discovery."""
         sl = self._slices
         groups = []
         lag0_a, lag0_b = sl['lag0']
@@ -468,10 +468,21 @@ class MultiViewTabularEncoder:
             groups.append(('salient', list(range(a, b)), 0.5))
         if 'relation' in sl:
             a, b = sl['relation']
-            groups.append(('relation', list(range(a, b)), 0.5))
+            groups.append(('relation', list(range(lag0_a, lag0_b)) + list(range(a, b)), 0.5))
         if 'bank' in sl:
             a, b = sl['bank']
-            groups.append(('bank', list(range(a, b)), 0.5))
+            groups.append(('bank', list(range(lag0_a, lag0_b)) + list(range(a, b)), 0.5))
+        # A joint projection can discard either half of the current
+        # symbol's profile. Expose both subspaces when compression is needed.
+        from acan.core.perspectives import DEFAULT_VIEW_RANK
+        if lag0_b - lag0_a > DEFAULT_VIEW_RANK:
+            split = lag0_a + self.context_dim
+            outgoing = list(range(lag0_a, split))
+            groups.append(('continuation', outgoing, 0.5))
+            groups.append(('role', list(range(split, lag0_b)), 0.5))
+            if self.max_local_order > 1:
+                previous = list(range(lag0_b, lag0_b + self.context_dim))
+                groups.append(('order', outgoing + previous, 0.5))
         return groups
 
     def conditional_view_budgets(self):

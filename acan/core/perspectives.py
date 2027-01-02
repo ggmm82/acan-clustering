@@ -23,6 +23,8 @@ from scipy import sparse
 
 from acan.concept_algebra import categorical_reading
 
+DEFAULT_VIEW_RANK = 32
+
 
 def _otsu_threshold(values):
     """Exact 1-D Otsu (between-class variance maximizing) split threshold."""
@@ -339,7 +341,7 @@ def _build_group_spec(x_std, y_emb, cols, *, name, r_view, k_leaf, seed, unsup_f
     )
 
 
-def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=32, k_leaf=1024, k_proto=256,
+def discover(x_std, y_emb, primary_proj, *, max_extra=3, r_view=DEFAULT_VIEW_RANK, k_leaf=1024, k_proto=256,
              seed=0, view_groups=None):
     """Discover complementary orthogonal concept perspectives.
 
@@ -517,21 +519,30 @@ def route_argmax_and_update(spec, x_std, state=None):
 
 def route_topk(spec, x_std, temp=0.35, top_k=8):
     """Soft top-k leaf routing returning (indices (N, k), weights (N, k)) in float32."""
+    idx, scores = _top_scores(spec, x_std, top_k)
+    return idx, _routing_weights(scores, temp)
+
+
+def _top_scores(spec, x_std, top_k):
     z = _project_rows(spec, x_std)
     centroids = spec['centroids']
     n, k_all = len(z), len(centroids)
     k = min(int(top_k), k_all)
-    sc = _leaf_scores(spec, z) * np.float32(temp)
+    sc = _leaf_scores(spec, z)
     if k >= k_all:
         idx = np.broadcast_to(np.arange(k_all, dtype=np.int32), (n, k_all)).copy()
         top_sc = sc
     else:
         idx = np.argpartition(sc, -k, axis=1)[:, -k:].astype(np.int32, copy=False)
         top_sc = sc[np.arange(n)[:, None], idx]
-    top_sc = top_sc - top_sc.max(axis=1, keepdims=True)
+    return idx, top_sc - top_sc.max(axis=1, keepdims=True)
+
+
+def _routing_weights(scores, temp):
+    top_sc = scores * np.float32(temp)
     wt = np.exp(top_sc)
     wt /= np.maximum(wt.sum(axis=1, keepdims=True), np.float32(1e-30))
-    return idx, wt.astype(np.float32, copy=False)
+    return wt.astype(np.float32, copy=False)
 
 
 def init_counts(specs, categories):
@@ -820,11 +831,19 @@ def read_tile_log_ratio(reader, cols, log_prior_cols, prior_cols, dtype=np.float
         else:
             base = p_cur[rel_parent[lv - 1]] * alpha_par[:, None]
         if is_sparse:
-            sub = c_sub if col_sel is None else c_sub[:, col_sel]
-            if sub.nnz:
-                col_nnz = np.diff(sub.indptr)
-                col_ids = np.repeat(np.arange(sub.shape[1], dtype=np.int32), col_nnz)
-                base[sub.indices, col_ids] += sub.data
+            # Consecutive CSC columns occupy one contiguous span. Avoid copying
+            # sparse matrices for each vocabulary tile on each Newton pass.
+            if isinstance(col_sel, slice) and col_sel.step in (None, 1):
+                first, last, _ = col_sel.indices(c_sub.shape[1])
+                ptr = c_sub.indptr[first:last + 1]
+                data, rows = c_sub.data, c_sub.indices
+            else:
+                sub = c_sub if col_sel is None else c_sub[:, col_sel]
+                ptr, data, rows = sub.indptr, sub.data, sub.indices
+            if len(ptr) and ptr[-1] > ptr[0]:
+                span = slice(ptr[0], ptr[-1])
+                col_ids = np.repeat(np.arange(len(ptr) - 1, dtype=np.int32), np.diff(ptr))
+                base[rows[span], col_ids] += data[span]
         else:
             sub = c_sub if col_sel is None else c_sub[:, col_sel]
             base += sub
@@ -845,9 +864,35 @@ def read_tile_log_ratio(reader, cols, log_prior_cols, prior_cols, dtype=np.float
     return lr
 
 
+def _sparse_single_mix(spec, stats, ids, weights, kappa, prior):
+    """Expand a single hierarchical mixture from leaves to root without K x V arrays."""
+    out = np.zeros(len(prior), dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+    for level in reversed(range(len(stats))):
+        counts, mass, distinct = stats[level]
+        w = kappa * distinct[ids]
+        scale = weights / (mass[ids] + w)
+        for row, factor in zip(ids, scale):
+            start, end = counts.indptr[row:row + 2]
+            cols = counts.indices[start:end]
+            values = factor * counts.data[start:end]
+            if counts.has_canonical_format:
+                out[cols] += values
+            else:
+                np.add.at(out, cols, values)
+        weights = scale * w
+        if level:
+            ids, inverse = np.unique(spec['parents'][level - 1][ids], return_inverse=True)
+            weights = np.bincount(inverse.ravel(), weights=weights)
+    out += weights.sum() * np.asarray(prior)
+    return out[None, :]
+
+
 def mix_on_cols(spec, stats, idx, wt, kappa, prior_cols, cols=None):
     """Mix top-k hierarchical leaf probabilities on column slice ``cols`` -> (N, len(cols))."""
     n, k = idx.shape
+    if n == 1 and cols is None and sparse.issparse(stats[-1][0]):
+        return _sparse_single_mix(spec, stats, idx[0], wt[0], kappa, prior_cols)
     uniq_leaves, inv = np.unique(idx, return_inverse=True)
     inv_1d = inv.ravel()
     rows_p = _leaf_rows_on_cols(spec, stats, kappa, prior_cols, uniq_leaves, cols=cols)
@@ -862,35 +907,34 @@ def mix_on_cols(spec, stats, idx, wt, kappa, prior_cols, cols=None):
 
 
 def calibrate_perspective(spec, counts_list, x_std, y, prior,
-                          kappa_grid=(1.0, 4.0, 16.0), temp_grid=(0.25, 0.5, 1.0)):
+                          kappa_grid=(1.0, 4.0, 16.0),
+                          temp_grid=(0.25, 0.5, 1.0, 4.0, 16.0, 64.0)):
     """Select (kappa, temp) for one perspective using only observed target columns."""
     stats = layer_stats(counts_list)
     prior_arr = np.asarray(prior, dtype=np.float64).ravel()
     y = np.asarray(y, dtype=np.int64)
     if len(y) < 8:
         return dict(kappa=4.0, temp=0.35, stats=stats)
-    cols, col_inv = np.unique(y, return_inverse=True)
-    col_inv = col_inv.ravel()
-    prior_cols = prior_arr[cols]
+    # Positive inverse temperatures preserve the order. Project and gather once.
+    idx, scores = _top_scores(spec, x_std, 8)
+    path = [idx]
+    for parent in reversed(spec['parents']):
+        path.append(parent[path[-1]])
+    targets = np.repeat(y, idx.shape[1])
+    observed = []
+    for (counts, mass, distinct), ids in zip(stats, reversed(path)):
+        values = np.asarray(counts[ids.ravel(), targets]).reshape(ids.shape)
+        observed.append((values, mass[ids], distinct[ids]))
+    weights = [(temp, _routing_weights(scores, temp)) for temp in temp_grid]
     best_ll, best_pair = -np.inf, (4.0, 0.35)
-    n = len(y)
-    rows_i = np.arange(n)
-    # Pre-slice observed columns once per level so the 3x3 (temp, kappa) grid is O(nnz_obs).
-    obs_stats = []
-    for c_mat, mass, distinct in stats:
-        c_obs = c_mat[:, cols].tocsr() if sparse.issparse(c_mat) else c_mat[:, cols]
-        obs_stats.append((c_obs, mass, distinct))
-    for temp in temp_grid:
-        idx, wt = route_topk(spec, x_std, temp=temp, top_k=8)
-        uniq_leaves, inv = np.unique(idx, return_inverse=True)
-        w_sp = sparse.csr_matrix(
-            (wt.ravel(), (np.repeat(np.arange(n, dtype=np.int32), idx.shape[1]), inv.ravel())),
-            shape=(n, len(uniq_leaves)),
-            dtype=np.float32,
-        )
-        for kappa in kappa_grid:
-            rows_p = _leaf_rows_on_cols(spec, obs_stats, kappa, prior_cols, uniq_leaves, cols=None)
-            probs = np.asarray(w_sp @ rows_p, dtype=np.float64)[rows_i, col_inv]
+    for kappa in kappa_grid:
+        # Only the observed target enters the log score for each example.
+        p = prior_arr[y, None]
+        for values, mass, distinct in observed:
+            w = float(kappa) * distinct
+            p = (values + w * p) / (mass + w)
+        for temp, wt in weights:
+            probs = np.einsum('ij,ij->i', p, wt)
             ll = float(np.log(np.maximum(probs, 1e-300)).mean())
             if ll > best_ll:
                 best_ll = ll

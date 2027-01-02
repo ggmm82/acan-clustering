@@ -1941,14 +1941,26 @@ class ConceptModel:
             out[start:end] = e / np.maximum(e.sum(axis=1, keepdims=True), 1e-300)
         return out
 
+    @staticmethod
+    def _constrained_fisher_step(params, grad, hessian, bounds):
+        """One box-constrained Newton proposal in the small space of view weights."""
+        from scipy.optimize import minimize
+
+        def quadratic(candidate):
+            delta = candidate - params
+            curvature = hessian @ delta
+            return float(delta @ (grad + .5 * curvature)), grad + curvature
+
+        result = minimize(quadratic, params, jac=True, bounds=bounds, method='L-BFGS-B')
+        return result.x if np.isfinite(result.fun) and result.fun < 0 else params
+
     def _calibrate_perspectives(self, weights, head, theta, y, conditional, data, tolerance,
                                 log_base=None, persp_states=None, max_rows=1024, persp_cache=None, max_steps=4):
         """Calibrate complementary perspectives and fit convex log-linear PoE weights via Newton-Fisher.
 
-        Jointly optimizes ``(s_base, s_prior, alpha_1..alpha_M[, s_cond])`` in 1-pass exact
-        vocabulary-tiled streaming softmax + Fisher moments so primary concepts, orthogonal
-        perspectives, and the closed-form intra-concept conditional reach their global convex
-        optimum. Retained only when accepted by the paired 1-SE + AIC rule.
+        Fit the bounded weights jointly with a limited number of Fisher steps.
+        Each pass computes the exact normalization and moments in vocabulary tiles.
+        Retain the best candidate only if it passes the paired 1-SE + AIC rule.
         """
         specs = getattr(self, 'perspectives', None) or []
         if not specs or not persp_states or len(persp_states) != len(specs) or len(y) < 16:
@@ -2140,14 +2152,12 @@ class ConceptModel:
             hess += np.tril(hess, -1).T
             return scores_list, grad, hess
 
-        def _clip_params(cand):
-            out_p = np.asarray(cand, dtype=np.float64).copy()
-            out_p[0] = float(np.clip(out_p[0], 0.01, 5.0))
-            out_p[1] = float(np.clip(out_p[1], 0.01, 5.0))
-            out_p[2:2 + m_cnt] = np.clip(out_p[2:2 + m_cnt], 0.0, 5.0)
-            if joint_cond:
-                out_p[2 + m_cnt] = float(np.clip(out_p[2 + m_cnt], 0.0, 25.0))
-            return out_p
+        # Solve the constrained Fisher quadratic jointly. Clipping an
+        # unconstrained solution leaves correlated free weights at the wrong
+        # values when another view has to stay at zero.
+        bounds = [(0.01, 5.), (0.01, 5.)] + [(0., 5.)] * m_cnt
+        if joint_cond:
+            bounds.append((0., 25.))
 
         base_params = np.zeros(2 + m_cnt + extra_f, dtype=np.float64)
         base_params[0] = 1.0
@@ -2172,12 +2182,8 @@ class ConceptModel:
             h_reg = hess + 1e-2 * np.eye(len(params))
             if not np.isfinite(h_reg).all() or not np.isfinite(grad).all():
                 break
-            try:
-                step = np.linalg.solve(h_reg, grad)
-            except np.linalg.LinAlgError:
-                break
-            c1 = _clip_params(params - step)
-            c2 = _clip_params(params - 0.5 * step)
+            c1 = self._constrained_fisher_step(params, grad, h_reg, bounds)
+            c2 = (params + c1) * 0.5
             want_grad = (0 if step_i + 1 < n_steps else None)
             (sc1, sc2), g1, h1 = _eval_batch([c1, c2], grad_idx=want_grad)
             l1, l2 = float(-sc1.mean()), float(-sc2.mean())
@@ -2530,16 +2536,27 @@ class ConceptModel:
         def mix(weights):
             # Preserve the live reader's per-observation pruning and precision.
             if head.get('lazy'):
-                from scipy import sparse
                 weights = self._live_weights(weights)
-                if np.count_nonzero(weights) < weights.size // 4:
-                    weights = sparse.csr_matrix(weights)
+            # If routing is sparse, seek directly to runs of contributing rows.
+            # Keep the sequential read for dense batches.
+            active = np.flatnonzero(weights.any(axis=0))
+            runs = None
+            if len(active) * 4 < weights.shape[1]:
+                weights = weights[:, active]
+                boundaries = np.r_[0, np.flatnonzero(np.diff(active) > 1) + 1, len(active)]
+                runs = [(int(active[i]), i, j) for i, j in zip(boundaries, boundaries[1:]) if i < j]
+            if head.get('lazy') and np.count_nonzero(weights) < weights.size // 4:
+                from scipy import sparse
+                weights = sparse.csr_matrix(weights)
             result = np.empty((weights.shape[0], reading.shape[1]), dtype=weights.dtype)
             for start, offset, shape, dtype in panels:
-                tile = np.empty(shape, dtype=dtype)
-                stream.seek(offset)
-                if stream.readinto(tile) != tile.nbytes:
-                    raise OSError('Incomplete temporary categorical reading')
+                tile = np.empty((weights.shape[1], shape[1]), dtype=dtype)
+                for source, i, j in ([(0, 0, shape[0])] if runs is None else runs):
+                    stream.seek(offset + source * tile.strides[0])
+                    dest = tile[i:j]
+                    if stream.readinto(dest) != dest.nbytes:
+                        raise OSError('Incomplete temporary categorical reading')
+                    del dest
                 result[:, start:start + shape[1]] = weights @ tile
                 del tile
             return result
@@ -3094,8 +3111,7 @@ class ConceptModel:
                             k_leaf_p = min(k_leaf_p, 512)
                         self.perspectives = perspectives.discover(
                             x_samp, y_emb_samp, self.projection,
-                            max_extra=3, r_view=32,
-                            k_leaf=k_leaf_p,
+                            max_extra=3, k_leaf=k_leaf_p,
                             seed=self.seed,
                             view_groups=view_groups,
                         )
