@@ -518,6 +518,7 @@ class StructureProgressTest(unittest.TestCase):
         self.assertNotIn('gruppi lessicali', page.lower())
         self.assertNotIn('simboli_informativi', page)
 
+    @unittest.skipUnless(UI, 'Requires the ui extra')
     def test_multi_concept_answer_uses_actual_layer_ids_and_memberships(self):
         from acan.vis.long_training import answer_walk_view
         step = dict(position=1, logp=-.5, active_slots=[dict(slot=1, word='cane')],
